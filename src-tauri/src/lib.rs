@@ -1,0 +1,975 @@
+pub mod ai;
+pub mod build;
+pub mod market;
+pub mod parser;
+pub mod passive;
+pub mod platform;
+pub mod storage;
+
+use ai::{AiClient, ItemVerdict, ModelTier};
+use build::evaluator::evaluate_build_fit;
+use build::ggg_oauth::{
+    authorize_with_pkce, fetch_character_build, list_characters, GggCharacterSummary,
+};
+use build::pob2::import_pob2;
+use build::{
+    clear_active_build as clear_build_in_db, load_active_build, open_external_url,
+    save_active_build, BuildContext, BuildFitReport,
+};
+use market::trade_api::{build_poe2db_url, TradeApiClient, TradeEstimate};
+use market::MarketService;
+use parser::ParsedItem;
+use passive::{analyze_hovered_passive, analyze_passive_from_text, PassiveCheckResult};
+use platform::{capture_item_text, create_platform_adapter, PlatformAdapter};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use storage::{
+    load_api_key, load_ggg_tokens, save_api_key, AppSettings, CachedPrice, MarketSyncInfo, Storage,
+};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
+};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_updater::UpdaterExt;
+
+/// Feature flag: keep Build / Passive Node Advisor code intact while hidden from v1 UI.
+pub const ENABLE_PASSIVE_ADVISOR: bool = false;
+
+/// Optional feedback/update server origin (e.g. "https://poe2-api.your-subdomain.workers.dev").
+/// Leave empty until deployed; flags are still saved locally in eval_log.jsonl.
+pub const FEEDBACK_ENDPOINT: &str = "https://poe2-ai-assistant-api.stijans.workers.dev";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub available: bool,
+    pub version: Option<String>,
+    pub body: Option<String>,
+    pub configured: bool,
+}
+
+pub struct AppState {
+    pub storage: Arc<Storage>,
+    pub market: Arc<MarketService>,
+    pub trade: Arc<TradeApiClient>,
+    pub ai: Arc<AiClient>,
+    pub platform: Arc<Box<dyn PlatformAdapter>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub item: ParsedItem,
+    pub market_price: Option<CachedPrice>,
+    pub divine_to_exalted: Option<f64>,
+    pub verdict: ItemVerdict,
+    pub build_fit: Option<BuildFitReport>,
+    pub poe2db_url: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum OverlayEvent {
+    Loading {
+        item_name: Option<String>,
+    },
+    Result {
+        result: Box<CheckResult>,
+        auto_hide_seconds: u32,
+        min_value_exalted: f64,
+    },
+    Passive {
+        result: Box<PassiveCheckResult>,
+        auto_hide_seconds: u32,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsPayload {
+    pub settings: AppSettings,
+    pub has_api_key: bool,
+    pub has_ggg_token: bool,
+    pub os_name: String,
+    pub market_meta: Option<MarketSyncInfo>,
+    pub active_build: Option<BuildContext>,
+}
+
+fn resolve_response_lang(settings: &AppSettings, item_locale: Option<parser::GameLocale>) -> &'static str {
+    let pref = if settings.ai_language == "follow_ui" {
+        settings.ui_language.as_str()
+    } else {
+        settings.ai_language.as_str()
+    };
+    match pref {
+        "ru" => "ru",
+        "en" => "en",
+        _ => match item_locale {
+            Some(parser::GameLocale::Ru) => "ru",
+            _ => "en",
+        },
+    }
+}
+
+async fn run_item_evaluation(
+    state: &AppState,
+    raw_text: &str,
+) -> Result<CheckResult, String> {
+    let started = std::time::Instant::now();
+    let settings = state.storage.load_settings();
+    let item = parser::parse_item(raw_text).map_err(|e| e.to_string())?;
+
+    // Lazy sync: hits network at most once per 30 minutes
+    let meta = match state
+        .market
+        .ensure_synced(&state.storage, &settings.league, false)
+        .await
+    {
+        Ok(m) => Some(m),
+        Err(_) => state.storage.market_meta(&settings.league),
+    };
+
+    let mut market_price = state
+        .market
+        .lookup_item(&state.storage, &settings.league, &item)
+        .filter(|p| {
+            p.source == "poe.ninja" || (chrono::Utc::now().timestamp() - p.updated_at) < 1800
+        });
+    let div_rate = meta.as_ref().map(|m| m.divine_to_exalted);
+
+    // Auto live Trade API price lookup + 30-min SQLite cache for Uniques/Currencies/Trial Keys
+    // not present in poe.ninja. Skip immediately if GGG rate-limit cooldown is active so overlay never hangs!
+    if market_price.is_none()
+        && !item.unidentified
+        && matches!(item.rarity, parser::ItemRarity::Unique | parser::ItemRarity::Currency)
+        && state.trade.active_cooldown_secs().is_none()
+    {
+        let eff_div_rate = div_rate.unwrap_or(150.0).max(1.0);
+        if let Ok(est) = state
+            .trade
+            .search_similar(&state.storage, &settings.league, &item, &[], 15, eff_div_rate)
+            .await
+        {
+            if est.sample_count > 0 && est.median_exalted > 0.0 {
+                let cached = CachedPrice {
+                    item_name: item.name.clone(),
+                    category: format!("{:?}", item.rarity),
+                    exalted_value: est.median_exalted,
+                    divine_value: ((est.median_exalted / eff_div_rate) * 10000.0).round() / 10000.0,
+                    chaos_value: None,
+                    source: format!("trade ({} lots)", est.total_matches),
+                    updated_at: chrono::Utc::now().timestamp(),
+                };
+                let _ = state
+                    .storage
+                    .upsert_single_price(&settings.league, &item.name, &cached);
+                market_price = Some(cached);
+            }
+        }
+    }
+
+    let api_key = load_api_key();
+    let lang = resolve_response_lang(&settings, Some(item.locale));
+
+    let active_build = load_active_build(&state.storage);
+    let build_fit = active_build
+        .as_ref()
+        .map(|b| evaluate_build_fit(&item, b, lang))
+        .filter(|fit| !fit.notes.is_empty());
+
+    let verdict = state
+        .ai
+        .evaluate_item(
+            &settings,
+            api_key.as_deref(),
+            &item,
+            market_price.as_ref(),
+            div_rate,
+            active_build.as_ref(),
+            build_fit.as_ref(),
+            lang,
+            ModelTier::Fast,
+        )
+        .await?;
+
+    let poe2db_url = build_poe2db_url(&item, lang);
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    if settings.enable_eval_log {
+        let log_entry = serde_json::json!({
+            "kind": "eval",
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "league": settings.league,
+            "latency_ms": latency_ms,
+            "raw_clipboard": raw_text,
+            "item": &item,
+            "market_price": &market_price,
+            "verdict": &verdict,
+        });
+        state.storage.append_eval_log(&log_entry);
+    }
+
+    Ok(CheckResult {
+        item,
+        market_price,
+        divine_to_exalted: div_rate,
+        verdict,
+        build_fit,
+        poe2db_url,
+        latency_ms,
+    })
+}
+
+fn position_and_show_overlay(app: &AppHandle, platform: &dyn PlatformAdapter) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        platform.apply_overlay_no_activate(&win);
+
+        if let Some(pos) = platform.cursor_position() {
+            let mut target_x = pos.x + 22;
+            let mut target_y = pos.y + 18;
+            if let Ok(Some(monitor)) = win.current_monitor() {
+                let m_pos = monitor.position();
+                let m_size = monitor.size();
+                let w = 450i32;
+                let h = 480i32;
+                let max_x = m_pos.x + (m_size.width as i32) - w - 12;
+                let max_y = m_pos.y + (m_size.height as i32) - h - 12;
+                if target_x > max_x {
+                    target_x = (pos.x - w - 18).max(m_pos.x + 8);
+                }
+                if target_y > max_y {
+                    target_y = max_y.max(m_pos.y + 8);
+                }
+            }
+            let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
+        }
+        let _ = win.show();
+    }
+}
+
+static ITEM_HOTKEY_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn trigger_hotkey_check(app: AppHandle) {
+    use std::sync::atomic::Ordering;
+    if ITEM_HOTKEY_BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        struct BusyReset;
+        impl Drop for BusyReset {
+            fn drop(&mut self) {
+                ITEM_HOTKEY_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = BusyReset;
+        let state = app.state::<AppState>();
+        let settings = state.storage.load_settings();
+
+        let raw_text = match capture_item_text(
+            state.platform.as_ref().as_ref(),
+            settings.one_click_copy,
+            settings.advanced_mod_copy,
+            settings.only_when_poe2_focused,
+        )
+        .await
+        {
+            Ok(txt) => txt,
+            Err(err) => {
+                if err.contains("not focused") {
+                    return;
+                }
+                position_and_show_overlay(&app, state.platform.as_ref().as_ref());
+                let _ = app.emit_to("overlay", "overlay:event", OverlayEvent::Error { message: err });
+                return;
+            }
+        };
+
+        let preview_name = parser::parse_item(&raw_text).ok().map(|i| i.name);
+        position_and_show_overlay(&app, state.platform.as_ref().as_ref());
+        let _ = app.emit_to(
+            "overlay",
+            "overlay:event",
+            OverlayEvent::Loading {
+                item_name: preview_name,
+            },
+        );
+
+        match run_item_evaluation(&state, &raw_text).await {
+            Ok(result) => {
+                let _ = app.emit_to(
+                    "overlay",
+                    "overlay:event",
+                    OverlayEvent::Result {
+                        result: Box::new(result),
+                        auto_hide_seconds: settings.auto_hide_seconds,
+                        min_value_exalted: settings.min_value_exalted,
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = app.emit_to(
+                    "overlay",
+                    "overlay:event",
+                    OverlayEvent::Error { message: err },
+                );
+            }
+        }
+    });
+}
+
+fn trigger_passive_hotkey_check(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let settings = state.storage.load_settings();
+
+        if settings.only_when_poe2_focused && !state.platform.is_poe2_focused() {
+            return;
+        }
+
+        let Some(pos) = state.platform.cursor_position() else {
+            return;
+        };
+
+        position_and_show_overlay(&app, state.platform.as_ref().as_ref());
+        let _ = app.emit_to(
+            "overlay",
+            "overlay:event",
+            OverlayEvent::Loading {
+                item_name: Some("Passive Node".to_string()),
+            },
+        );
+
+        let api_key = load_api_key();
+        let build = load_active_build(&state.storage);
+        let lang = resolve_response_lang(&settings, None);
+
+        match analyze_hovered_passive(
+            pos.x,
+            pos.y,
+            &settings,
+            api_key.as_deref(),
+            build.as_ref(),
+            &state.ai,
+            lang,
+        )
+        .await
+        {
+            Ok(result) => {
+                let _ = app.emit_to(
+                    "overlay",
+                    "overlay:event",
+                    OverlayEvent::Passive {
+                        result: Box::new(result),
+                        auto_hide_seconds: settings.auto_hide_seconds,
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = app.emit_to(
+                    "overlay",
+                    "overlay:event",
+                    OverlayEvent::Error { message: err },
+                );
+            }
+        }
+    });
+}
+
+fn register_hotkeys(
+    app: &AppHandle,
+    item_hotkey: &str,
+    passive_hotkey: &str,
+) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    if !item_hotkey.trim().is_empty() {
+        let handle = app.clone();
+        gs.on_shortcut(item_hotkey.trim(), move |_app, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                trigger_hotkey_check(handle.clone());
+            }
+        })
+        .map_err(|e| format!("Failed to register item hotkey '{item_hotkey}': {e}"))?;
+    }
+
+    if ENABLE_PASSIVE_ADVISOR
+        && !passive_hotkey.trim().is_empty()
+        && passive_hotkey.trim() != item_hotkey.trim()
+    {
+        let handle = app.clone();
+        gs.on_shortcut(passive_hotkey.trim(), move |_app, _shortcut, event| {
+            if event.state() == ShortcutState::Pressed {
+                trigger_passive_hotkey_check(handle.clone());
+            }
+        })
+        .map_err(|e| format!("Failed to register passive hotkey '{passive_hotkey}': {e}"))?;
+    }
+
+    Ok(())
+}
+
+pub fn open_settings_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("settings") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    WebviewWindowBuilder::new(
+        app,
+        "settings",
+        WebviewUrl::App("index.html?window=settings".into()),
+    )
+    .title("PoE2 AI Assistant")
+    .inner_size(820.0, 660.0)
+    .min_inner_size(680.0, 560.0)
+    .resizable(true)
+    .center()
+    .build()
+    .map_err(|e| format!("Failed to create settings window: {e}"))?;
+
+    Ok(())
+}
+
+fn build_settings_payload(state: &AppState) -> SettingsPayload {
+    let settings = state.storage.load_settings();
+    let market_meta = state.storage.market_meta(&settings.league);
+    let active_build = load_active_build(&state.storage);
+    SettingsPayload {
+        settings,
+        has_api_key: load_api_key().is_some(),
+        has_ggg_token: load_ggg_tokens().is_some(),
+        os_name: state.platform.os_name().to_string(),
+        market_meta,
+        active_build,
+    }
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> SettingsPayload {
+    build_settings_payload(&state)
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+    api_key: Option<String>,
+) -> Result<SettingsPayload, String> {
+    let prev = state.storage.load_settings();
+    state.storage.save_settings(&settings)?;
+
+    if let Some(key) = api_key {
+        save_api_key(&key)?;
+    }
+
+    if prev.hotkey != settings.hotkey || prev.passive_hotkey != settings.passive_hotkey {
+        register_hotkeys(&app, &settings.hotkey, &settings.passive_hotkey)?;
+    }
+
+    Ok(build_settings_payload(&state))
+}
+
+#[tauri::command]
+async fn sync_market(
+    state: State<'_, AppState>,
+    force: bool,
+) -> Result<MarketSyncInfo, String> {
+    let settings = state.storage.load_settings();
+    state
+        .market
+        .ensure_synced(&state.storage, &settings.league, force)
+        .await
+}
+
+#[tauri::command]
+async fn fetch_leagues(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state.market.fetch_leagues().await
+}
+
+#[tauri::command]
+async fn test_ai_connection(
+    state: State<'_, AppState>,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let stored = load_api_key();
+    let effective = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(stored.as_deref());
+    state
+        .ai
+        .test_connection(&base_url, &model, effective)
+        .await
+}
+
+#[tauri::command]
+async fn evaluate_raw_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    raw_text: String,
+    show_overlay: bool,
+) -> Result<CheckResult, String> {
+    let settings = state.storage.load_settings();
+    let result = run_item_evaluation(&state, &raw_text).await?;
+
+    if show_overlay {
+        position_and_show_overlay(&app, state.platform.as_ref().as_ref());
+        let _ = app.emit_to(
+            "overlay",
+            "overlay:event",
+            OverlayEvent::Result {
+                result: Box::new(result.clone()),
+                auto_hide_seconds: settings.auto_hide_seconds,
+                min_value_exalted: settings.min_value_exalted,
+            },
+        );
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+async fn import_pob2_build(
+    state: State<'_, AppState>,
+    input: String,
+) -> Result<BuildContext, String> {
+    let build = import_pob2(&input).await?;
+    save_active_build(&state.storage, &build)?;
+    Ok(build)
+}
+
+#[tauri::command]
+fn clear_active_build(state: State<'_, AppState>) -> Result<(), String> {
+    clear_build_in_db(&state.storage)
+}
+
+#[tauri::command]
+async fn ggg_oauth_connect(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<Vec<GggCharacterSummary>, String> {
+    let mut cfg = state.storage.load_settings();
+    cfg.ggg_client_id = client_id.trim().to_string();
+    state.storage.save_settings(&cfg)?;
+    authorize_with_pkce(&cfg.ggg_client_id).await
+}
+
+#[tauri::command]
+async fn ggg_list_characters(
+    state: State<'_, AppState>,
+) -> Result<Vec<GggCharacterSummary>, String> {
+    let cfg = state.storage.load_settings();
+    list_characters(&cfg.ggg_client_id).await
+}
+
+#[tauri::command]
+async fn ggg_refresh_character(
+    state: State<'_, AppState>,
+    character_name: String,
+) -> Result<BuildContext, String> {
+    let mut cfg = state.storage.load_settings();
+    cfg.ggg_character_name = character_name.trim().to_string();
+    state.storage.save_settings(&cfg)?;
+
+    let build = fetch_character_build(&cfg.ggg_client_id, &cfg.ggg_character_name).await?;
+    save_active_build(&state.storage, &build)?;
+    Ok(build)
+}
+
+#[tauri::command]
+async fn search_trade_similar(
+    state: State<'_, AppState>,
+    item: ParsedItem,
+    selected_mods: Vec<String>,
+) -> Result<TradeEstimate, String> {
+    let settings = state.storage.load_settings();
+    let div_rate = state
+        .storage
+        .market_meta(&settings.league)
+        .map(|m| m.divine_to_exalted)
+        .unwrap_or(150.0);
+
+    let res = state
+        .trade
+        .search_similar(
+            &state.storage,
+            &settings.league,
+            &item,
+            &selected_mods,
+            settings.trade_tolerance_pct,
+            div_rate,
+        )
+        .await;
+
+    if settings.enable_eval_log {
+        let log_entry = match &res {
+            Ok(est) => serde_json::json!({
+                "kind": "trade",
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "item_name": item.name,
+                "item_class": item.item_class,
+                "rarity": item.rarity,
+                "selected_mods": selected_mods,
+                "total_matches": est.total_matches,
+                "sample_count": est.sample_count,
+                "min_exalted": est.min_exalted,
+                "median_exalted": est.median_exalted,
+                "matched_mods": est.matched_mods,
+                "trade_url": est.trade_url,
+            }),
+            Err(err) => serde_json::json!({
+                "kind": "trade_error",
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "item_name": item.name,
+                "item_class": item.item_class,
+                "rarity": item.rarity,
+                "selected_mods": selected_mods,
+                "error": err,
+            }),
+        };
+        state.storage.append_eval_log(&log_entry);
+    }
+
+    res
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FlagPayload {
+    item_name: String,
+    base_type: String,
+    item_class: String,
+    rarity: String,
+    locale: String,
+    verdict_action: String,
+    score: Option<u8>,
+    summary: String,
+    raw_clipboard: String,
+}
+
+#[tauri::command]
+fn flag_eval_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: FlagPayload,
+) -> Result<(), String> {
+    let app_version = app.package_info().version.to_string();
+    let league = state.storage.load_settings().league;
+    let entry = serde_json::json!({
+        "kind": "flag",
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "app_version": app_version,
+        "league": league,
+        "item_name": payload.item_name,
+        "base_type": payload.base_type,
+        "item_class": payload.item_class,
+        "rarity": payload.rarity,
+        "locale": payload.locale,
+        "verdict_action": payload.verdict_action,
+        "score": payload.score,
+        "summary": payload.summary,
+        "raw_clipboard": payload.raw_clipboard,
+    });
+    state.storage.append_eval_log(&entry);
+
+    if !FEEDBACK_ENDPOINT.is_empty() {
+        let url = format!("{}/v1/flag", FEEDBACK_ENDPOINT.trim_end_matches('/'));
+        let body = entry;
+        tauri::async_runtime::spawn(async move {
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+            else {
+                return;
+            };
+            let _ = client.post(url).json(&body).send().await;
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_eval_log_path(state: State<'_, AppState>) -> String {
+    state.storage.eval_log_path().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+async fn evaluate_passive_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: String,
+    show_overlay: bool,
+) -> Result<PassiveCheckResult, String> {
+    let settings = state.storage.load_settings();
+    let api_key = load_api_key();
+    let build = load_active_build(&state.storage);
+    let lang = resolve_response_lang(&settings, None);
+
+    let result = analyze_passive_from_text(
+        &input,
+        &settings,
+        api_key.as_deref(),
+        build.as_ref(),
+        &state.ai,
+        lang,
+    )
+    .await?;
+
+    if show_overlay {
+        position_and_show_overlay(&app, state.platform.as_ref().as_ref());
+        let _ = app.emit_to(
+            "overlay",
+            "overlay:event",
+            OverlayEvent::Passive {
+                result: Box::new(result.clone()),
+                auto_hide_seconds: settings.auto_hide_seconds,
+            },
+        );
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    open_external_url(&url)
+}
+
+#[tauri::command]
+fn hide_overlay(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) -> Result<(), String> {
+    open_settings_window(&app)
+}
+
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater init error: {e}"))?;
+
+    match updater.check().await {
+        Ok(Some(update)) => Ok(UpdateCheckResult {
+            current_version,
+            available: true,
+            version: Some(update.version),
+            body: update.body,
+            configured: true,
+        }),
+        Ok(None) => Ok(UpdateCheckResult {
+            current_version,
+            available: false,
+            version: None,
+            body: None,
+            configured: true,
+        }),
+        Err(err) => {
+            let msg = err.to_string();
+            // Graceful handling before the first GitHub Release / custom update server is live
+            if msg.contains("404") || msg.contains("OWNER") {
+                Ok(UpdateCheckResult {
+                    current_version,
+                    available: false,
+                    version: None,
+                    body: None,
+                    configured: false,
+                })
+            } else {
+                Err(format!("Update check failed: {msg}"))
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater init error: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Update check failed: {e}"))?
+    else {
+        return Err("Already up to date".to_string());
+    };
+
+    let progress_app = app.clone();
+    let mut downloaded: usize = 0;
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                downloaded += chunk_len;
+                let _ = progress_app.emit_to(
+                    "settings",
+                    "updater:progress",
+                    serde_json::json!({
+                        "downloaded": downloaded,
+                        "total": content_len,
+                    }),
+                );
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Update install failed: {e}"))?;
+
+    app.restart();
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("failed to resolve app data dir");
+            let crash_log_path = data_dir.join("crash.log");
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&crash_log_path)
+                {
+                    let _ = writeln!(f, "[{}] PANIC: {}", chrono::Utc::now().to_rfc3339(), info);
+                }
+                prev_hook(info);
+            }));
+            let db_path = data_dir.join("poe2_assistant.db");
+            let storage = Arc::new(Storage::open(db_path).expect("failed to open SQLite"));
+            let market = Arc::new(MarketService::new());
+            let trade = Arc::new(TradeApiClient::new());
+            let ai = Arc::new(AiClient::new());
+            let platform = Arc::new(create_platform_adapter());
+
+            let initial_settings = storage.load_settings();
+
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                platform.apply_overlay_no_activate(&overlay);
+            }
+
+            if let Err(err) = register_hotkeys(
+                app.handle(),
+                &initial_settings.hotkey,
+                &initial_settings.passive_hotkey,
+            ) {
+                eprintln!("[hotkey warning] {err}");
+            }
+
+            let settings_item = MenuItem::with_id(app, "settings", "Settings / Настройки", true, None::<&str>)?;
+            let sync_item = MenuItem::with_id(app, "sync", "Sync Prices / Обновить цены", true, None::<&str>)?;
+            let hide_item = MenuItem::with_id(app, "hide", "Hide Overlay / Скрыть оверлей", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit / Выход", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&settings_item, &sync_item, &hide_item, &quit_item])?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("PoE2 AI Assistant")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "settings" => {
+                        let _ = open_settings_window(app);
+                    }
+                    "sync" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let st = handle.state::<AppState>();
+                            let cfg = st.storage.load_settings();
+                            let _ = st.market.ensure_synced(&st.storage, &cfg.league, true).await;
+                        });
+                    }
+                    "hide" => {
+                        if let Some(win) = app.get_webview_window("overlay") {
+                            let _ = win.hide();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let _ = open_settings_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            app.manage(AppState {
+                storage: storage.clone(),
+                market: market.clone(),
+                trade,
+                ai,
+                platform,
+            });
+
+            let league_bg = initial_settings.league.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = market.ensure_synced(&storage, &league_bg, false).await;
+            });
+
+            let _ = open_settings_window(app.handle());
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            sync_market,
+            fetch_leagues,
+            test_ai_connection,
+            evaluate_raw_item,
+            import_pob2_build,
+            clear_active_build,
+            ggg_oauth_connect,
+            ggg_list_characters,
+            ggg_refresh_character,
+            search_trade_similar,
+            flag_eval_item,
+            get_eval_log_path,
+            evaluate_passive_text,
+            open_url,
+            hide_overlay,
+            open_settings,
+            get_app_version,
+            check_for_update,
+            install_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running PoE2 AI Assistant");
+}

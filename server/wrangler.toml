@@ -1,0 +1,12 @@
+name = "poe2-ai-assistant-api"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GITHUB_REPO = "StiJans/poe2-ai-assistant"
+
+# Create once with: npx wrangler kv namespace create STATS_KV
+# Then paste the returned id below.
+[[kv_namespaces]]
+binding = "STATS_KV"
+id = "617e9eddf7a3436691577ce7863a3a8d"

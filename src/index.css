@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #0d0d10;
+  --bg-panel: #151419;
+  --bg-panel-elevated: #1c1b21;
+  --bg-input: #101014;
+  --border-subtle: #29262d;
+  --border-accent: #4a3f2d;
+  --gold: #d4b06a;
+  --gold-bright: #e9c983;
+  --text-primary: #ece7dc;
+  --text-secondary: #a7a095;
+  --text-muted: #706a61;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.poe-header-glow {
+  background: linear-gradient(180deg, #1b1815 0%, #131216 100%);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #312d28;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #574a37;
+}

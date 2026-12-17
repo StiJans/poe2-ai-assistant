@@ -1,0 +1,516 @@
+mod craft;
+mod mods;
+mod special;
+
+#[cfg(test)]
+mod tests;
+
+use crate::parser::{ItemRarity, ModKind, ParsedItem};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RollQuality {
+    Top,
+    Good,
+    Mid,
+    Weak,
+    Penalty,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreFactor {
+    pub label: String,
+    pub points: i16,
+    pub quality: RollQuality,
+    /// Optional tier marker captured from Ctrl+Alt+C (e.g. Some(1) -> "T1")
+    pub tier: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalScoreReport {
+    /// 0..=100 heuristic score assembled transparently from `breakdown`.
+    pub score: u8,
+    /// Letter grade: "S" | "A" | "B" | "C" | "D"
+    pub grade: String,
+    /// Transparent per-mod & slot breakdown showing how the Score was built.
+    pub breakdown: Vec<ScoreFactor>,
+    /// Short summary highlight chips (e.g. "320 DPS", "+62% Res", "+2 Skill Lvls").
+    pub highlights: Vec<String>,
+    /// Top 3 mods sorted by contribution.
+    pub key_mods: Vec<String>,
+    /// "trash" | "sell" | "craft" | "keep"
+    pub suggested_action: &'static str,
+    pub summary_en: String,
+    pub summary_ru: String,
+    pub craft_en: Option<String>,
+    pub craft_ru: Option<String>,
+}
+
+/// Centralized slot classification shared across mod scoring, craft advice, and economics.
+/// Eliminates duplicated string-matching bugs (such as Quarterstaff vs Caster Staff).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlotContext {
+    pub is_boots: bool,
+    pub is_gloves: bool,
+    pub is_body: bool,
+    pub is_armour_slot: bool,
+    pub is_amulet: bool,
+    pub is_ring: bool,
+    pub is_belt: bool,
+    pub is_quiver: bool,
+    pub is_jewel: bool,
+    pub is_caster: bool,
+    pub is_weapon: bool,
+    pub is_attack_weapon: bool,
+    pub is_two_hand_attack: bool,
+    pub has_base_es: bool,
+}
+
+impl SlotContext {
+    pub fn from_item(item: &ParsedItem) -> Self {
+        let cls = item.item_class.to_lowercase();
+        let is_boots = cls.contains("boot") || cls.contains("сапог") || cls.contains("ботин");
+        let is_gloves = cls.contains("glove") || cls.contains("перчат");
+        let is_body = cls.contains("body") || cls.contains("доспех");
+        let is_armour_slot = is_body
+            || is_boots
+            || is_gloves
+            || cls.contains("helmet")
+            || cls.contains("шлем")
+            || cls.contains("shield")
+            || cls.contains("щит")
+            || cls.contains("buckler")
+            || cls.contains("баклер")
+            || cls.contains("focus")
+            || cls.contains("foci")
+            || cls.contains("фокус");
+        let is_amulet = cls.contains("amulet") || cls.contains("амулет");
+        let is_ring = cls.contains("ring") || cls.contains("кольц");
+        let is_belt = cls.contains("belt") || cls.contains("пояс");
+        let is_quiver = cls.contains("quiver") || cls.contains("колчан");
+        let is_jewel = cls.contains("jewel") || cls.contains("самоцвет");
+        let is_quarterstaff = cls.contains("quartersta")
+            || cls.contains("боевой посох")
+            || cls.contains("боевые посох");
+        let is_caster = !is_quarterstaff
+            && (cls.contains("wand")
+                || cls.contains("жезл")
+                || cls.contains("stave")
+                || cls.contains("staff")
+                || cls.contains("посох")
+                || cls.contains("foci")
+                || cls.contains("focus")
+                || cls.contains("фокус")
+                || cls.contains("sceptre")
+                || cls.contains("скипетр"));
+        let is_weapon = item.weapon_stats.is_some();
+        let is_attack_weapon = is_weapon && !is_caster;
+        let is_two_hand_attack = is_quarterstaff
+            || cls.contains("bow")
+            || cls.contains("лук")
+            || cls.contains("crossbow")
+            || cls.contains("арбалет")
+            || cls.contains("two hand")
+            || cls.contains("двуручн");
+
+        Self {
+            is_boots,
+            is_gloves,
+            is_body,
+            is_armour_slot,
+            is_amulet,
+            is_ring,
+            is_belt,
+            is_quiver,
+            is_jewel,
+            is_caster,
+            is_weapon,
+            is_attack_weapon,
+            is_two_hand_attack,
+            has_base_es: item.defences.energy_shield.unwrap_or(0) >= 80,
+        }
+    }
+}
+
+/// Deterministic local scorer for PoE 2 gear and special items (EN and RU).
+pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
+    let cls = item.item_class.to_lowercase();
+    let base_low = item.base_type.to_lowercase();
+
+    // Dedicated evaluators for non-equipment PoE 2 item archetypes
+    if cls.contains("waystone")
+        || cls.contains("путев")
+        || base_low.contains("waystone")
+        || base_low.contains("путев")
+    {
+        return special::score_waystone(item);
+    }
+    if cls.contains("flask")
+        || cls.contains("флакон")
+        || cls.contains("charm")
+        || cls.contains("оберег")
+    {
+        return special::score_flask_or_charm(item);
+    }
+    if cls.contains("relic") || cls.contains("реликв") {
+        return special::score_relic(item);
+    }
+    if cls.contains("tablet") || cls.contains("скрижал") {
+        return special::score_tablet(item);
+    }
+
+    let slot = SlotContext::from_item(item);
+    let mut raw_score: i32 = 0;
+    let mut breakdown: Vec<ScoreFactor> = Vec::new();
+    let mut highlights: Vec<String> = Vec::new();
+
+    let ilvl = item.item_level.unwrap_or(75);
+    // Adaptive scaling: beginners in Acts 1-6 (ilvl 10..65) are judged against what can actually roll
+    // at that item level instead of endgame ilvl 82 standards.
+    let scale = ((ilvl as f64) / 75.0).clamp(0.35, 1.0);
+    let is_leveling = ilvl < 65;
+
+    // 1. Item Level base value (endgame bonus only; leveling items get fair neutral baseline)
+    if let Some(lv) = item.item_level {
+        let (pts, q) = if lv >= 81 {
+            (10, RollQuality::Good)
+        } else if lv >= 75 {
+            (6, RollQuality::Mid)
+        } else {
+            (0, RollQuality::Weak)
+        };
+        if pts > 0 {
+            raw_score += pts as i32;
+            breakdown.push(ScoreFactor {
+                label: format!("Base ilvl {lv}"),
+                points: pts,
+                quality: q,
+                tier: None,
+            });
+        }
+    }
+
+    // Local weapon damage rolls are reflected in tDPS rather than scored separately.
+    if let Some(ws) = &item.weapon_stats {
+        let (base_top, base_good, base_mid) = if slot.is_two_hand_attack {
+            (560.0, 360.0, 235.0)
+        } else {
+            (460.0, 290.0, 185.0)
+        };
+        let (pts, q) = if ws.total_dps >= base_top * scale {
+            (52, RollQuality::Top)
+        } else if ws.total_dps >= base_good * scale {
+            (36, RollQuality::Good)
+        } else if ws.total_dps >= base_mid * scale {
+            (20, RollQuality::Mid)
+        } else {
+            (-10, RollQuality::Penalty)
+        };
+        raw_score += pts as i32;
+        if pts > 0 {
+            highlights.push(format!("{:.0} DPS", ws.total_dps));
+        }
+        breakdown.push(ScoreFactor {
+            label: format!(
+                "Weapon {:.0} tDPS ({:.0} phys / {:.0} elem)",
+                ws.total_dps, ws.physical_dps, ws.elemental_dps
+            ),
+            points: pts,
+            quality: q,
+            tier: None,
+        });
+    }
+
+    // 3. Base Spirit (Sceptres / Body Armour / Amulets)
+    if let Some(sp) = item.spirit {
+        let (pts, q) = if sp >= 45 {
+            (20, RollQuality::Top)
+        } else if sp >= 30 {
+            (13, RollQuality::Good)
+        } else {
+            (5, RollQuality::Mid)
+        };
+        raw_score += pts as i32;
+        highlights.push(format!("Spirit {sp}"));
+        breakdown.push(ScoreFactor {
+            label: format!("Spirit +{sp}"),
+            points: pts,
+            quality: q,
+            tier: None,
+        });
+    }
+
+    // 3b. Total Armour / Evasion / Energy Shield on armour pieces
+    let mut base_es_scored = false;
+    if slot.is_armour_slot {
+        let mut best_def: Option<(String, i16, RollQuality, bool)> = None;
+        let eval_def = |val: u32,
+                        top_t: f64,
+                        good_t: f64,
+                        mid_t: f64,
+                        name: &str,
+                        is_es: bool|
+         -> Option<(String, i16, RollQuality, bool)> {
+            let v = val as f64;
+            if v >= top_t * scale {
+                Some((format!("{name} {val}"), 15, RollQuality::Top, is_es))
+            } else if v >= good_t * scale {
+                Some((format!("{name} {val}"), 10, RollQuality::Good, is_es))
+            } else if v >= mid_t * scale {
+                Some((format!("{name} {val}"), 5, RollQuality::Mid, is_es))
+            } else {
+                None
+            }
+        };
+        let (ar_t, ev_t, es_t) = if slot.is_body {
+            ((1300.0, 850.0, 500.0), (1300.0, 850.0, 500.0), (550.0, 350.0, 200.0))
+        } else {
+            ((600.0, 400.0, 240.0), (600.0, 400.0, 240.0), (280.0, 170.0, 100.0))
+        };
+        for cand in [
+            item.defences
+                .energy_shield
+                .and_then(|v| eval_def(v, es_t.0, es_t.1, es_t.2, "ES", true)),
+            item.defences
+                .evasion
+                .and_then(|v| eval_def(v, ev_t.0, ev_t.1, ev_t.2, "Evasion", false)),
+            item.defences
+                .armour
+                .and_then(|v| eval_def(v, ar_t.0, ar_t.1, ar_t.2, "Armour", false)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if best_def.as_ref().map(|b| cand.1 > b.1).unwrap_or(true) {
+                best_def = Some(cand);
+            }
+        }
+        if let Some((lbl, pts, q, is_es)) = best_def {
+            base_es_scored = is_es;
+            raw_score += pts as i32;
+            highlights.push(lbl.clone());
+            breakdown.push(ScoreFactor {
+                label: lbl,
+                points: pts,
+                quality: q,
+                tier: None,
+            });
+        }
+    }
+
+    // 4. Evaluate EVERY rolled mod individually
+    let mut total_res: f64 = 0.0;
+    let mut move_speed: f64 = 0.0;
+    let mut max_life: f64 = 0.0;
+    let mut plus_skills: f64 = 0.0;
+    let mut top_roll_count: u8 = 0;
+
+    for m in &item.mods {
+        if m.kind == ModKind::Rune {
+            continue;
+        }
+        let low = m.text.to_lowercase();
+        let is_belt_charm_slots = m.kind == ModKind::Implicit
+            && (low.contains("charm slot")
+                || (low.contains("ячейк") && low.contains("оберег")));
+        if m.kind == ModKind::Implicit && !item.corrupted && !is_belt_charm_slots {
+            continue;
+        }
+
+        let mut eval = mods::evaluate_mod_roll(m, &slot, scale, base_es_scored);
+        if m.kind == ModKind::Implicit && item.corrupted && !is_belt_charm_slots {
+            eval.points = (eval.points / 2).min(10);
+        }
+        if is_belt_charm_slots && eval.points == 0 {
+            continue;
+        }
+        raw_score += eval.points as i32;
+
+        if eval.quality == RollQuality::Top {
+            top_roll_count += 1;
+        }
+        total_res += eval.res_contrib;
+        move_speed = move_speed.max(eval.ms_contrib);
+        max_life += eval.life_contrib;
+        plus_skills = plus_skills.max(eval.skill_contrib);
+
+        breakdown.push(ScoreFactor {
+            label: m.text.clone(),
+            points: eval.points,
+            quality: eval.quality,
+            tier: m.tier,
+        });
+    }
+
+    // 5. Slot-specific sanity checks & synergies
+    if slot.is_boots && move_speed < (10.0 * scale).max(5.0) {
+        let pen = if is_leveling { -12 } else { -20 };
+        raw_score += pen as i32;
+        breakdown.push(ScoreFactor {
+            label: "No Movement Speed on Boots".to_string(),
+            points: pen,
+            quality: RollQuality::Penalty,
+            tier: None,
+        });
+    }
+
+    let good_or_top = breakdown
+        .iter()
+        .filter(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good))
+        .count();
+    if good_or_top >= 4 {
+        raw_score += 10;
+        highlights.push(format!("{good_or_top}× Strong Rolls"));
+    } else if top_roll_count >= 2 {
+        highlights.push(format!("{top_roll_count}× Top Rolls"));
+    }
+
+    if plus_skills >= 1.0 {
+        highlights.push(format!("+{plus_skills:.0} Skill Lvl"));
+    }
+    if move_speed >= 20.0 {
+        highlights.push(format!("{move_speed:.0}% MS"));
+    }
+    if total_res >= 45.0 {
+        highlights.push(format!("+{total_res:.0}% Res"));
+    }
+    if max_life >= 65.0 {
+        highlights.push(format!("+{max_life:.0} Life"));
+    }
+
+    // Sort breakdown: Top -> Good -> Mid -> Penalty -> Weak, then points DESC, then better tier ASC
+    breakdown.sort_by(|a, b| {
+        let rank = |q: RollQuality| match q {
+            RollQuality::Top => 0,
+            RollQuality::Good => 1,
+            RollQuality::Mid => 2,
+            RollQuality::Penalty => 3,
+            RollQuality::Weak => 4,
+        };
+        rank(a.quality)
+            .cmp(&rank(b.quality))
+            .then_with(|| b.points.cmp(&a.points))
+            .then_with(|| a.tier.unwrap_or(99).cmp(&b.tier.unwrap_or(99)))
+    });
+
+    let key_mods: Vec<String> = breakdown
+        .iter()
+        .filter(|f| f.points > 0 && !f.label.starts_with("Base ilvl"))
+        .take(3)
+        .map(|f| f.label.clone())
+        .collect();
+
+    let final_score = raw_score.clamp(0, 100) as u8;
+    let grade = grade_from_score(final_score);
+
+    let open_p = item.open_prefixes.unwrap_or(0);
+    let open_s = item.open_suffixes.unwrap_or(0);
+    let has_open = (open_p > 0 || open_s > 0) && !item.corrupted;
+    let explicit_count = item
+        .mods
+        .iter()
+        .filter(|m| matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated))
+        .count();
+    let weapon_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);
+
+    // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares with a strong foundation
+    let strong_craft_base = (final_score >= 60 && good_or_top >= 2)
+        || (explicit_count <= 4 && good_or_top >= 2 && final_score >= 42);
+    let worth_crafting = has_open
+        && item.rarity == ItemRarity::Rare
+        && ilvl >= 70
+        && strong_craft_base
+        && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
+
+    let (suggested_action, summary_en, summary_ru) = if final_score >= 68 {
+        if is_leveling {
+            (
+                "keep",
+                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): strong leveling item — equip without spending Exalts."),
+                format!("Грейд {grade} ({final_score}/100 для ур. {ilvl}): сильный предмет на прокачку — можно надеть без траты Экзальтов."),
+            )
+        } else if worth_crafting {
+            (
+                "craft",
+                format!("Grade {grade} ({final_score}/100): strong foundation + open slots — Exalt/Omen craft is justified."),
+                format!("Грейд {grade} ({final_score}/100): сильная основа и свободные слоты — докрафт Экзальтом оправдан."),
+            )
+        } else {
+            (
+                "sell",
+                format!("Grade {grade} ({final_score}/100): strong mod combination with solid rolls — worth selling."),
+                format!("Грейд {grade} ({final_score}/100): сильные моды и достойные роллы — стоит выставить на продажу."),
+            )
+        }
+    } else if worth_crafting {
+        (
+            "craft",
+            format!("Grade {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls + open slots — good Exalt candidate."),
+            format!("Грейд {grade} ({final_score}/100): чистая база ур. {ilvl} с сильными роллами и открытыми слотами — оправдан Экзальт."),
+        )
+    } else if final_score >= 48 {
+        if is_leveling {
+            (
+                "keep",
+                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): solid leveling upgrade — do not spend currency."),
+                format!("Грейд {grade} ({final_score}/100 для ур. {ilvl}): рабочий предмет на прокачку — тратить валюту не стоит."),
+            )
+        } else if has_open {
+            (
+                "keep",
+                format!("Grade {grade} ({final_score}/100): usable temporary gear if better than equipped; not worth spending Exalts."),
+                format!("Грейд {grade} ({final_score}/100): временный вариант для себя (если лучше текущего). Тратить Экзальты невыгодно."),
+            )
+        } else {
+            (
+                "keep",
+                format!("Grade {grade} ({final_score}/100): solid mid-tier gear for self-use or budget sale."),
+                format!("Грейд {grade} ({final_score}/100): хороший рабочий предмет для себя или бюджетной продажи."),
+            )
+        }
+    } else {
+        (
+            "trash",
+            format!("Grade {grade} ({final_score}/100): weak rolls or low base output — vendor / disenchant (do not craft)."),
+            format!("Грейд {grade} ({final_score}/100): слабые роллы или низкий урон базы — торговцу/распыление, крафтить невыгодно."),
+        )
+    };
+
+    let (craft_en, craft_ru) = craft::build_smart_craft_advice(
+        item,
+        &slot,
+        final_score,
+        move_speed,
+        max_life,
+        total_res,
+        plus_skills,
+        open_p,
+        open_s,
+        worth_crafting,
+    );
+
+    LocalScoreReport {
+        score: final_score,
+        grade,
+        breakdown,
+        highlights,
+        key_mods,
+        suggested_action,
+        summary_en,
+        summary_ru,
+        craft_en,
+        craft_ru,
+    }
+}
+
+pub(crate) fn grade_from_score(score: u8) -> String {
+    match score {
+        85..=100 => "S",
+        68..=84 => "A",
+        48..=67 => "B",
+        28..=47 => "C",
+        _ => "D",
+    }
+    .to_string()
+}

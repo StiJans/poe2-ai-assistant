@@ -1,0 +1,24 @@
+# Dependencies & Build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/WixTools/
+*.pdb
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+
+# Local secrets / dev data
+.env
+.env.*
+*.key
+*.sig
+*.jsonl
+*.sqlite
+*.db

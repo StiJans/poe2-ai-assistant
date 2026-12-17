@@ -1,0 +1,596 @@
+use super::*;
+use crate::parser::parse_item;
+
+#[test]
+fn scores_strong_ru_amulet_with_breakdown() {
+    let raw = "\
+Класс предмета: Амулеты
+Редкость: Редкий
+Символ бури
+Звёздный амулет
+--------
+Дух: 48
+--------
+Уровень предмета: 80
+--------
++18 ко всем характеристикам (собственное)
+--------
++82 к максимуму здоровья
++34% к сопротивлению молнии
++28% к сопротивлению огню
++2 к уровню всех умений чар";
+    let item = parse_item(raw).unwrap();
+    let report = score_rare_item(&item);
+    assert!(report.score >= 85, "expected S-tier score, got {}", report.score);
+    assert_eq!(report.grade, "S");
+    assert_eq!(report.suggested_action, "sell");
+    assert!(report.breakdown.len() >= 5);
+    assert!(report.breakdown.iter().any(|f| f.quality == RollQuality::Top && f.points >= 25));
+}
+
+#[test]
+fn scores_trash_boots_as_grade_d_with_penalty() {
+    let raw = "\
+Item Class: Boots
+Rarity: Rare
+Rotting Treads
+Wrapped Sandals
+--------
+Item Level: 54
+--------
++12 to Accuracy Rating
+Regenerate 3 Life per second
++14% to Cold Resistance";
+    let item = parse_item(raw).unwrap();
+    let report = score_rare_item(&item);
+    assert!(report.score < 20, "expected D-grade score, got {}", report.score);
+    assert_eq!(report.grade, "D");
+    assert_eq!(report.suggested_action, "trash");
+    assert!(report.breakdown.iter().any(|f| f.quality == RollQuality::Penalty && f.points < 0));
+}
+
+#[test]
+fn scores_dangerous_waystone_low_with_penalties() {
+    let raw = "\
+Item Class: Waystones
+Rarity: Rare
+Doom Corridor
+Waystone (Tier 15)
+--------
+Item Level: 80
+--------
+-12% maximum Player Resistances
+Monsters deal 28% extra Damage as Chaos
+Monsters penetrate 15% Elemental Resistances
++180% Waystone Drop Chance";
+    let item = parse_item(raw).unwrap();
+    let report = score_rare_item(&item);
+    assert!(report.score < 35, "expected low score for rippy waystone, got {}", report.score);
+    assert_eq!(report.suggested_action, "trash");
+    assert!(report.breakdown.iter().filter(|f| f.quality == RollQuality::Penalty).count() >= 3);
+}
+
+#[test]
+fn scores_ru_advanced_t1_t2_quiver_high() {
+    let raw = "\
+Класс предмета: Колчаны
+Редкость: Редкий
+Гипнотический полет
+Колчан двуглавых стрел
+--------
+Требуется: Уровень 48
+--------
+Уровень предмета: 81
+--------
+{ Собственное свойство — Атака }
+29(20-30)% повышение глобальной меткости
+--------
+{ Префикс \"Шоковый\" (Уровень: 2) — Урон, Стихийный, Молния, Атака }
+Добавляет от 2(1-2) до 45(41-47) урона от молнии к атакам
+{ Префикс \"Ледяной\" (Уровень: 2) — Урон, Стихийный, Холод, Атака }
+Добавляет от 14(14-15) до 24(22-24) урона от холода к атакам
+{ Префикс \"Раздирающий\" (Уровень: 2) — Урон }
+38(36-40)% увеличение урона умениями лука
+{ Суффикс \"вытягивания\" (Уровень: 1) — Мана }
+Дарует 21(21-27) маны за каждого убитого врага
+{ Суффикс \"доблести\" (Уровень: 1) — Здоровье }
+Дарует 51(41-53) здоровья за каждого убитого врага
+{ Суффикс \"знаменитости\" (Уровень: 1) — Атака, Скорость }
+14(14-16)% повышение скорости атаки
+--------
+Можно использовать только с луком в руках.";
+    let item = parse_item(raw).expect("valid RU quiver");
+    assert_eq!(item.requirements.level, Some(48));
+    assert_eq!(item.open_prefixes, Some(0));
+    assert_eq!(item.open_suffixes, Some(0));
+    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 6);
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 85,
+        "expected S-tier score for T1/T2 quiver, got {} (breakdown: {:?})",
+        report.score,
+        report.breakdown
+    );
+    assert_eq!(report.grade, "S");
+    assert_eq!(report.suggested_action, "sell");
+}
+
+#[test]
+fn scores_act3_leveling_boots_fairly_for_beginners() {
+    let raw = "\
+Item Class: Boots
+Rarity: Rare
+Wind Stride
+Velvet Slippers
+--------
+Item Level: 32
+--------
+15% increased Movement Speed
++42 to maximum Life
++18% to Fire Resistance
++16% to Cold Resistance";
+    let item = parse_item(raw).expect("valid leveling boots");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 70,
+        "expected strong leveling score for Act 3 boots, got {}",
+        report.score
+    );
+    assert_eq!(report.suggested_action, "keep");
+}
+
+#[test]
+fn suggests_20pct_quality_boost_on_zero_quality_phys_weapon() {
+    let raw = "\
+Item Class: Bows
+Rarity: Rare
+Sharp Song
+Dualstring Bow
+--------
+Physical Damage: 120-200
+Attacks per Second: 1.40
+--------
+Item Level: 80
+--------
+110% increased Physical Damage";
+    let item = parse_item(raw).expect("valid bow");
+    let report = score_rare_item(&item);
+    let craft = report.craft_en.expect("should suggest +20% quality");
+    assert!(craft.contains("+20% Quality"), "unexpected craft hint: {craft}");
+}
+
+#[test]
+fn suggests_anoint_and_specific_affix_target_for_amulet() {
+    let raw = "\
+Класс предмета: Амулеты
+Редкость: Редкий
+Символ бури
+Звёздный амулет
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Здоровый\" (Уровень: 2) — Здоровье }
++82 к максимуму здоровья
+{ Суффикс \"Грозы\" (Уровень: 2) — Молния }
++34% к сопротивлению молнии
+{ Суффикс \"Пламени\" (Уровень: 2) — Огонь }
++30% к сопротивлению огню";
+    let item = parse_item(raw).expect("valid amulet");
+    let report = score_rare_item(&item);
+    let craft_ru = report.craft_ru.expect("should give slot-specific craft advice");
+    assert!(craft_ru.contains("Дух"), "expected Spirit prefix tip: {craft_ru}");
+    assert!(craft_ru.contains("+Уровни"), "expected +Levels suffix tip: {craft_ru}");
+    assert!(craft_ru.contains("Дист. эмоции"), "expected anoint reminder: {craft_ru}");
+}
+
+#[test]
+fn scores_good_rare_jewel_high() {
+    let raw = "\
+Класс предмета: Самоцветы
+Редкость: Редкий
+Сияние бури
+Сапфир
+--------
+Уровень предмета: 79
+--------
+15% увеличение урона от молнии
+14% повышение шанса критического удара
+16% увеличение максимума энергетического щита
+14% повышение регенерации маны";
+    let item = parse_item(raw).expect("valid RU jewel");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 55,
+        "expected strong score for 4-mod jewel, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+}
+
+#[test]
+fn scores_utility_life_flask_fairly() {
+    let raw = "\
+Item Class: Life Flasks
+Rarity: Magic
+Bubbling Ultimate Life Flask of Refilling
+--------
+Item Level: 75
+--------
+50% of Recovery applied Instantly
+Gains 0.25 Charges per Second";
+    let item = parse_item(raw).expect("valid life flask");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 65,
+        "expected strong flask score, got {}",
+        report.score
+    );
+    assert_eq!(report.suggested_action, "keep");
+}
+
+#[test]
+fn does_not_recommend_crafting_low_dps_ilvl66_quarterstaff_or_suggest_caster_mods() {
+    let raw = "\
+Класс предмета: Боевые посохи
+Редкость: Редкий
+Черепной столп
+Извечный боевой посох
+--------
+Физический урон: 71-118 (augmented)
+Урон от молнии: 8-120 (lightning)
+Шанс крит. попадания: 11.90% (augmented)
+Атак в секунду: 1.30
+--------
+Требуется: Уровень 61, 84 Ловк, 34 Инт
+--------
+Уровень предмета: 66
+--------
+{ Собственное свойство — Чародейский, Проклятие }
+Вы можете наложить дополнительное проклятие
+--------
+{ Префикс \"Убийственный\" (Уровень: 4) — Урон, Физический, Атака }
+Добавляет от 22(17-27) до 36(30-45) физического урона
+{ Префикс \"Шоковый\" (Уровень: 4) — Урон, Стихийный, Молния, Атака }
+Добавляет от 8(1-8) до 120(117-149) урона от молнии
+{ Суффикс \"погрома\" (Уровень: 5) — Атака, Критический }
+19(17-26)% повышение шанса критического удара
+{ Суффикс \"прилипалы\" (Уровень: 3) — Здоровье, Физический, Атака }
+7.12(7-7.9)% физического урона от атак похищается в виде здоровья";
+    let item = parse_item(raw).expect("valid RU quarterstaff");
+    let report = score_rare_item(&item);
+    assert_ne!(
+        report.suggested_action, "craft",
+        "should not tell player to spend Exalts on 206 tDPS ilvl 66 2H: {:?}",
+        report
+    );
+    assert!(report.score < 48, "expected low score (<48), got {}", report.score);
+    if let Some(c) = &report.craft_ru {
+        assert!(!c.contains("Урон чар"), "quarterstaff must never suggest caster mods: {c}");
+    }
+}
+
+#[test]
+fn parses_ru_socketed_rune_gloves_without_dropping_explicit_mods() {
+    let raw = "\
+Класс предмета: Перчатки
+Редкость: Редкий
+Неистовый хват
+Руннокованые закалённые рукавицы
+--------
+Броня: 49
+Рунический барьер: 17
+--------
+Требуется: Уровень 30, 22 Сила
+--------
+Гнезда: S 
+--------
+Уровень предмета: 38
+--------
++14% к сопротивлению огню (rune)
+--------
+{ Префикс \"Аквамариновый\" (Уровень: 4) — Мана }
++78(65-79) к максимуму маны
+{ Префикс \"Пульсирующий\" (Уровень: 6) — Урон, Стихийный, Молния, Атака }
+Добавляет от 1 до 24(23-27) урона от молнии к атакам
+{ Префикс \"Дымящийся\" (Уровень: 7) — Урон, Стихийный, Огонь, Атака }
+Добавляет от 8(6-8) до 11(10-13) урона от огня к атакам
+{ Суффикс \"грозовой тучи\" (Уровень: 5) — Стихийный, Молния, Сопротивление }
++22(21-25)% к сопротивлению молнии
+{ Суффикс \"мастерства\" (Уровень: 2) — Атака, Скорость }
+12(11-13)% повышение скорости атаки
+{ Суффикс \"подкладки\" (Уровень: 3) — Броня, Стихийный }
++29(26-31)% брони также применяется к получаемому урону от стихий";
+    let item = parse_item(raw).expect("valid RU rune-socketed gloves");
+    assert_eq!(item.requirements.level, Some(30));
+    assert_eq!(item.requirements.strength, Some(22));
+    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Rune).count(), 1);
+    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 6);
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 65,
+        "expected strong leveling score for 6-mod ilvl 38 gloves, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+    assert_eq!(report.suggested_action, "keep");
+    assert!(
+        report.key_mods.iter().any(|m| m.contains("скорости атаки")),
+        "12% T2 Attack Speed on gloves must be auto-selected in top key_mods: {:?}",
+        report.key_mods
+    );
+}
+
+#[test]
+fn scores_high_evasion_hybrid_life_helm_as_grade_a_without_exalt_warning() {
+    let raw = "\
+Класс предмета: Шлемы
+Редкость: Редкий
+Вампирский свод
+Тканая шляпа
+--------
+Качество: +20% (augmented)
+Уклонение: 638 (augmented)
+--------
+Требуется: Уровень 65, 91 Ловк
+--------
+Гнезда: S 
+--------
+Уровень предмета: 76
+--------
++18% к сопротивлению огню (rune)
+--------
+{ Префикс \"Юркий\" (Уровень: 4) — Уклонение }
++107(88-116) к уклонению
+{ Префикс \"Бараний\" (Уровень: 3) — Здоровье, Уклонение }
+32(27-32)% увеличение уклонения
++31(26-32) к максимуму здоровья
+{ Префикс \"Сильный\" (Уровень: 6) — Здоровье }
++68(60-79) к максимуму здоровья
+{ Суффикс \"магмы\" (Уровень: 2) — Стихийный, Огонь, Сопротивление }
++36(36-40)% к сопротивлению огню
+{ Суффикс \"молнии\" (Уровень: 2) — Стихийный, Молния, Сопротивление }
++39(36-40)% к сопротивлению молнии
+{ Суффикс \"сокола\" (Уровень: 5) — Характеристика }
++18(17-20) к ловкости";
+    let item = parse_item(raw).expect("valid RU high-evasion helm");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 70,
+        "expected Grade A/S score for 638 EV + 99 Life + 75% Res helm, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+    assert!(report.breakdown.iter().any(|f| f.label.contains("Evasion 638") && f.points >= 10));
+    assert!(!report.summary_ru.contains("Тратить Экзальты невыгодно"));
+}
+
+#[test]
+fn parses_grants_skill_weapon_without_dropping_explicit_mods_or_negative_zero() {
+    let raw = "\
+Класс предмета: Ловушки
+Редкость: Редкий
+Чумной прибор
+Розеточная ловушка
+--------
+Качество: +7% (augmented)
+Физический урон: 56-90 (augmented)
+Шанс крит. попадания: 12.00%
+Атак в секунду: 1.70
+--------
+Требуется: Уровень 54, 53 Ловк, 53 (unmet) Инт
+--------
+Уровень предмета: 56
+--------
+Дарует умение: Ловушка со шрапнелью
+--------
+{ Префикс \"Болезненный\" (Уровень: 8) — Урон, Физический, Атака }
+Добавляет от 6(5-8) до 9(9-14) физического урона
+{ Префикс \"Гладиаторский\" (Уровень: 6) — Урон, Физический, Атака }
+30(25-34)% увеличение физического урона
++51(47-72) к меткости
+{ Суффикс \"триумфа\" (Уровень: 6) — Здоровье }
+Дарует 13(10-18) здоровья за каждого убитого врага
+{ Суффикс \"иссушенного\" (Уровень: 4) — Мана, Физический, Атака }
+5.08(5-5.9)% физического урона от атак похищается в виде маны";
+    let item = parse_item(raw).expect("valid RU trap with Grants Skill");
+    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 5);
+    assert!(!item.mods.iter().any(|m| m.text.contains("Дарует умение")));
+    let report = score_rare_item(&item);
+    assert!(!report.breakdown.iter().any(|f| f.label.contains("-0 elem")));
+}
+
+#[test]
+fn scores_belt_with_2_charm_slots_and_chaos_res_fairly() {
+    let raw = "\
+Класс предмета: Пояса
+Редкость: Редкий
+Драконье сплетение
+Длинный ремень
+--------
+Требуется: Уровень 30
+--------
+Уровень предмета: 71
+--------
+{ Собственное свойство — Оберег }
+20(15-20)% увеличение длительности эффекта оберега
+{ Собственное свойство — Оберег }
+Имеет 2(1-2) ячейки для оберегов
+--------
+{ Префикс \"Мощный\" (Уровень: 5) — Здоровье }
++96(80-99) к максимуму здоровья
+{ Суффикс \"лишённого\" (Уровень: 5) — Хаос, Сопротивление }
++8(8-11)% к сопротивлению хаосу
+{ Суффикс \"йети\" (Уровень: 5) — Стихийный, Холод, Сопротивление }
++24(21-25)% к сопротивлению холоду
+{ Суффикс \"умеренности\" (Уровень: 4) — Оберег }
+16(16-14)% уменьшение количества используемых зарядов оберегов";
+    let item = parse_item(raw).expect("valid RU 2-charm belt");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 40,
+        "expected >=40 score for 2-charm-slot + 96 Life + Cold/Chaos res belt, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+    assert!(report.breakdown.iter().any(|f| f.label.contains("2 ячейки") && f.points >= 10));
+    assert!(report.breakdown.iter().any(|f| f.label.contains("хаосу") && f.points >= 5));
+}
+
+#[test]
+fn scores_endgame_caster_wand_with_grants_skill_and_extra_damage_as_s_tier() {
+    let raw = "\
+Класс предмета: Жезлы
+Редкость: Редкий
+Шёпот бури
+Настроенный жезл
+--------
+Требуется: Уровень 72, 151 Инт
+--------
+Уровень предмета: 81
+--------
+Дарует умение: Искра (уровень 18)
+--------
+{ Префикс \"Рунический\" (Уровень: 2) — Урон, Чары }
+78(70-84)% увеличение урона от чар
+{ Префикс \"Штормовой\" (Уровень: 1) — Молния }
+Наносит 25(21-27)% урона в виде дополнительного урона от молнии
+{ Префикс \"Лазурный\" (Уровень: 2) — Мана }
++132(120-139) к максимуму маны
+{ Суффикс \"громовержца\" (Уровень: 1) — Молния, Камень }
++4 к уровню всех умений молнии
+{ Суффикс \"проворства\" (Уровень: 2) — Чары, Скорость }
+24(21-25)% повышение скорости сотворения чар";
+    let item = parse_item(raw).expect("valid RU caster wand");
+    assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 5);
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 85,
+        "expected S-tier score for +4 caster wand, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+    assert_eq!(report.grade, "S");
+}
+
+#[test]
+fn scores_minion_spirit_sceptre_high() {
+    let raw = "\
+Класс предмета: Скипетры
+Редкость: Редкий
+Знак повелителя
+Гремучий скипетр
+--------
+Дух: 145 (augmented)
+--------
+Уровень предмета: 80
+--------
+Дарует умение: Скелет-воин (уровень 18)
+--------
+48% увеличение духа
++3 к уровню всех умений приспешников
+Приспешники имеют 52% увеличение урона";
+    let item = parse_item(raw).expect("valid RU minion sceptre");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score >= 85,
+        "expected S-tier score for minion spirit sceptre, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+    assert_eq!(report.grade, "S");
+}
+
+#[test]
+fn scores_es_body_armour_without_double_counting_local_es() {
+    let raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Astral Shroud
+Vile Robe
+--------
+Energy Shield: 620 (augmented)
+--------
+Item Level: 81
+--------
+115% increased Energy Shield
++40% to Fire Resistance
++38% to Cold Resistance";
+    let item = parse_item(raw).expect("valid ES chest");
+    let report = score_rare_item(&item);
+    assert!(report.breakdown.iter().any(|f| f.label.contains("ES 620") && f.points == 15));
+    // Local % ES mod should be 0 (already reflected in ES 620)
+    assert!(
+        report
+            .breakdown
+            .iter()
+            .any(|f| f.label.contains("115% increased Energy Shield") && f.points == 0),
+        "local ES roll should not double-count on top of ES 620: {:?}",
+        report.breakdown
+    );
+}
+
+#[test]
+fn scores_sekhema_relic_and_precursor_tablet_fairly() {
+    let relic_raw = "\
+Класс предмета: Реликвии
+Редкость: Волшебный
+Стойкая урна завоевателя
+--------
+Уровень предмета: 78
+--------
++32% к сопротивлению чести
+Боссы получают 18% увеличенный урон";
+    let relic = parse_item(relic_raw).expect("valid RU relic");
+    let relic_report = score_rare_item(&relic);
+    assert!(
+        relic_report.score >= 68,
+        "expected strong Sekhema Relic score, got {} ({:?})",
+        relic_report.score,
+        relic_report.breakdown
+    );
+    assert_eq!(relic_report.suggested_action, "sell");
+
+    let tablet_raw = "\
+Item Class: Precursor Tablets
+Rarity: Magic
+Bountiful Breach Precursor Tablet of the Hoard
+--------
+Item Level: 80
+--------
+8% increased Quantity of Items found in your Maps
+18% increased Rarity of Items found in your Maps";
+    let tablet = parse_item(tablet_raw).expect("valid EN tablet");
+    let tablet_report = score_rare_item(&tablet);
+    assert!(
+        tablet_report.score >= 68,
+        "expected strong Tablet score, got {} ({:?})",
+        tablet_report.score,
+        tablet_report.breakdown
+    );
+    assert_eq!(tablet_report.suggested_action, "sell");
+}
+
+#[test]
+fn parses_fractured_and_desecrated_ru_headers_cleanly() {
+    let raw = "\
+Класс предмета: Сапоги
+Редкость: Редкий
+Отвратительная поступь
+Охотничьи ботинки
+--------
+Уклонение: 98 (augmented)
+--------
+Уровень предмета: 33
+--------
++14% к сопротивлению огню (rune)
+--------
+{ Расколотое Префикс \"Стремительная\" (Уровень: 3) — Скорость }
+25% повышение скорости передвижения
+{ Очернённое Суффикс \"магмы\" (Уровень: 2) — Огонь }
++35(31-35)% к сопротивлению огню
+--------
+Расколотый предмет";
+    let item = parse_item(raw).expect("valid RU fractured/desecrated boots");
+    assert!(item.mods.iter().any(|m| m.kind == ModKind::Fractured && m.text.contains("25%")));
+    assert!(item.mods.iter().any(|m| m.kind == ModKind::Desecrated && m.text.contains("+35%")));
+}

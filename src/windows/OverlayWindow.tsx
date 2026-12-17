@@ -1,0 +1,1057 @@
+import { useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Check, Copy, ExternalLink, Flag, Pin, Search, X } from "lucide-react";
+import { api } from "../lib/tauri";
+import { resolveUiLang, translations, type Lang } from "../i18n";
+import type {
+  CheckResult,
+  ItemRarity,
+  OverlayEvent,
+  PassiveCheckResult,
+  RollQuality,
+  TradeEstimate,
+  VerdictAction,
+} from "../types";
+
+const RARITY_STYLE: Record<ItemRarity, { title: string; topRule: string }> = {
+  unique: { title: "text-[#d97732]", topRule: "bg-[#c96824]" },
+  rare: { title: "text-[#f2de7e]", topRule: "bg-[#d4b06a]" },
+  magic: { title: "text-[#8ea2ff]", topRule: "bg-[#6c82eb]" },
+  currency: { title: "text-[#d8c292]", topRule: "bg-[#b89f6d]" },
+  gem: { title: "text-[#4ec9b0]", topRule: "bg-[#3aa892]" },
+  normal: { title: "text-[#e6e1d6]", topRule: "bg-[#8a8378]" },
+  quest: { title: "text-[#6cd485]", topRule: "bg-[#52b369]" },
+  unknown: { title: "text-[#e6e1d6]", topRule: "bg-[#6b655c]" },
+};
+
+const VERDICT_STYLE: Record<
+  VerdictAction,
+  { text: string; bar: string; stripBg: string }
+> = {
+  sell: {
+    text: "text-[#63d491]",
+    bar: "bg-[#4ec27d]",
+    stripBg: "bg-gradient-to-r from-[#12261b] to-[#131318]",
+  },
+  craft: {
+    text: "text-[#ebca7a]",
+    bar: "bg-[#d4b06a]",
+    stripBg: "bg-gradient-to-r from-[#261f12] to-[#131318]",
+  },
+  keep: {
+    text: "text-[#7db3e6]",
+    bar: "bg-[#629cd4]",
+    stripBg: "bg-gradient-to-r from-[#131f2b] to-[#131318]",
+  },
+  trash: {
+    text: "text-[#eb6b6b]",
+    bar: "bg-[#d65656]",
+    stripBg: "bg-gradient-to-r from-[#291416] to-[#131318]",
+  },
+};
+
+const GRADE_BADGE: Record<string, string> = {
+  S: "bg-gradient-to-b from-[#e8c675] to-[#b58d3e] text-[#120f0a] shadow-[0_0_12px_rgba(212,176,106,0.35)]",
+  A: "bg-[#224732] text-[#7ae8a6] border border-[#3e855c]",
+  B: "bg-[#1d3247] text-[#8bc2f5] border border-[#3b6691]",
+  C: "bg-[#27252b] text-[#b5afa5] border border-[#45414a]",
+  D: "bg-[#421b1e] text-[#f28585] border border-[#82363c]",
+};
+
+const ROLL_ROW: Record<
+  RollQuality,
+  { stripe: string; text: string; pts: string; rowBg: string }
+> = {
+  top: {
+    stripe: "bg-[#e3be6d]",
+    text: "text-[#f2ece1]",
+    pts: "text-[#ebca7a]",
+    rowBg: "bg-[#211d15]/60",
+  },
+  good: {
+    stripe: "bg-[#55c482]",
+    text: "text-[#e0dbd0]",
+    pts: "text-[#6ce09b]",
+    rowBg: "bg-transparent",
+  },
+  mid: {
+    stripe: "bg-[#6a9fd1]",
+    text: "text-[#b8b1a6]",
+    pts: "text-[#89b9e6]",
+    rowBg: "bg-transparent",
+  },
+  weak: {
+    stripe: "bg-[#38343d]",
+    text: "text-[#756f66]",
+    pts: "text-[#635d55]",
+    rowBg: "bg-transparent",
+  },
+  penalty: {
+    stripe: "bg-[#d95959]",
+    text: "text-[#f08b8b]",
+    pts: "text-[#f06e6e]",
+    rowBg: "bg-[#291416]/70",
+  },
+};
+
+const startOverlayDrag = (e: React.MouseEvent) => {
+  if (e.button !== 0) return;
+  if ((e.target as HTMLElement).closest("button, input, a")) return;
+  void getCurrentWindow().startDragging();
+};
+
+export function OverlayWindow() {
+  const [lang, setLang] = useState<Lang>(() => resolveUiLang("auto"));
+  const [event, setEvent] = useState<OverlayEvent | null>(null);
+  const [pinned, setPinned] = useState(false);
+  const hoveredRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  const t = translations[lang];
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const scheduleHide = (seconds: number) => {
+    clearTimer();
+    if (seconds <= 0 || pinned) return;
+    timerRef.current = window.setTimeout(() => {
+      if (!hoveredRef.current && !pinned) {
+        void api.hideOverlay();
+      }
+    }, seconds * 1000);
+  };
+
+  useEffect(() => {
+    void api.getSettings().then((p) => {
+      setLang(resolveUiLang(p.settings.ui_language));
+    });
+
+    let unlisten: (() => void) | null = null;
+    void api
+      .onOverlayEvent((payload) => {
+        setEvent(payload);
+        if (payload.status === "result" || payload.status === "passive") {
+          void api.getSettings().then((p) => {
+            if (p.settings.ui_language === "auto" && payload.status === "result") {
+              setLang(payload.result.item.locale === "ru" ? "ru" : "en");
+            } else {
+              setLang(resolveUiLang(p.settings.ui_language));
+            }
+          });
+          scheduleHide(payload.auto_hide_seconds);
+        } else if (payload.status === "error") {
+          scheduleHide(3);
+        } else {
+          clearTimer();
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        clearTimer();
+        void api.hideOverlay();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      clearTimer();
+      window.removeEventListener("keydown", onKeyDown);
+      if (unlisten) unlisten();
+    };
+  }, [pinned]);
+
+  if (!event) {
+    return <div className="h-full w-full bg-transparent" />;
+  }
+
+  return (
+    <div
+      className="h-full w-full p-1.5 bg-transparent"
+      onContextMenu={(e) => {
+        if (!window.getSelection()?.toString().trim()) {
+          e.preventDefault();
+        }
+      }}
+      onMouseEnter={() => {
+        hoveredRef.current = true;
+        clearTimer();
+      }}
+      onMouseLeave={() => {
+        hoveredRef.current = false;
+        if (event.status === "result" || event.status === "passive") {
+          scheduleHide(event.auto_hide_seconds);
+        }
+      }}
+    >
+      {event.status === "loading" && (
+        <div
+          onMouseDown={startOverlayDrag}
+          data-tauri-drag-region
+          className="cursor-grab active:cursor-grabbing overflow-hidden rounded-[5px] border border-[#4a3f2d] bg-[#101014]/96 shadow-2xl"
+        >
+          <div className="h-[3px] w-full bg-[#d4b06a]" />
+          <div className="flex items-center justify-between gap-2 px-4 py-3">
+            <span className="truncate text-sm font-medium text-[#e9c983]">
+              {event.item_name ? `${event.item_name} — ${t.analyzing}` : t.analyzing}
+            </span>
+            <button
+              onClick={() => void api.hideOverlay()}
+              className="rounded p-1 text-[#7a7369] hover:bg-[#232128] hover:text-[#ece7dc]"
+              title={t.close}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {event.status === "error" && (
+        <div
+          onMouseDown={startOverlayDrag}
+          data-tauri-drag-region
+          className="cursor-grab active:cursor-grabbing overflow-hidden rounded-[5px] border border-[#7a363c] bg-[#120e10]/96 shadow-2xl"
+        >
+          <div className="h-[3px] w-full bg-[#d65656]" />
+          <div className="flex items-start justify-between gap-2 px-4 py-3 text-[13px] text-[#f29191]">
+            <span>{event.message}</span>
+            <button
+              onClick={() => void api.hideOverlay()}
+              className="rounded p-1 text-[#7a7369] hover:text-[#ece7dc]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {event.status === "result" && (
+        <ResultCard
+          key={event.result.item.raw_text}
+          result={event.result}
+          minThreshold={event.min_value_exalted}
+          pinned={pinned}
+          onTogglePin={() => setPinned((p) => !p)}
+          onClose={() => {
+            clearTimer();
+            void api.hideOverlay();
+          }}
+          t={t}
+        />
+      )}
+      {event.status === "passive" && (
+        <PassiveNodeCard
+          data={event.result}
+          pinned={pinned}
+          onTogglePin={() => setPinned((p) => !p)}
+          onClose={() => {
+            clearTimer();
+            void api.hideOverlay();
+          }}
+          t={t}
+        />
+      )}
+    </div>
+  );
+}
+
+function PassiveNodeCard({
+  data,
+  pinned,
+  onTogglePin,
+  onClose,
+  t,
+}: {
+  data: PassiveCheckResult;
+  pinned: boolean;
+  onTogglePin: () => void;
+  onClose: () => void;
+  t: (typeof translations)[Lang];
+}) {
+  const { report, verdict_text, ocr_engine, from_ai, latency_ms } = data;
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyPassive = () => {
+    const lines = [
+      `${report.node_name} (${report.points_cost} pt)`,
+      `DPS: ${report.dps_delta_pct >= 0 ? "+" : ""}${report.dps_delta_pct.toFixed(1)}% (${report.dps_per_point >= 0 ? "+" : ""}${report.dps_per_point.toFixed(1)}%/pt) | EHP: ${report.ehp_delta_pct >= 0 ? "+" : ""}${report.ehp_delta_pct.toFixed(1)}%`,
+      verdict_text,
+      ...report.stats.map((s) => `• ${s}`),
+    ];
+    void navigator.clipboard.writeText(lines.join("\n"));
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+  };
+  const recMap = {
+    take: {
+      label: t.passiveTake,
+      text: "text-[#63d491]",
+      strip: "bg-gradient-to-r from-[#12261b] to-[#131318]",
+    },
+    situational: {
+      label: t.passiveSituational,
+      text: "text-[#ebca7a]",
+      strip: "bg-gradient-to-r from-[#261f12] to-[#131318]",
+    },
+    skip: {
+      label: t.passiveSkip,
+      text: "text-[#eb6b6b]",
+      strip: "bg-gradient-to-r from-[#291416] to-[#131318]",
+    },
+  };
+  const rec = recMap[report.recommendation] ?? recMap.situational;
+
+  return (
+    <div className="flex max-h-full flex-col overflow-hidden rounded-[5px] border border-[#40382d] bg-[#101014]/96 shadow-[0_16px_44px_rgba(0,0,0,0.9)]">
+      <div className="h-[3px] w-full shrink-0 bg-[#d4b06a]" />
+
+      {/* Header */}
+      <div
+        onMouseDown={startOverlayDrag}
+        data-tauri-drag-region
+        className="poe-header-glow select-none cursor-grab active:cursor-grabbing flex items-start justify-between gap-2 border-b border-[#27242a] px-3.5 py-2.5"
+      >
+        <div className="min-w-0">
+          <div className="truncate text-[15px] font-bold text-[#f0d084]">
+            {report.node_name}
+          </div>
+          <div className="mt-0.5 text-xs text-[#9c958a]">
+            {report.is_keystone ? "Keystone" : report.is_notable ? "Notable" : "Passive"} ·{" "}
+            {report.points_cost} pt
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            onClick={handleCopyPassive}
+            title="Copy"
+            className="rounded p-1 text-[#756f66] transition hover:bg-[#232128] hover:text-[#ece7dc]"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-[#63d491]" /> : <Copy className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            onClick={onTogglePin}
+            title={t.pin}
+            className={`rounded p-1 transition ${
+              pinned
+                ? "bg-[#d4b06a]/15 text-[#e9c983]"
+                : "text-[#756f66] hover:bg-[#232128] hover:text-[#ece7dc]"
+            }`}
+          >
+            <Pin className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={onClose}
+            title={t.close}
+            className="rounded p-1 text-[#756f66] hover:bg-[#232128] hover:text-[#ece7dc]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Deterministic Math Strip */}
+      <div
+        className={`flex items-center justify-between gap-3 border-b border-[#242128] px-3.5 py-2.5 ${rec.strip}`}
+      >
+        <span className={`text-[14px] font-extrabold tracking-wide ${rec.text}`}>
+          {rec.label}
+        </span>
+        <div className="flex items-center gap-3 text-right">
+          <div>
+            <div className="text-sm font-bold text-[#f0d084]">
+              {report.dps_delta_pct >= 0 ? "+" : ""}
+              {report.dps_delta_pct.toFixed(1)}% DPS
+            </div>
+            <div className="text-[11px] text-[#9c958a]">
+              {report.dps_per_point >= 0 ? "+" : ""}
+              {report.dps_per_point.toFixed(1)}% / pt
+            </div>
+          </div>
+          <div className="border-l border-[#2c2832] pl-3">
+            <div className="text-sm font-bold text-[#78e0a1]">
+              {report.ehp_delta_pct >= 0 ? "+" : ""}
+              {report.ehp_delta_pct.toFixed(1)}% EHP
+            </div>
+            <div className="text-[11px] text-[#9c958a]">
+              {report.spirit_delta > 0 ? `+${report.spirit_delta} Spirit` : report.engine_used}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="overflow-y-auto px-3.5 py-2.5 space-y-2.5">
+        <p className="text-[12.5px] leading-snug text-[#ece7dc]">{verdict_text}</p>
+
+        {report.stats.length > 0 && (
+          <div className="space-y-1 border-t border-[#232026] pt-2 text-xs text-[#9cb8d9]">
+            {report.stats.map((s, i) => (
+              <div key={i}>• {s}</div>
+            ))}
+          </div>
+        )}
+
+        {report.better_nearby.length > 0 && (
+          <div className="rounded-[4px] border border-[#2f3b33] bg-[#121c16] px-2.5 py-2 space-y-1">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[#6ce09b]">
+              {t.passiveNearby}
+            </div>
+            {report.better_nearby.map((n, i) => (
+              <div key={i} className="flex items-center justify-between text-xs text-[#d4cec3]">
+                <span>
+                  {n.name} ({n.steps} pt)
+                </span>
+                <span className="font-mono font-bold text-[#78e0a1]">
+                  +{n.dps_delta_pct.toFixed(1)}% DPS
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Footer */}
+      <div className="flex items-center justify-between border-t border-[#232026] bg-[#0c0c10] px-3.5 py-1.5 text-[11px] text-[#7a746a]">
+        <span>
+          {report.engine_used} · {ocr_engine} · {from_ai ? "AI" : t.badgeFree}
+        </span>
+        <span>{latency_ms}ms · Esc</span>
+      </div>
+    </div>
+  );
+}
+
+function ResultCard({
+  result,
+  minThreshold,
+  pinned,
+  onTogglePin,
+  onClose,
+  t,
+}: {
+  result: CheckResult;
+  minThreshold: number;
+  pinned: boolean;
+  onTogglePin: () => void;
+  onClose: () => void;
+  t: (typeof translations)[Lang];
+}) {
+  const { item, market_price, divine_to_exalted, verdict, build_fit, poe2db_url, latency_ms } = result;
+  const rarity = RARITY_STYLE[item.rarity];
+  const actionLabel: Record<VerdictAction, string> = {
+    trash: t.verdictTrash,
+    sell: t.verdictSell,
+    craft: t.verdictCraft,
+    keep: t.verdictKeep,
+  };
+
+  // Select up to 4 Top/Good mods by default for Trade filtering; fall back to 3 positive mods.
+  const itemModSet = new Set(item.mods.map((m) => m.text));
+  const isIncludedInWeaponDps = (label: string, points: number, quality: RollQuality) =>
+    item.weapon_stats !== null && points === 0 && quality === "mid" && itemModSet.has(label);
+
+  const [selectedMods, setSelectedMods] = useState<string[]>(() => {
+    const filterable = verdict.score_breakdown.filter(
+      (f) =>
+        f.points > 0 &&
+        itemModSet.has(f.label) &&
+        !(item.weapon_stats !== null && /critical hit chance|шанса критического/i.test(f.label))
+    );
+    const strong = filterable.filter((f) => f.quality === "top" || f.quality === "good");
+    const chosen = (strong.length >= 2 ? strong.slice(0, 4) : filterable.slice(0, 3)).map(
+      (f) => f.label
+    );
+    if (chosen.length > 0) return chosen;
+    return verdict.key_mods.filter((m) => itemModSet.has(m)).slice(0, 3);
+  });
+  const [tradeLoading, setTradeLoading] = useState(false);
+  const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(null);
+  const [tradeError, setTradeError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [flagged, setFlagged] = useState(false);
+
+  // Sync verdict and header price when live Trade results arrive.
+  const effectiveAction =
+    !item.unidentified &&
+    tradeResult &&
+    tradeResult.sample_count >= 1 &&
+    tradeResult.median_exalted >= minThreshold
+      ? "sell"
+      : verdict.action;
+  const effStyle = VERDICT_STYLE[effectiveAction] ?? VERDICT_STYLE.keep;
+  const approxDivRate =
+    divine_to_exalted && divine_to_exalted > 0
+      ? divine_to_exalted
+      : market_price && market_price.divine_value > 0.0001
+        ? market_price.exalted_value / market_price.divine_value
+        : null;
+
+  const handleFlag = () => {
+    if (flagged) return;
+    setFlagged(true);
+    void api.flagEvalItem({
+      item_name: item.name,
+      base_type: item.base_type,
+      item_class: item.item_class,
+      rarity: item.rarity,
+      locale: item.locale,
+      verdict_action: effectiveAction,
+      score: verdict.local_score,
+      summary: verdict.summary,
+      raw_clipboard: item.raw_text,
+    });
+  };
+
+  const handleCopyCard = () => {
+    const lines: string[] = [item.name];
+    if (item.base_type !== item.name) lines.push(item.base_type);
+    if (verdict.score_grade && verdict.local_score !== null) {
+      lines.push(`${actionLabel[verdict.action]} | Grade ${verdict.score_grade} (${verdict.local_score}/100)`);
+    } else if (market_price) {
+      lines.push(`${actionLabel[verdict.action]} | ${market_price.exalted_value.toFixed(1)} ex`);
+    } else {
+      lines.push(item.unidentified ? t.verdictIdentify : actionLabel[verdict.action]);
+    }
+    lines.push(verdict.summary);
+    if (verdict.score_breakdown.length > 0) {
+      for (const f of verdict.score_breakdown) {
+        const pts = f.points > 0 ? `+${f.points}` : `${f.points}`;
+        lines.push(`• ${f.label} (${pts})`);
+      }
+    } else if (item.rarity === "unique" && item.mods.length > 0) {
+      for (const m of item.mods.filter((mod) => mod.kind !== "rune")) {
+        const tag = m.is_overroll
+          ? " [MAX+]"
+          : m.roll_pct !== null
+            ? ` (${m.roll_pct}%)`
+            : "";
+        lines.push(`• ${m.text}${tag}`);
+      }
+    }
+    if (verdict.craft_advice) {
+      for (const line of verdict.craft_advice.split("\n")) {
+        lines.push(line.replace(/^[A-Z]\|/, "• "));
+      }
+    }
+    void navigator.clipboard.writeText(lines.join("\n"));
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+  };
+
+  const toggleMod = (modText: string) => {
+    setSelectedMods((prev) =>
+      prev.includes(modText) ? prev.filter((m) => m !== modText) : [...prev, modText]
+    );
+  };
+
+  const handleTradeSearch = async (modsOverride?: string[]) => {
+    const modsToUse = modsOverride ?? selectedMods;
+    setTradeLoading(true);
+    setTradeError(null);
+    try {
+      const est = await api.searchTradeSimilar(item, modsToUse);
+      setTradeResult(est);
+    } catch (e) {
+      setTradeError(String(e));
+    } finally {
+      setTradeLoading(false);
+    }
+  };
+
+  const handleRelaxAndRetry = () => {
+    if (selectedMods.length <= 1) return;
+    // Drop the last (lowest-scoring) selected mod and immediately re-run Trade API search
+    const nextMods = selectedMods.slice(0, selectedMods.length - 1);
+    setSelectedMods(nextMods);
+    void handleTradeSearch(nextMods);
+  };
+
+  return (
+    <div className="flex max-h-full flex-col overflow-hidden rounded-[5px] border border-[#40382d] bg-[#101014]/96 shadow-[0_16px_44px_rgba(0,0,0,0.9)]">
+      {/* Top Rarity Bar */}
+      <div className={`h-[3px] w-full shrink-0 ${rarity.topRule}`} />
+
+      {/* Item Header */}
+      <div
+        onMouseDown={startOverlayDrag}
+        data-tauri-drag-region
+        className="poe-header-glow select-none cursor-grab active:cursor-grabbing flex items-start justify-between gap-2 border-b border-[#27242a] px-3.5 py-2.5"
+      >
+        <div className="min-w-0">
+          <div className={`truncate text-[15px] font-bold leading-snug ${rarity.title}`}>
+            {item.name}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[#9c958a]">
+            {item.base_type !== item.name && <span className="truncate">{item.base_type}</span>}
+            {item.item_level !== null && <span>ilvl {item.item_level}</span>}
+            {(item.open_prefixes !== null || item.open_suffixes !== null) && (
+              <span className="font-medium text-[#e9c983]">
+                {item.open_prefixes ?? 0}P / {item.open_suffixes ?? 0}S
+              </span>
+            )}
+            {item.rarity === "unique" && item.avg_roll_pct !== null && (
+              <span
+                className={`font-medium ${
+                  item.avg_roll_pct >= 80
+                    ? "text-[#78e0a1]"
+                    : item.avg_roll_pct <= 30
+                      ? "text-[#a7a095]"
+                      : "text-[#e9c983]"
+                }`}
+              >
+                Roll {item.avg_roll_pct}%
+              </span>
+            )}
+            {item.has_overroll && (
+              <span className="rounded bg-[#2b2213] border border-[#b58d3e] px-1 text-[10px] font-bold text-[#f0d084]">
+                Overroll
+              </span>
+            )}
+            {item.corrupted && <span className="font-medium text-[#f06e6e]">{t.corrupted}</span>}
+            {item.unidentified && (
+              <span className="font-medium text-[#ebca7a]">{t.unidentified}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            onClick={handleFlag}
+            title={item.locale === "ru" ? "Пометить в логе как спорную оценку" : "Flag in eval log for review"}
+            className={`rounded p-1 transition ${
+              flagged
+                ? "bg-[#3d2914] text-[#f0b454]"
+                : "text-[#756f66] hover:bg-[#232128] hover:text-[#ece7dc]"
+            }`}
+          >
+            <Flag className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={handleCopyCard}
+            title="Copy"
+            className="rounded p-1 text-[#756f66] transition hover:bg-[#232128] hover:text-[#ece7dc]"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-[#63d491]" /> : <Copy className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            onClick={onTogglePin}
+            title={t.pin}
+            className={`rounded p-1 transition ${
+              pinned
+                ? "bg-[#d4b06a]/15 text-[#e9c983]"
+                : "text-[#756f66] hover:bg-[#232128] hover:text-[#ece7dc]"
+            }`}
+          >
+            <Pin className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={onClose}
+            title={t.close}
+            className="rounded p-1 text-[#756f66] hover:bg-[#232128] hover:text-[#ece7dc]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Verdict & Price */}
+      <div
+        className={`flex items-center justify-between gap-3 border-b border-[#242128] px-3.5 py-2.5 ${effStyle.stripBg}`}
+      >
+        <div className="flex items-center gap-3">
+          {verdict.score_grade && (
+            <span
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[4px] text-lg font-black ${
+                GRADE_BADGE[verdict.score_grade] ?? GRADE_BADGE.C
+              }`}
+            >
+              {verdict.score_grade}
+            </span>
+          )}
+          <div>
+            <div className={`text-[14px] font-extrabold tracking-wide ${effStyle.text}`}>
+              {item.unidentified ? t.verdictIdentify : actionLabel[effectiveAction]}
+            </div>
+            {verdict.local_score !== null && (
+              <div className="mt-1 flex items-center gap-2">
+                <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[#242229]">
+                  <div
+                    className={`h-full rounded-full ${effStyle.bar}`}
+                    style={{ width: `${verdict.local_score}%` }}
+                  />
+                </div>
+                <span className="text-xs font-bold text-[#ece7dc]">
+                  {verdict.local_score}
+                  <span className="font-normal text-[#857e73]">/100</span>
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {tradeResult && tradeResult.sample_count > 0 ? (
+          <div className="text-right">
+            <div className="text-base font-bold text-[#f0d084]">
+              ~{tradeResult.median_exalted.toFixed(1)} ex
+            </div>
+            <div className="text-[11px] text-[#948c80]">
+              {approxDivRate && tradeResult.median_exalted >= approxDivRate * 0.5
+                ? `~${(tradeResult.median_exalted / approxDivRate).toFixed(2)} div · `
+                : ""}
+              trade ({tradeResult.total_matches} lots)
+            </div>
+          </div>
+        ) : (
+          market_price && (
+            <div className="text-right">
+              <div className="text-base font-bold text-[#f0d084]">
+                {market_price.exalted_value >= 1
+                  ? `${market_price.exalted_value.toFixed(1)} ex`
+                  : `${market_price.exalted_value.toFixed(2)} ex`}
+              </div>
+              {item.stack_size && item.stack_size[0] > 1 && (
+                <div className="text-[11px] font-semibold text-[#78e0a1]">
+                  ×{item.stack_size[0]} ={" "}
+                  {(market_price.exalted_value * item.stack_size[0]).toFixed(1)} ex
+                  {market_price.divine_value * item.stack_size[0] >= 0.1 && (
+                    <span className="ml-1 font-normal text-[#b5afa5]">
+                      ({(market_price.divine_value * item.stack_size[0]).toFixed(2)} div)
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="text-[11px] text-[#948c80]">
+                {market_price.divine_value >= 0.05
+                  ? `${market_price.divine_value.toFixed(2)} div · ${market_price.source}`
+                  : market_price.source}
+              </div>
+            </div>
+          )
+        )}
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="overflow-y-auto px-3.5 py-2.5 space-y-2.5">
+        {/* Build Fit Strip (only shown when active build matches/warns) */}
+        {build_fit && build_fit.notes.length > 0 && (
+          <div className="rounded-[4px] border border-[#2d3642] bg-[#12171f] px-2.5 py-1.5 space-y-0.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[#7ca4cc]">
+              {t.buildFitLabel}: {build_fit.build_name}
+            </div>
+            {build_fit.notes.map((n, i) => (
+              <div
+                key={i}
+                className={`text-xs ${
+                  n.kind === "positive"
+                    ? "text-[#78e0a1]"
+                    : n.kind === "warning"
+                      ? "text-[#f28d8d]"
+                      : "text-[#b8b1a6]"
+                }`}
+              >
+                • {n.text}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <p className="text-[12.5px] leading-snug text-[#d4cec3]">{verdict.summary}</p>
+
+        {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
+        {verdict.score_breakdown.length > 0 && (
+          <div className="space-y-1 border-t border-[#232026] pt-2">
+            {verdict.score_breakdown.slice(0, 7).map((f, idx) => {
+              const st = ROLL_ROW[f.quality];
+              const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
+              const pts = inDps
+                ? item.locale === "ru"
+                  ? "в DPS"
+                  : "in DPS"
+                : f.points > 0
+                  ? `+${f.points}`
+                  : `${f.points}`;
+              const isFilterable =
+                itemModSet.has(f.label) &&
+                !inDps &&
+                !(item.weapon_stats !== null && /critical hit chance|шанса критического/i.test(f.label));
+              const checked = selectedMods.includes(f.label);
+
+              return (
+                <div
+                  key={idx}
+                  title={f.label}
+                  className={`flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${st.rowBg}`}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${st.stripe}`} />
+                    {isFilterable && (
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleMod(f.label)}
+                        className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#d4b06a]"
+                      />
+                    )}
+                    {f.tier !== null && (
+                      <span className="shrink-0 rounded bg-[#2a241b] px-1 py-0.5 text-[10px] font-bold leading-none text-[#e9c983]">
+                        T{f.tier}
+                      </span>
+                    )}
+                    <span className={`truncate ${st.text}`}>{f.label}</span>
+                  </div>
+                  <span className={`shrink-0 font-mono text-xs font-bold ${st.pts}`}>
+                    {pts}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Unique Mods & Roll Quality with Trade Filter Checkboxes */}
+        {verdict.score_breakdown.length === 0 &&
+          item.rarity === "unique" &&
+          item.mods.length > 0 && (
+            <div className="space-y-1 border-t border-[#232026] pt-2">
+              {item.mods
+                .filter((m) => m.kind !== "rune")
+                .slice(0, 7)
+                .map((m, idx) => {
+                  const isFilterable =
+                    m.kind !== "implicit" && m.values.length > 0;
+                  const checked = selectedMods.includes(m.text);
+                  const stripe = m.is_overroll
+                    ? "bg-[#e3b95d]"
+                    : m.roll_pct !== null && m.roll_pct >= 80
+                      ? "bg-[#4eb87a]"
+                      : m.roll_pct !== null && m.roll_pct <= 25
+                        ? "bg-[#4f4b44]"
+                        : "bg-[#6d85a3]";
+                  const rowBg = m.is_overroll
+                    ? "bg-[#261f12]/90"
+                    : m.roll_pct !== null && m.roll_pct >= 80
+                      ? "bg-[#122018]/75"
+                      : "bg-[#15151a]/60";
+                  const textCls = m.is_overroll
+                    ? "text-[#f2d68d] font-medium"
+                    : m.roll_pct !== null && m.roll_pct >= 80
+                      ? "text-[#b6eccb]"
+                      : m.kind === "implicit"
+                        ? "text-[#b5afa5]"
+                        : "text-[#d4cec3]";
+                  const badgeText = m.is_overroll
+                    ? "MAX+"
+                    : m.roll_pct !== null
+                      ? `${m.roll_pct}%`
+                      : null;
+                  const badgeCls = m.is_overroll
+                    ? "text-[#f0c766]"
+                    : m.roll_pct !== null && m.roll_pct >= 80
+                      ? "text-[#63d491]"
+                      : m.roll_pct !== null && m.roll_pct <= 25
+                        ? "text-[#7a746a]"
+                        : "text-[#9fb3cc]";
+
+                  return (
+                    <div
+                      key={idx}
+                      title={m.text}
+                      className={`flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${rowBg}`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${stripe}`} />
+                        {isFilterable && (
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMod(m.text)}
+                            className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#d4b06a]"
+                          />
+                        )}
+                        {m.kind === "implicit" && (
+                          <span className="shrink-0 rounded bg-[#222028] px-1 py-0.5 text-[10px] font-medium leading-none text-[#9c958a]">
+                            {item.locale === "ru" ? "собств." : "impl."}
+                          </span>
+                        )}
+                        <span className={`truncate ${textCls}`}>{m.text}</span>
+                      </div>
+                      {badgeText && (
+                        <span className={`shrink-0 font-mono text-xs font-bold ${badgeCls}`}>
+                          {badgeText}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+          )}
+
+        {/* Live Trade API Result Strip */}
+        {tradeError && (
+          <div className="rounded-[3px] border border-[#6b3034] bg-[#211113] px-2.5 py-1.5 text-xs text-[#f28d8d]">
+            {tradeError}
+          </div>
+        )}
+        {tradeResult && (
+          <div className="rounded-[4px] border border-[#3d3426] bg-[#171513] px-3 py-2 text-xs space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              {tradeResult.sample_count > 0 ? (
+                <span className="font-bold text-[#f0d084]">
+                  {tradeResult.min_exalted.toFixed(1)} – {tradeResult.max_exalted.toFixed(1)} ex{" "}
+                  <span className="font-normal text-[#b5afa5]">
+                    ({t.tradeMedian} {tradeResult.median_exalted.toFixed(1)} ex)
+                  </span>
+                </span>
+              ) : (
+                <span className="text-[#a7a095]">{t.tradeNoMatches}</span>
+              )}
+              <button
+                onClick={() => void api.openUrl(tradeResult.trade_url)}
+                className="flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[#e9c983] hover:underline"
+              >
+                {t.tradeOpenSite}
+                <ExternalLink className="h-3 w-3" />
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[#8f887d]">
+              <span className="flex items-center gap-1.5">
+                <span>
+                  {tradeResult.total_matches} lots
+                  {tradeResult.trimmed_outliers > 0
+                    ? ` · ${tradeResult.trimmed_outliers} ${t.tradeTrimmed}`
+                    : ""}
+                </span>
+                {tradeResult.sample_count > 0 && (
+                  <span
+                    className={
+                      tradeResult.median_exalted >= minThreshold
+                        ? "font-semibold text-[#6ce09b]"
+                        : "text-[#cf7878]"
+                    }
+                  >
+                    ·{" "}
+                    {tradeResult.median_exalted >= minThreshold
+                      ? `≥ ${minThreshold} ex`
+                      : `< ${minThreshold} ex`}
+                  </span>
+                )}
+              </span>
+              {tradeResult.sample_count === 0 && selectedMods.length > 1 && (
+                <button
+                  onClick={handleRelaxAndRetry}
+                  disabled={tradeLoading}
+                  className="font-semibold text-[#e9c983] hover:underline disabled:opacity-50"
+                >
+                  {t.tradeRelaxRetry}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Craft Hints */}
+        {verdict.craft_advice && <CraftAdviceBlock advice={verdict.craft_advice} lang={item.locale} />}
+      </div>
+
+      {/* Footer */}
+      <div className="flex items-center justify-between border-t border-[#232026] bg-[#0c0c10] px-3.5 py-2 text-[11px] text-[#7a746a]">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void handleTradeSearch()}
+            disabled={tradeLoading}
+            className="flex items-center gap-1 rounded-[3px] border border-[#4a3f2d] bg-[#1c1813] px-2 py-0.5 text-[11px] font-semibold text-[#e9c983] transition hover:bg-[#29231a] disabled:opacity-50"
+          >
+            <Search className="h-3 w-3" />
+            {tradeLoading ? t.tradeSearching : t.tradeSearchBtn}
+          </button>
+          <button
+            onClick={() => void api.openUrl(poe2db_url)}
+            className="flex items-center gap-1 rounded-[3px] border border-[#2f2c33] bg-[#16151a] px-2 py-0.5 text-[11px] text-[#b8b1a6] transition hover:border-[#4a444f] hover:text-[#ece7dc]"
+          >
+            {t.poe2dbBtn}
+            <ExternalLink className="h-2.5 w-2.5" />
+          </button>
+        </div>
+
+        <span>
+          {verdict.from_ai ? verdict.model_used : t.badgeFree} · {latency_ms}ms · ≥{minThreshold}ex
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function CraftAdviceBlock({ advice, lang }: { advice: string; lang: Lang }) {
+  const ru = lang === "ru";
+  const lines = advice
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const isStructured = lines.every((l) => /^[A-Z]\|/.test(l));
+
+  if (!isStructured) {
+    return (
+      <div className="rounded-[3px] border-l-[3px] border-[#d4b06a] bg-[#1c1813] px-3 py-1.5 text-xs text-[#e3cb96]">
+        {advice}
+      </div>
+    );
+  }
+
+  const tagMeta: Record<string, { label: string; cls: string }> = {
+    P: {
+      label: ru ? "+П" : "+P",
+      cls: "bg-[#2a2216] text-[#f0d084] border-[#614e2c]",
+    },
+    S: {
+      label: ru ? "+С" : "+S",
+      cls: "bg-[#182330] text-[#89b9e6] border-[#355270]",
+    },
+    Q: {
+      label: "+20%",
+      cls: "bg-[#14261c] text-[#78e0a1] border-[#2e6143]",
+    },
+    A: {
+      label: ru ? "Аноинт" : "Anoint",
+      cls: "bg-[#251b2b] text-[#c79ce8] border-[#523966]",
+    },
+    R: {
+      label: ru ? "Гнёзда" : "Runes",
+      cls: "bg-[#222026] text-[#d4cec3] border-[#45414d]",
+    },
+    F: {
+      label: "6/6",
+      cls: "bg-[#261a1c] text-[#eb9b9b] border-[#5e383d]",
+    },
+  };
+
+  return (
+    <div className="rounded-[4px] border border-[#2d2720] bg-[#151311] px-2.5 py-1.5 space-y-1">
+      {lines.map((line, i) => {
+        const code = line[0];
+        const text = line.slice(2);
+        const meta = tagMeta[code] ?? {
+          label: code,
+          cls: "bg-[#242228] text-[#d4cec3] border-[#3d3945]",
+        };
+        return (
+          <div key={i} className="flex items-center gap-2 text-xs leading-tight">
+            <span
+              className={`shrink-0 rounded-[2px] border px-1.5 py-[1px] font-mono text-[10px] font-bold ${meta.cls}`}
+            >
+              {meta.label}
+            </span>
+            <span className="truncate text-[#dcd5c9]">{text}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
