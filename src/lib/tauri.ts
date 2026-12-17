@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AiModelsResult,
   AppSettings,
+  AskAiResult,
   BuildContext,
+  CachedPrice,
   CheckResult,
   GggCharacterSummary,
   MarketSyncInfo,
@@ -31,6 +34,12 @@ export const api = {
       model,
       apiKey: apiKey && apiKey.trim().length > 0 ? apiKey.trim() : null,
     }),
+  fetchAiModels: (baseUrl: string, apiKey?: string, currentModel?: string) =>
+    invoke<AiModelsResult>("fetch_ai_models", {
+      baseUrl,
+      apiKey: apiKey && apiKey.trim().length > 0 ? apiKey.trim() : null,
+      currentModel: currentModel && currentModel.trim().length > 0 ? currentModel.trim() : null,
+    }),
   evaluateRawItem: (rawText: string, showOverlay: boolean) =>
     invoke<CheckResult>("evaluate_raw_item", { rawText, showOverlay }),
   importPob2Build: (input: string) =>
@@ -44,6 +53,19 @@ export const api = {
     invoke<BuildContext>("ggg_refresh_character", { characterName }),
   searchTradeSimilar: (item: ParsedItem, selectedMods: string[]) =>
     invoke<TradeEstimate>("search_trade_similar", { item, selectedMods }),
+  askAiForItem: (
+    item: ParsedItem,
+    marketPrice: CachedPrice | null,
+    divineToExalted: number | null,
+    tradeEstimate: TradeEstimate | null
+  ) =>
+    invoke<AskAiResult>("ask_ai_for_item", {
+      item,
+      marketPrice,
+      divineToExalted,
+      tradeEstimate,
+    }),
+  getTradeCooldownSecs: () => invoke<number>("get_trade_cooldown_secs"),
   flagEvalItem: (payload: {
     item_name: string;
     base_type: string;
@@ -53,6 +75,10 @@ export const api = {
     verdict_action: string;
     score: number | null;
     summary: string;
+    engine?: string;
+    price_info?: string | null;
+    trade_url?: string | null;
+    breakdown?: string | null;
     raw_clipboard: string;
   }) => invoke<void>("flag_eval_item", { payload }),
   getEvalLogPath: () => invoke<string>("get_eval_log_path"),
@@ -60,6 +86,7 @@ export const api = {
     invoke<PassiveCheckResult>("evaluate_passive_text", { input, showOverlay }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   hideOverlay: () => invoke<void>("hide_overlay"),
+  setOverlayPinned: (pinned: boolean) => invoke<void>("set_overlay_pinned", { pinned }),
   openSettings: () => invoke<void>("open_settings"),
   getAppVersion: () => invoke<string>("get_app_version"),
   checkForUpdate: () => invoke<UpdateCheckResult>("check_for_update"),
@@ -68,4 +95,8 @@ export const api = {
     listen<UpdateProgress>("updater:progress", (ev) => cb(ev.payload)),
   onOverlayEvent: (cb: (payload: OverlayEvent) => void): Promise<UnlistenFn> =>
     listen<OverlayEvent>("overlay:event", (ev) => cb(ev.payload)),
+  onOverlayDismiss: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("overlay:dismiss", () => cb()),
+  onOverlayMouseMoved: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("overlay:mouse-moved", () => cb()),
 };

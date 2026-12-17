@@ -3,7 +3,9 @@ pub mod scorer;
 
 pub use locale::{GameLocale, ItemRarity};
 pub use scorer::{score_rare_item, LocalScoreReport, RollQuality, ScoreFactor};
-use locale::{detect_locale, parse_rarity, ru_to_en_market_name, LocaleSpec};
+use locale::{
+    detect_locale, parse_rarity, ru_to_en_dynamic_market_name, LocaleSpec,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -180,8 +182,7 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
     };
     let canonical_lookup_name = match spec.locale {
         GameLocale::En => lookup_source.clone(),
-        GameLocale::Ru => ru_to_en_market_name(lookup_source)
-            .map(String::from)
+        GameLocale::Ru => ru_to_en_dynamic_market_name(lookup_source)
             .unwrap_or_else(|| lookup_source.clone()),
     };
 

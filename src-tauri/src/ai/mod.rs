@@ -1,4 +1,5 @@
 use crate::build::{BuildContext, BuildFitReport};
+use crate::market::trade_api::TradeEstimate;
 use crate::parser::{score_rare_item, AffixType, ItemRarity, ModKind, ParsedItem, ScoreFactor};
 use crate::passive::calc::NodeDeltaReport;
 use crate::storage::{AppSettings, CachedPrice};
@@ -23,8 +24,60 @@ pub enum ModelTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiModelOption {
+    pub id: String,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiModelsResult {
+    pub models: Vec<AiModelOption>,
+    pub current_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskAiResult {
+    pub verdict: ItemVerdict,
+    pub remaining_today: Option<u32>,
+    pub daily_limit: Option<u32>,
+    pub used_cloud: bool,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudAiResponse {
+    content: Option<String>,
+    model: Option<String>,
+    remaining_today: Option<u32>,
+    daily_limit: Option<u32>,
+    message: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsListResponse {
+    #[serde(default)]
+    data: Vec<RawModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModelEntry {
+    id: String,
+    #[serde(default)]
+    pricing: Option<RawModelPricing>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModelPricing {
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemVerdict {
     pub action: VerdictAction,
+    #[serde(default)]
+    pub action_label: Option<String>,
     pub summary: String,
     pub craft_advice: Option<String>,
     pub key_mods: Vec<String>,
@@ -124,9 +177,11 @@ impl AiClient {
             return Ok(quest_item_verdict(item, response_lang));
         }
 
-        // Use local evaluation when AI is off, key is missing, or price is already cached.
+        // Use local evaluation when AI auto-run is off, key is missing, plain Normal base, or price is already cached.
         if !settings.ai_enabled
+            || !settings.ai_auto_evaluate
             || (!is_local && key.is_none())
+            || item.rarity == ItemRarity::Normal
             || (settings.ai_skip_priced_items && market_price.is_some())
         {
             return Ok(deterministic_fallback(
@@ -137,7 +192,148 @@ impl AiClient {
             ));
         }
 
-        // Precompute local highlights/score for rare gear to enrich the overlay card alongside AI
+        self.call_byok_llm(
+            settings,
+            key,
+            item,
+            market_price,
+            divine_to_exalted,
+            None,
+            build_ctx,
+            build_fit,
+            response_lang,
+            tier,
+        )
+        .await
+    }
+
+    /// On-demand AI analysis triggered from the overlay button.
+    /// Uses the user's own API key (BYOK) when configured, otherwise falls back to the rate-limited Cloud AI proxy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_on_demand(
+        &self,
+        settings: &AppSettings,
+        api_key: Option<&str>,
+        cloud_endpoint: &str,
+        item: &ParsedItem,
+        market_price: Option<&CachedPrice>,
+        divine_to_exalted: Option<f64>,
+        trade_estimate: Option<&TradeEstimate>,
+        build_ctx: Option<&BuildContext>,
+        build_fit: Option<&BuildFitReport>,
+        response_lang: &str,
+    ) -> Result<AskAiResult, String> {
+        let started = std::time::Instant::now();
+        let is_local = Self::is_local_endpoint(&settings.ai_base_url);
+        let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+
+        if settings.ai_enabled && (is_local || key.is_some()) {
+            let verdict = self
+                .call_byok_llm(
+                    settings,
+                    key,
+                    item,
+                    market_price,
+                    divine_to_exalted,
+                    trade_estimate,
+                    build_ctx,
+                    build_fit,
+                    response_lang,
+                    ModelTier::Fast,
+                )
+                .await?;
+            return Ok(AskAiResult {
+                verdict,
+                remaining_today: None,
+                daily_limit: None,
+                used_cloud: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+
+        if cloud_endpoint.is_empty() {
+            return Err(if response_lang == "ru" {
+                "Подключите свой API-ключ в Настройках для AI-разбора.".to_string()
+            } else {
+                "Configure an API key in Settings to use AI analysis.".to_string()
+            });
+        }
+
+        let pre_score = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
+            Some(score_rare_item(item))
+        } else {
+            None
+        };
+        let user_payload = build_item_prompt_context(
+            item,
+            market_price,
+            divine_to_exalted,
+            pre_score.as_ref(),
+            trade_estimate,
+            build_ctx,
+            build_fit,
+            settings.min_value_exalted,
+        );
+
+        let url = format!("{}/v1/ai", cloud_endpoint.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({
+                "item_context": user_payload,
+                "lang": response_lang,
+                "min_exalted": settings.min_value_exalted,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Cloud AI request failed: {e}"))?;
+
+        let status = resp.status();
+        let parsed_resp: CloudAiResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Cloud AI HTTP {status}: invalid JSON ({e})"))?;
+
+        if !status.is_success() {
+            let msg = parsed_resp
+                .message
+                .or(parsed_resp.error)
+                .unwrap_or_else(|| format!("Cloud AI HTTP {status}"));
+            return Err(msg);
+        }
+
+        let content = parsed_resp
+            .content
+            .ok_or_else(|| "Cloud AI returned empty response".to_string())?;
+        let model = parsed_resp
+            .model
+            .unwrap_or_else(|| "cloud-ai".to_string());
+        let verdict = parse_ai_verdict_json(&content, pre_score.as_ref(), &model)?;
+
+        Ok(AskAiResult {
+            verdict,
+            remaining_today: parsed_resp.remaining_today,
+            daily_limit: parsed_resp.daily_limit,
+            used_cloud: true,
+            latency_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_byok_llm(
+        &self,
+        settings: &AppSettings,
+        key: Option<&str>,
+        item: &ParsedItem,
+        market_price: Option<&CachedPrice>,
+        divine_to_exalted: Option<f64>,
+        trade_estimate: Option<&TradeEstimate>,
+        build_ctx: Option<&BuildContext>,
+        build_fit: Option<&BuildFitReport>,
+        response_lang: &str,
+        tier: ModelTier,
+    ) -> Result<ItemVerdict, String> {
+        let is_local = Self::is_local_endpoint(&settings.ai_base_url);
         let pre_score = if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
             Some(score_rare_item(item))
         } else {
@@ -153,20 +349,22 @@ impl AiClient {
         }
 
         let lang_instruction = if response_lang == "ru" {
-            "Respond strictly in concise Russian (poe2 gaming terminology allowed: экзы, дивайны, префикс, суффикс, крафт)."
+            "Respond strictly in concise Russian (PoE 2 terms allowed: экзы, дивайны, префикс, суффикс, крафт, омен)."
         } else {
             "Respond strictly in concise English."
         };
 
         let system_prompt = format!(
-            "You are a veteran Path of Exile 2 trade & crafting assistant inside a minimal in-game overlay.\n\
-            STRICT RULES:\n\
-            1. NEVER invent or hallucinate exact currency prices. Only cite exact market numbers if provided in `market_price`.\n\
-            2. Respect the player's minimum sell threshold ({:.1} Exalted Orbs).\n\
-            3. For Rare items without live market price, judge mod synergy, item level, weapon DPS/defences, open prefixes/suffixes (if known), and pick the 2-3 most valuable mods for trade lookup.\n\
-            4. Keep `summary` under 180 characters and `craft_advice` under 130 characters.\n\
-            5. {lang_instruction}\n\
-            6. Output ONLY raw JSON matching this schema (no markdown fences):\n\
+            "You are a strict, veteran Path of Exile 2 trade & crafting assistant inside a compact in-game overlay.\n\
+            POE 2 RULES:\n\
+            1. NEVER invent exact currency prices. Cite market numbers ONLY if provided in `Verified Market Price` or `Live Trade Estimate`.\n\
+            2. Tier numbering: T1 is BEST, higher numbers are lower tiers. Judge by ACTUAL STAT VALUES (Life, Res, DPS, Spirit, +Skills, MS), NOT tier number alone — Life/Armour/Damage have 10+ tiers so T4-T5 (+100 Life, 28% Res) are still solid rolls.\n\
+            3. NO Crafting Bench exists in PoE 2 — never suggest 'adding a crafted mod'. Crafting uses Exalted Orbs, Omens, Essences, Chaos, Vaal, Runes/Soul Cores.\n\
+            4. Attack weapons at ilvl 65+ with low DPS (<150 tDPS 1H / <260 tDPS 2H) and weak stats are `trash` — never `sell` or `craft`.\n\
+            5. Respect `Local Heuristic Baseline` as a strong anchor: do NOT mark Grade A/S (score >= 65) items as `trash` unless there is a concrete fatal flaw (e.g. endgame boots with 0% MS, or low-DPS weapon). For `sell`/`keep` items with open prefix/suffix slots, include concise `craft_advice` on whether an Exalt/Omen is worthwhile; set `craft_advice` to `null` for `trash` or full 0P/0S items.\n\
+            6. Respect the player's minimum sell threshold ({:.1} Exalted).\n\
+            7. Keep `summary` under 170 chars and `craft_advice` under 120 chars. {lang_instruction}\n\
+            8. Output ONLY raw JSON (no markdown fences):\n\
             {{\"action\":\"trash\"|\"sell\"|\"craft\"|\"keep\",\"summary\":\"...\",\"craft_advice\":null|\"...\",\"key_mods\":[\"...\"],\"estimated_tier\":\"vendor\"|\"low\"|\"mid\"|\"high\"|\"chase\"}}",
             settings.min_value_exalted
         );
@@ -175,6 +373,8 @@ impl AiClient {
             item,
             market_price,
             divine_to_exalted,
+            pre_score.as_ref(),
+            trade_estimate,
             build_ctx,
             build_fit,
             settings.min_value_exalted,
@@ -197,8 +397,8 @@ impl AiClient {
                     content: user_payload,
                 },
             ],
-            temperature: 0.15,
-            max_tokens: 280,
+            temperature: 0.0,
+            max_tokens: 800,
         };
 
         let mut req = self.http.post(&endpoint).json(&req_body);
@@ -211,7 +411,7 @@ impl AiClient {
         // OpenRouter recommended optional headers
         if settings.ai_base_url.contains("openrouter.ai") {
             req = req
-                .header("HTTP-Referer", "https://github.com/poe2-ai-assistant")
+                .header("HTTP-Referer", "https://github.com/StiJans/poe2-ai-assistant")
                 .header("X-Title", "PoE2 AI Assistant");
         }
 
@@ -239,40 +439,7 @@ impl AiClient {
             .and_then(|c| c.message.content)
             .ok_or_else(|| "AI returned empty response".to_string())?;
 
-        let cleaned = extract_json_object(&content);
-        let parsed: RawAiVerdict = serde_json::from_str(cleaned)
-            .map_err(|e| format!("Failed to parse AI verdict JSON: {e}"))?;
-
-        let action = match parsed.action.trim().to_lowercase().as_str() {
-            "sell" => VerdictAction::Sell,
-            "craft" => VerdictAction::Craft,
-            "keep" => VerdictAction::Keep,
-            _ => VerdictAction::Trash,
-        };
-
-        Ok(ItemVerdict {
-            action,
-            summary: parsed.summary.trim().to_string(),
-            craft_advice: parsed
-                .craft_advice
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            key_mods: parsed.key_mods.into_iter().take(3).collect(),
-            highlights: pre_score.as_ref().map(|s| s.highlights.clone()).unwrap_or_default(),
-            local_score: pre_score.as_ref().map(|s| s.score),
-            score_grade: pre_score.as_ref().map(|s| s.grade.clone()),
-            score_breakdown: pre_score
-                .as_ref()
-                .map(|s| s.breakdown.clone())
-                .unwrap_or_default(),
-            estimated_tier: if parsed.estimated_tier.is_empty() {
-                "low".to_string()
-            } else {
-                parsed.estimated_tier.to_lowercase()
-            },
-            model_used: model.to_string(),
-            from_ai: true,
-        })
+        parse_ai_verdict_json(&content, pre_score.as_ref(), model)
     }
 
     /// Lightweight connectivity check for Settings ("Test Connection").
@@ -319,6 +486,167 @@ impl AiClient {
         }
 
         Ok(format!("Connected to {model}"))
+    }
+
+    /// Fetches chat models from an OpenAI-compatible `/models` endpoint and checks
+    /// whether `current_model` is still listed by the provider.
+    pub async fn fetch_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+        current_model: Option<&str>,
+    ) -> Result<AiModelsResult, String> {
+        let is_local = Self::is_local_endpoint(base_url);
+        let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+        let endpoint = format!("{}/models", base_url.trim_end_matches('/'));
+
+        let mut req = self.http.get(&endpoint);
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        } else if is_local {
+            req = req.bearer_auth("local");
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch models: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(140).collect();
+            return Err(format!("HTTP {status}: {snippet}"));
+        }
+
+        let list: ModelsListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid /models JSON: {e}"))?;
+
+        let cur_norm = current_model
+            .map(|s| s.trim().trim_start_matches("models/").to_lowercase())
+            .filter(|s| !s.is_empty());
+        let current_available = match &cur_norm {
+            Some(target) => list.data.iter().any(|m| {
+                m.id.trim()
+                    .trim_start_matches("models/")
+                    .eq_ignore_ascii_case(target)
+            }),
+            None => false,
+        };
+
+        let is_openrouter = base_url.to_lowercase().contains("openrouter.ai");
+        let mut out: Vec<AiModelOption> = list
+            .data
+            .into_iter()
+            .filter_map(|m| {
+                let id = m.id.trim().trim_start_matches("models/").to_string();
+                let lower = id.to_lowercase();
+                if id.is_empty()
+                    || lower.contains(":batch")
+                    || lower.contains(":free")
+                    || lower.contains(":extended")
+                    || lower.contains(":thinking")
+                    || lower.contains("-image")
+                    || lower.contains("embedding")
+                    || lower.contains("whisper")
+                    || lower.contains("tts")
+                    || lower.contains("dall-e")
+                    || lower.contains("moderation")
+                    || lower.contains("sora")
+                    || lower.contains("realtime")
+                    || lower.contains("audio")
+                    || lower.contains("transcribe")
+                    || lower.contains("imagen")
+                    || lower.contains("veo")
+                    || lower.contains("preview")
+                    || lower.contains("reasoner")
+                    || lower.contains("thinking")
+                    || lower.contains("coder")
+                    || lower.contains("cyber")
+                    || lower.contains("-2024-")
+                    || lower.contains("-2025-")
+                    || lower.contains("-2026-")
+                {
+                    return None;
+                }
+
+                let prompt_per_m = m
+                    .pricing
+                    .and_then(|pr| pr.prompt)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|p| p * 1_000_000.0);
+
+                if is_openrouter {
+                    let is_auto = lower == "openrouter/auto";
+                    let is_fast_family = lower.starts_with("google/gemini-") && lower.contains("flash")
+                        || lower.starts_with("openai/gpt-")
+                            && (lower.contains("mini") || lower.contains("nano"))
+                        || lower.starts_with("deepseek/deepseek-chat")
+                        || lower.starts_with("anthropic/claude-haiku");
+                    if !is_auto && !is_fast_family {
+                        return None;
+                    }
+                    // Skip overly expensive models (> $1.20 / 1M prompt tokens)
+                    if !is_auto && prompt_per_m.is_some_and(|p| p > 1.20) {
+                        return None;
+                    }
+                } else if !is_local {
+                    // For direct OpenAI / Gemini / DeepSeek endpoints, keep fast non-reasoning chat models.
+                    let is_fast = lower.contains("flash")
+                        || lower.contains("mini")
+                        || lower.contains("nano")
+                        || lower == "deepseek-chat"
+                        || lower == "gpt-4o";
+                    if !is_fast {
+                        return None;
+                    }
+                }
+
+                let hint = if lower == "openrouter/auto" {
+                    "auto".to_string()
+                } else if let Some(per_m) = prompt_per_m {
+                    if per_m > 0.0 && per_m < 100.0 {
+                        format!("${per_m:.2}/1M")
+                    } else if per_m == 0.0 {
+                        "free".to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                Some(AiModelOption { id, hint })
+            })
+            .collect();
+
+        let priority = |id: &str| -> u8 {
+            let l = id.to_lowercase();
+            if l == "openrouter/auto" {
+                0
+            } else if l.contains("gemini-3.5-flash-lite") || l.contains("gpt-5-mini") || l.contains("gpt-4o-mini") {
+                1
+            } else if l.starts_with("google/gemini-3") || l.starts_with("gemini-") {
+                2
+            } else if l.starts_with("openai/gpt-") || l.starts_with("gpt-") {
+                3
+            } else if l.starts_with("deepseek/") || l.starts_with("deepseek-") {
+                4
+            } else if l.starts_with("anthropic/claude-haiku") {
+                5
+            } else {
+                6
+            }
+        };
+
+        out.sort_by(|a, b| priority(&a.id).cmp(&priority(&b.id)).then_with(|| a.id.cmp(&b.id)));
+        out.dedup_by(|a, b| a.id == b.id);
+        out.truncate(if is_local { 25 } else { 15 });
+        Ok(AiModelsResult {
+            models: out,
+            current_available,
+        })
     }
 
     /// Formats precomputed `StatEngine` deltas into a short explanation.
@@ -444,10 +772,58 @@ impl Default for AiClient {
     }
 }
 
+fn parse_ai_verdict_json(
+    content: &str,
+    pre_score: Option<&crate::parser::LocalScoreReport>,
+    model: &str,
+) -> Result<ItemVerdict, String> {
+    let cleaned = extract_json_object(content);
+    let parsed: RawAiVerdict = serde_json::from_str(cleaned)
+        .map_err(|e| format!("Failed to parse AI verdict JSON: {e}"))?;
+
+    let action = match parsed.action.trim().to_lowercase().as_str() {
+        "sell" => VerdictAction::Sell,
+        "craft" => VerdictAction::Craft,
+        "keep" => VerdictAction::Keep,
+        _ => VerdictAction::Trash,
+    };
+
+    Ok(ItemVerdict {
+        action,
+        action_label: None,
+        summary: parsed.summary.trim().to_string(),
+        craft_advice: parsed
+            .craft_advice
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        key_mods: parsed.key_mods.into_iter().take(3).collect(),
+        highlights: pre_score
+            .as_ref()
+            .map(|s| s.highlights.clone())
+            .unwrap_or_default(),
+        local_score: pre_score.as_ref().map(|s| s.score),
+        score_grade: pre_score.as_ref().map(|s| s.grade.clone()),
+        score_breakdown: pre_score
+            .as_ref()
+            .map(|s| s.breakdown.clone())
+            .unwrap_or_default(),
+        estimated_tier: if parsed.estimated_tier.is_empty() {
+            "low".to_string()
+        } else {
+            parsed.estimated_tier.to_lowercase()
+        },
+        model_used: model.to_string(),
+        from_ai: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_item_prompt_context(
     item: &ParsedItem,
     market_price: Option<&CachedPrice>,
     divine_to_exalted: Option<f64>,
+    pre_score: Option<&crate::parser::LocalScoreReport>,
+    trade_estimate: Option<&TradeEstimate>,
     build_ctx: Option<&BuildContext>,
     build_fit: Option<&BuildFitReport>,
     min_exalted: f64,
@@ -519,6 +895,20 @@ fn build_item_prompt_context(
         }
     }
 
+    if let Some(sc) = pre_score {
+        lines.push(format!(
+            "Local Heuristic Baseline: {}/100 (Grade {}, suggested: {})",
+            sc.score, sc.grade, sc.suggested_action
+        ));
+    }
+    if let Some(est) = trade_estimate {
+        if est.sample_count > 0 {
+            lines.push(format!(
+                "Live Trade Estimate: {:.1}-{:.1} Exalted (median {:.1} Exalted, {} matching lots)",
+                est.min_exalted, est.max_exalted, est.median_exalted, est.total_matches
+            ));
+        }
+    }
     if let Some(price) = market_price {
         lines.push(format!(
             "Verified Market Price ({}): {:.2} Exalted ({:.3} Divine)",
@@ -580,6 +970,7 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
     if let Some((target_en, target_ru)) = chance_target {
         return Some(ItemVerdict {
             action: VerdictAction::Sell,
+            action_label: Some(if ru { "БАЗА" } else { "CHANCE BASE" }.to_string()),
             summary: if ru {
                 format!(
                     "Ценная база под Сферу удачи ({target_ru}) — имеет спрос на рынке."
@@ -609,6 +1000,7 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
         let ilvl = item.item_level.unwrap_or(82);
         return Some(ItemVerdict {
             action: VerdictAction::Craft,
+            action_label: Some(if ru { "БАЗА" } else { "CRAFT BASE" }.to_string()),
             summary: if ru {
                 format!(
                     "Высокоуровневая база (ilvl {ilvl}) — доступен пул модификаторов 1-го тира."
@@ -649,6 +1041,7 @@ fn quest_item_verdict(item: &ParsedItem, lang: &str) -> ItemVerdict {
 
     ItemVerdict {
         action: VerdictAction::Keep,
+        action_label: Some(if ru { "КВЕСТ" } else { "QUEST" }.to_string()),
         summary,
         craft_advice: None,
         key_mods: vec![],
@@ -691,6 +1084,7 @@ fn unidentified_verdict(item: &ParsedItem, lang: &str) -> ItemVerdict {
 
     ItemVerdict {
         action: VerdictAction::Keep,
+        action_label: Some(if ru { "ОПОЗНАТЬ" } else { "IDENTIFY" }.to_string()),
         summary,
         craft_advice: None,
         key_mods: vec![],
@@ -817,6 +1211,11 @@ fn deterministic_fallback(
 
         return ItemVerdict {
             action,
+            action_label: if !valuable && has_premium_roll {
+                Some(if ru { "ПРОВЕРИТЬ" } else { "CHECK TRADE" }.to_string())
+            } else {
+                None
+            },
             summary,
             craft_advice: None,
             key_mods: overrolled_mods,
@@ -830,10 +1229,66 @@ fn deterministic_fallback(
         };
     }
 
-    // Valuable Normal (white) crafting & Orb of Chance bases (Stellar Amulet, Heavy Belt, Sapphire Ring, ilvl 82+)
-    if item.rarity == ItemRarity::Normal && !item.corrupted {
-        if let Some(verdict) = evaluate_normal_base(item, ru) {
-            return verdict;
+    // Normal (white) items: valuable Chance/ilvl 82+ bases, salvageable quality/sockets, or plain trash.
+    if item.rarity == ItemRarity::Normal {
+        if !item.corrupted {
+            if let Some(verdict) = evaluate_normal_base(item, ru) {
+                return verdict;
+            }
+        }
+        let cls_low = item.item_class.to_lowercase();
+        let is_map_like = cls_low.contains("waystone")
+            || cls_low.contains("путев")
+            || cls_low.contains("tablet")
+            || cls_low.contains("скрижал")
+            || cls_low.contains("relic")
+            || cls_low.contains("реликв");
+        if !is_map_like {
+            let ilvl_str = item
+                .item_level
+                .map(|lv| format!(" (ilvl {lv})"))
+                .unwrap_or_default();
+            let salvageable = item.quality.unwrap_or(0) >= 5 || item.sockets > 0;
+            if salvageable {
+                let summary = if ru {
+                    format!("Обычная база с качеством/гнёздами{ilvl_str} — разберите на верстаке ради деталей или осколков.")
+                } else {
+                    format!("Normal item with quality/sockets{ilvl_str} — salvage at the Salvage Bench for scraps or shards.")
+                };
+                return ItemVerdict {
+                    action: VerdictAction::Keep,
+                    action_label: Some(if ru { "НА РАЗБОР" } else { "SALVAGE" }.to_string()),
+                    summary,
+                    craft_advice: None,
+                    key_mods: vec![],
+                    highlights: vec!["Salvage".to_string()],
+                    local_score: None,
+                    score_grade: None,
+                    score_breakdown: vec![],
+                    estimated_tier: "low".to_string(),
+                    model_used: "normal-base".to_string(),
+                    from_ai: false,
+                };
+            }
+            let summary = if ru {
+                format!("Обычная белая база{ilvl_str} — не представляет ценности для продажи или крафта.")
+            } else {
+                format!("Ordinary white base{ilvl_str} — no trade or crafting value, safe to skip.")
+            };
+            return ItemVerdict {
+                action: VerdictAction::Trash,
+                action_label: None,
+                summary,
+                craft_advice: None,
+                key_mods: vec![],
+                highlights: vec![],
+                local_score: None,
+                score_grade: None,
+                score_breakdown: vec![],
+                estimated_tier: "low".to_string(),
+                model_used: "normal-base".to_string(),
+                from_ai: false,
+            };
         }
     }
 
@@ -855,6 +1310,7 @@ fn deterministic_fallback(
         };
         return ItemVerdict {
             action: VerdictAction::Keep,
+            action_label: Some(if ru { "ПРОВЕРИТЬ" } else { "CHECK TRADE" }.to_string()),
             summary,
             craft_advice: None,
             key_mods: vec![],
@@ -888,6 +1344,11 @@ fn deterministic_fallback(
 
     ItemVerdict {
         action,
+        action_label: if action == VerdictAction::Keep {
+            Some(if ru { "СЕБЕ" } else { "SELF-USE" }.to_string())
+        } else {
+            None
+        },
         summary: if ru { report.summary_ru } else { report.summary_en },
         craft_advice: if ru { report.craft_ru } else { report.craft_en },
         key_mods: report.key_mods,
@@ -969,5 +1430,33 @@ mod tests {
         assert_eq!(verdict.action, VerdictAction::Keep);
         assert!(!verdict.summary.contains("продавать невыгодно"));
         assert!(verdict.key_mods.iter().any(|m| m.contains("32%")));
+    }
+
+    #[test]
+    fn ordinary_white_ilvl65_boots_are_trash_and_socketed_white_is_salvage() {
+        let plain_raw = "\
+Класс предмета: Сапоги
+Редкость: Обычный
+Клёпаные сандалии
+--------
+Энергетический щит: 58
+--------
+Уровень предмета: 65";
+        let plain = parse_item(plain_raw).expect("valid white boots");
+        let v_plain = deterministic_fallback(&plain, None, 2.0, "ru");
+        assert_eq!(v_plain.action, VerdictAction::Trash);
+
+        let socketed_raw = "\
+Класс предмета: Сапоги
+Редкость: Обычный
+Клёпаные сандалии
+--------
+Гнезда: S
+--------
+Уровень предмета: 65";
+        let sock = parse_item(socketed_raw).expect("valid socketed white boots");
+        let v_sock = deterministic_fallback(&sock, None, 2.0, "ru");
+        assert_eq!(v_sock.action, VerdictAction::Keep);
+        assert!(v_sock.summary.contains("верстаке"));
     }
 }

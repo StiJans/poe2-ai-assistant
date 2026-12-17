@@ -1,10 +1,18 @@
 // Cloudflare Worker for PoE2 AI Assistant:
 // - GET  /latest.json    Proxies GitHub Releases latest.json and counts anonymous daily active checks
 // - POST /v1/flag        Forwards user-flagged items (Flag button) to a private Telegram chat
-// - GET  /v1/stats       Returns daily unique check count and flag count (Bearer ADMIN_TOKEN)
+// - POST /v1/anomaly     Collects anonymous deduplicated parser/scoring anomalies into KV
+// - POST /v1/ai          Rate-limited free Cloud AI item evaluation via OpenRouter (15/day, 3/min)
+// - GET  /v1/anomalies   Reads collected anomalies for a date (Bearer ADMIN_TOKEN)
+// - GET  /v1/stats       Returns daily unique check, flag, anomaly, and AI counts (Bearer ADMIN_TOKEN)
 
 const MAX_FLAG_BYTES = 12_000;
+const MAX_AI_BYTES = 6_000;
 const RATE_LIMIT_FLAGS_PER_HOUR = 20;
+const MAX_ANOMALIES_PER_DAY = 200;
+const CLOUD_AI_PER_MIN = 3;
+const CLOUD_AI_PER_DAY = 15;
+const CLOUD_AI_GLOBAL_DAILY_CAP = 1500;
 
 export default {
   async fetch(request, env, ctx) {
@@ -16,6 +24,18 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/v1/flag") {
       return handleFlag(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/anomaly") {
+      return handleAnomaly(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/ai") {
+      return handleCloudAi(request, env);
+    }
+
+    if (request.method === "GET" && url.pathname === "/v1/anomalies") {
+      return handleListAnomalies(request, env);
     }
 
     if (request.method === "GET" && url.pathname === "/v1/stats") {
@@ -103,16 +123,23 @@ async function handleFlag(request, env) {
 
   if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
     const scoreStr = data.score !== null && data.score !== undefined ? ` (${data.score}/100)` : "";
+    const engineStr = data.engine ? ` · ${escHtml(String(data.engine).slice(0, 60))}` : "";
+    const tradeLink =
+      data.trade_url && /^https:\/\//.test(String(data.trade_url))
+        ? ` · <a href="${escHtml(String(data.trade_url))}">Trade</a>`
+        : "";
     const header = [
       `<b>Flag</b> · v${escHtml(data.app_version || "?")} · ${escHtml(data.locale || "?")} · ${escHtml(data.league || "")}`,
       `<b>${escHtml(data.item_name || "Unknown")}</b> (${escHtml(data.item_class || "")} / ${escHtml(data.rarity || "")})`,
-      `Verdict: <code>${escHtml(data.verdict_action || "?")}${escHtml(scoreStr)}</code>`,
+      `Verdict: <code>${escHtml(data.verdict_action || "?")}${escHtml(scoreStr)}</code>${engineStr}`,
+      data.price_info ? `Price: <b>${escHtml(String(data.price_info).slice(0, 220))}</b>${tradeLink}` : "",
+      data.breakdown ? `Score: <code>${escHtml(String(data.breakdown).slice(0, 350))}</code>` : "",
       data.summary ? escHtml(String(data.summary).slice(0, 300)) : "",
     ]
       .filter(Boolean)
       .join("\n");
 
-    const clip = escHtml(String(data.raw_clipboard).trim().slice(0, 2600));
+    const clip = escHtml(String(data.raw_clipboard).trim().slice(0, 2300));
     const text = `${header}\n\n<pre>${clip}</pre>`;
 
     const botToken = String(env.TELEGRAM_BOT_TOKEN).trim().replace(/^bot/i, "");
@@ -136,6 +163,236 @@ async function handleFlag(request, env) {
   return json({ ok: true });
 }
 
+async function handleAnomaly(request, env) {
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_FLAG_BYTES) {
+    return json({ error: "payload too large" }, 413);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  if (!payload || typeof payload.anomaly_kind !== "string") {
+    return json({ error: "missing anomaly_kind" }, 400);
+  }
+  if (!env.STATS_KV) {
+    return json({ ok: true });
+  }
+
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const rlKey = `arl:${new Date().toISOString().slice(0, 13)}:${await shortHash(ip, env.HASH_SALT || "poe2")}`;
+  const curRl = Number((await env.STATS_KV.get(rlKey)) || "0");
+  if (curRl >= 30) {
+    return json({ error: "rate limit exceeded" }, 429);
+  }
+  await env.STATS_KV.put(rlKey, String(curRl + 1), { expirationTtl: 7200 });
+
+  const today = todayUtc();
+  const listKey = `anomalies:${today}`;
+  let existing = [];
+  try {
+    const raw = await env.STATS_KV.get(listKey);
+    if (raw) existing = JSON.parse(raw);
+  } catch {
+    existing = [];
+  }
+
+  if (existing.length < MAX_ANOMALIES_PER_DAY) {
+    existing.push({
+      ts: payload.ts || new Date().toISOString(),
+      app_version: payload.app_version || "?",
+      anomaly_kind: payload.anomaly_kind,
+      data: payload.data || {},
+    });
+    await env.STATS_KV.put(listKey, JSON.stringify(existing), {
+      expirationTtl: 60 * 60 * 24 * 14,
+    });
+  }
+
+  return json({ ok: true });
+}
+
+async function handleListAnomalies(request, env) {
+  const token = env.ADMIN_TOKEN;
+  const auth = request.headers.get("Authorization") || "";
+  if (!token || auth !== `Bearer ${token}`) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  if (!env.STATS_KV) {
+    return json({ error: "STATS_KV not bound" }, 500);
+  }
+  const url = new URL(request.url);
+  const date = url.searchParams.get("date") || todayUtc();
+  const raw = await env.STATS_KV.get(`anomalies:${date}`);
+  const items = raw ? JSON.parse(raw) : [];
+  return json({ date, count: items.length, items });
+}
+
+async function handleCloudAi(request, env) {
+  const apiKey = String(env.OPENROUTER_API_KEY || "").trim();
+  if (!apiKey) {
+    return json(
+      {
+        error: "cloud_ai_unavailable",
+        message: "Cloud AI is not configured on this server. Add your own API key in Settings.",
+      },
+      503
+    );
+  }
+
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_AI_BYTES) {
+    return json({ error: "payload too large" }, 413);
+  }
+
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+
+  const itemContext = typeof body?.item_context === "string" ? body.item_context.trim() : "";
+  if (!itemContext || itemContext.length < 20 || !itemContext.includes("Item:")) {
+    return json({ error: "invalid item_context" }, 400);
+  }
+  const lang = body.lang === "ru" ? "ru" : "en";
+  const minExalted = Number(body.min_exalted) >= 0 ? Number(body.min_exalted) : 5;
+
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const today = todayUtc();
+  let remainingToday = CLOUD_AI_PER_DAY;
+
+  if (env.STATS_KV) {
+    const ipHash = await shortHash(ip, env.HASH_SALT || "poe2");
+
+    // 1. Per-IP burst limit (3/min)
+    const minKey = `aimin:${new Date().toISOString().slice(0, 16)}:${ipHash}`;
+    const minHits = Number((await env.STATS_KV.get(minKey)) || "0");
+    if (minHits >= CLOUD_AI_PER_MIN) {
+      return json(
+        {
+          error: "burst_limit",
+          retry_after: 30,
+          message:
+            lang === "ru"
+              ? "Слишком частые запросы AI (макс. 3/мин) — подождите 30 сек."
+              : "Too many AI requests (max 3/min) — wait 30s.",
+        },
+        429
+      );
+    }
+
+    // 2. Per-IP daily quota (15/day)
+    const dayKey = `aiday:${today}:${ipHash}`;
+    const dayHits = Number((await env.STATS_KV.get(dayKey)) || "0");
+    if (dayHits >= CLOUD_AI_PER_DAY) {
+      return json(
+        {
+          error: "daily_limit",
+          remaining_today: 0,
+          daily_limit: CLOUD_AI_PER_DAY,
+          message:
+            lang === "ru"
+              ? `Дневной лимит бесплатного AI (${CLOUD_AI_PER_DAY}/день) исчерпан — подключите свой ключ в Настройках или приходите завтра.`
+              : `Free daily AI quota (${CLOUD_AI_PER_DAY}/day) reached — add your own API key in Settings or try tomorrow.`,
+        },
+        429
+      );
+    }
+
+    // 3. Global daily cap across all users
+    const globalKey = `aiglobal:${today}`;
+    const globalHits = Number((await env.STATS_KV.get(globalKey)) || "0");
+    if (globalHits >= CLOUD_AI_GLOBAL_DAILY_CAP) {
+      return json(
+        {
+          error: "global_cap",
+          message:
+            lang === "ru"
+              ? "Дневной лимит бесплатного Cloud AI временно исчерпан — подключите свой ключ в Настройках."
+              : "Free Cloud AI daily pool is temporarily exhausted — add your own API key in Settings.",
+        },
+        503
+      );
+    }
+
+    await env.STATS_KV.put(minKey, String(minHits + 1), { expirationTtl: 120 });
+    await env.STATS_KV.put(dayKey, String(dayHits + 1), { expirationTtl: 60 * 60 * 48 });
+    await env.STATS_KV.put(globalKey, String(globalHits + 1), { expirationTtl: 60 * 60 * 24 * 30 });
+    remainingToday = Math.max(0, CLOUD_AI_PER_DAY - (dayHits + 1));
+  }
+
+  const model = String(env.CLOUD_AI_MODEL || "google/gemini-3.5-flash-lite").trim();
+  const langInstruction =
+    lang === "ru"
+      ? "Respond strictly in concise Russian (PoE 2 terms allowed: экзы, дивайны, префикс, суффикс, крафт, омен)."
+      : "Respond strictly in concise English.";
+
+  const systemPrompt =
+    "You are a strict, veteran Path of Exile 2 trade & crafting assistant inside a compact in-game overlay.\n" +
+    "POE 2 RULES:\n" +
+    "1. NEVER invent exact currency prices. Cite market numbers ONLY if provided in `Verified Market Price` or `Live Trade Estimate`.\n" +
+    "2. Tier numbering: T1 is BEST, higher numbers are lower tiers. Judge by ACTUAL STAT VALUES (Life, Res, DPS, Spirit, +Skills, MS), NOT tier number alone — Life/Armour/Damage have 10+ tiers so T4-T5 (+100 Life, 28% Res) are still solid rolls.\n" +
+    "3. NO Crafting Bench exists in PoE 2 — never suggest 'adding a crafted mod'. Crafting uses Exalted Orbs, Omens, Essences, Chaos, Vaal, Runes/Soul Cores.\n" +
+    "4. Attack weapons at ilvl 65+ with low DPS (<150 tDPS 1H / <260 tDPS 2H) and weak stats are `trash` — never `sell` or `craft`.\n" +
+    "5. Respect `Local Heuristic Baseline` as a strong anchor: do NOT mark Grade A/S (score >= 65) items as `trash` unless there is a concrete fatal flaw. For `sell`/`keep` items with open prefix/suffix slots, include concise `craft_advice`; set `craft_advice` to `null` for `trash` or full 0P/0S items.\n" +
+    `6. Respect the player's minimum sell threshold (${minExalted.toFixed(1)} Exalted).\n` +
+    `7. Keep \`summary\` under 170 chars and \`craft_advice\` under 120 chars. ${langInstruction}\n` +
+    '8. Output ONLY raw JSON (no markdown fences):\n{"action":"trash"|"sell"|"craft"|"keep","summary":"...","craft_advice":null|"...","key_mods":["..."],"estimated_tier":"vendor"|"low"|"mid"|"high"|"chase"}';
+
+  const upstreamResp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "https://github.com/StiJans/poe2-ai-assistant",
+      "X-Title": "PoE2 AI Assistant",
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: itemContext.slice(0, 3500) },
+      ],
+      temperature: 0.0,
+      max_tokens: 700,
+    }),
+  });
+
+  if (!upstreamResp.ok) {
+    const status = upstreamResp.status;
+    if (status === 402 || status === 401 || status === 403) {
+      return json(
+        {
+          error: "cloud_ai_exhausted",
+          message:
+            lang === "ru"
+              ? "Бесплатный Cloud AI временно недоступен — подключите свой API-ключ в Настройках."
+              : "Free Cloud AI is temporarily unavailable — add your own API key in Settings.",
+        },
+        503
+      );
+    }
+    return json({ error: `upstream_${status}`, message: `Cloud AI HTTP ${status}` }, 502);
+  }
+
+  const data = await upstreamResp.json();
+  const content = data?.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) {
+    return json({ error: "empty_response", message: "Cloud AI returned empty response" }, 502);
+  }
+
+  return json({
+    content,
+    model,
+    remaining_today: remainingToday,
+    daily_limit: CLOUD_AI_PER_DAY,
+  });
+}
+
 async function handleStats(request, env) {
   const token = env.ADMIN_TOKEN;
   const auth = request.headers.get("Authorization") || "";
@@ -150,7 +407,10 @@ async function handleStats(request, env) {
   const date = url.searchParams.get("date") || todayUtc();
   const dau = Number((await env.STATS_KV.get(`dau_count:${date}`)) || "0");
   const flags = Number((await env.STATS_KV.get(`flags:${date}`)) || "0");
-  return json({ date, dau, flags });
+  const rawAnom = await env.STATS_KV.get(`anomalies:${date}`);
+  const anomalies = rawAnom ? JSON.parse(rawAnom).length : 0;
+  const aiCalls = Number((await env.STATS_KV.get(`aiglobal:${date}`)) || "0");
+  return json({ date, dau, flags, anomalies, ai_calls: aiCalls });
 }
 
 async function recordDailyCheck(request, env) {
@@ -186,7 +446,8 @@ function escHtml(s) {
   return String(s)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
 function json(obj, status = 200) {

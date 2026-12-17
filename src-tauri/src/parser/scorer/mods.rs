@@ -126,7 +126,7 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // 5b. Belt Charm Slots (variable high-value implicit in PoE 2: 2 slots = Good, 3 slots = Top)
+    // 5b. Belt Charm Slots (3 slots = rare Top roll; 2 slots = common Mid base)
     else if lower.contains("charm slot")
         || (lower.contains("ячейк") && lower.contains("оберег"))
     {
@@ -134,8 +134,8 @@ pub(crate) fn evaluate_mod_roll(
             out.points = 22;
             out.quality = RollQuality::Top;
         } else if val >= 2.0 {
-            out.points = 11;
-            out.quality = RollQuality::Good;
+            out.points = 6;
+            out.quality = RollQuality::Mid;
         }
     }
     // 6. Single Elemental Resistance (scaled by ilvl)
@@ -470,7 +470,7 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Top;
         } else if m.tier == Some(2) && matches!(out.quality, RollQuality::Mid | RollQuality::Good) {
             out.points += 2;
-            if out.quality == RollQuality::Mid {
+            if out.quality == RollQuality::Mid && out.points >= 10 {
                 out.quality = RollQuality::Good;
             }
         }

@@ -14,6 +14,10 @@ impl PlatformAdapter for FallbackAdapter {
         None
     }
 
+    fn poll_dismiss_inputs(&self) -> (bool, bool, bool) {
+        (false, false, false)
+    }
+
     fn send_copy_chord(&self, _advanced_tiers: bool) -> Result<(), String> {
         Err("1-click synthetic copy is currently implemented for Windows; enable Passive Clipboard Mode in Settings".to_string())
     }

@@ -6,7 +6,7 @@ pub mod passive;
 pub mod platform;
 pub mod storage;
 
-use ai::{AiClient, ItemVerdict, ModelTier};
+use ai::{AiClient, AiModelsResult, AskAiResult, ItemVerdict, ModelTier};
 use build::evaluator::evaluate_build_fit;
 use build::ggg_oauth::{
     authorize_with_pkce, fetch_character_build, list_characters, GggCharacterSummary,
@@ -16,7 +16,9 @@ use build::{
     clear_active_build as clear_build_in_db, load_active_build, open_external_url,
     save_active_build, BuildContext, BuildFitReport,
 };
-use market::trade_api::{build_poe2db_url, TradeApiClient, TradeEstimate};
+use market::trade_api::{
+    build_poe2db_url, item_class_to_trade2_category, TradeApiClient, TradeEstimate,
+};
 use market::MarketService;
 use parser::ParsedItem;
 use passive::{analyze_hovered_passive, analyze_passive_from_text, PassiveCheckResult};
@@ -56,6 +58,43 @@ pub struct AppState {
     pub trade: Arc<TradeApiClient>,
     pub ai: Arc<AiClient>,
     pub platform: Arc<Box<dyn PlatformAdapter>>,
+    pub sent_anomalies: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub overlay_pinned: Arc<std::sync::atomic::AtomicBool>,
+    pub overlay_dismiss_gen: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn send_anomaly_async(
+    state: &AppState,
+    app_version: String,
+    kind: &'static str,
+    dedup_key: String,
+    payload: serde_json::Value,
+) {
+    if FEEDBACK_ENDPOINT.is_empty() {
+        return;
+    }
+    {
+        let mut seen = state.sent_anomalies.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 100 || !seen.insert(dedup_key) {
+            return;
+        }
+    }
+    let url = format!("{}/v1/anomaly", FEEDBACK_ENDPOINT.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "anomaly_kind": kind,
+        "app_version": app_version,
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "data": payload,
+    });
+    tauri::async_runtime::spawn(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        else {
+            return;
+        };
+        let _ = client.post(url).json(&body).send().await;
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +252,71 @@ async fn run_item_evaluation(
         state.storage.append_eval_log(&log_entry);
     }
 
+    if settings.send_anomaly_reports {
+        let app_ver = env!("CARGO_PKG_VERSION").to_string();
+        // Rare with <2 parsed mods
+        if item.rarity == parser::ItemRarity::Rare && !item.unidentified && item.mods.len() < 2 {
+            send_anomaly_async(
+                state,
+                app_ver.clone(),
+                "low_mods",
+                format!("low_mods:{}:{}", item.item_class, item.name),
+                serde_json::json!({
+                    "item_name": item.name,
+                    "item_class": item.item_class,
+                    "rarity": item.rarity,
+                    "mods_count": item.mods.len(),
+                    "raw_clipboard": raw_text,
+                }),
+            );
+        }
+        // Unmapped item_class
+        if !item.item_class.is_empty()
+            && !matches!(item.rarity, parser::ItemRarity::Quest | parser::ItemRarity::Gem)
+            && item_class_to_trade2_category(&item.item_class).is_none()
+        {
+            send_anomaly_async(
+                state,
+                app_ver.clone(),
+                "unknown_class",
+                format!("unknown_class:{}", item.item_class),
+                serde_json::json!({
+                    "item_class": item.item_class,
+                    "item_name": item.name,
+                    "rarity": item.rarity,
+                    "raw_clipboard": raw_text,
+                }),
+            );
+        }
+        // Large gap between AI verdict and local score
+        if verdict.from_ai {
+            if let Some(score) = verdict.local_score {
+                let local_trash_ai_good = score < 38
+                    && matches!(verdict.action, ai::VerdictAction::Sell | ai::VerdictAction::Craft);
+                let local_high_ai_trash =
+                    score >= 68 && matches!(verdict.action, ai::VerdictAction::Trash);
+                if local_trash_ai_good || local_high_ai_trash {
+                    send_anomaly_async(
+                        state,
+                        app_ver,
+                        "ai_vs_local",
+                        format!("ai_vs_local:{}:{:?}:{}", item.name, verdict.action, score),
+                        serde_json::json!({
+                            "item_name": item.name,
+                            "item_class": item.item_class,
+                            "rarity": item.rarity,
+                            "local_score": score,
+                            "ai_action": verdict.action,
+                            "ai_summary": verdict.summary,
+                            "model_used": verdict.model_used,
+                            "raw_clipboard": raw_text,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
     Ok(CheckResult {
         item,
         market_price,
@@ -235,7 +339,7 @@ fn position_and_show_overlay(app: &AppHandle, platform: &dyn PlatformAdapter) {
                 let m_pos = monitor.position();
                 let m_size = monitor.size();
                 let w = 450i32;
-                let h = 480i32;
+                let h = 610i32;
                 let max_x = m_pos.x + (m_size.width as i32) - w - 12;
                 let max_y = m_pos.y + (m_size.height as i32) - h - 12;
                 if target_x > max_x {
@@ -248,49 +352,163 @@ fn position_and_show_overlay(app: &AppHandle, platform: &dyn PlatformAdapter) {
             let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
         }
         let _ = win.show();
+        start_outside_click_watcher(app.clone());
     }
 }
 
-static ITEM_HOTKEY_BUSY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Dismisses the unpinned overlay on outside click or Esc while visible.
+fn start_outside_click_watcher(app: AppHandle) {
+    use std::sync::atomic::Ordering;
+    let state = app.state::<AppState>();
+    let my_gen = state.overlay_dismiss_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let dismiss_gen = state.overlay_dismiss_gen.clone();
+    let pinned = state.overlay_pinned.clone();
+    let platform = state.platform.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let anchor = platform.cursor_position();
+        let mut mouse_moved = anchor.is_none();
+
+        // Brief grace period so the triggering action or Preview button click settles.
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        if mouse_moved && dismiss_gen.load(Ordering::SeqCst) == my_gen {
+            let _ = app.emit_to("overlay", "overlay:mouse-moved", ());
+        }
+        let (mut prev_lmb, mut prev_rmb, mut prev_esc) = platform.poll_dismiss_inputs();
+
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            if dismiss_gen.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            let Some(win) = app.get_webview_window("overlay") else {
+                break;
+            };
+            if !win.is_visible().unwrap_or(false) {
+                break;
+            }
+
+            let cur_pos = platform.cursor_position();
+            if !mouse_moved {
+                if let (Some(a), Some(cur)) = (anchor, cur_pos) {
+                    if (cur.x - a.x).abs() > 16 || (cur.y - a.y).abs() > 16 {
+                        mouse_moved = true;
+                        let _ = app.emit_to("overlay", "overlay:mouse-moved", ());
+                    }
+                }
+            }
+
+            let (lmb, rmb, esc) = platform.poll_dismiss_inputs();
+            let clicked = (lmb && !prev_lmb) || (rmb && !prev_rmb);
+            let esc_pressed = esc && !prev_esc;
+            prev_lmb = lmb;
+            prev_rmb = rmb;
+            prev_esc = esc;
+
+            if pinned.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            let should_dismiss = if esc_pressed {
+                true
+            } else if clicked {
+                match (cur_pos, win.outer_position(), win.outer_size()) {
+                    (Some(cur), Ok(pos), Ok(size)) => {
+                        let pad = 6i32;
+                        let inside = cur.x >= pos.x - pad
+                            && cur.x <= pos.x + size.width as i32 + pad
+                            && cur.y >= pos.y - pad
+                            && cur.y <= pos.y + size.height as i32 + pad;
+                        !inside
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            if should_dismiss {
+                let _ = app.emit_to("overlay", "overlay:dismiss", ());
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                if dismiss_gen.load(Ordering::SeqCst) == my_gen
+                    && win.is_visible().unwrap_or(false)
+                {
+                    let _ = win.hide();
+                }
+                break;
+            }
+        }
+    });
+}
+
+static ITEM_CHECK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLIPBOARD_CAPTURE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
 
 fn trigger_hotkey_check(app: AppHandle) {
     use std::sync::atomic::Ordering;
-    if ITEM_HOTKEY_BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    let my_gen = ITEM_CHECK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
     tauri::async_runtime::spawn(async move {
-        struct BusyReset;
-        impl Drop for BusyReset {
-            fn drop(&mut self) {
-                ITEM_HOTKEY_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let _reset = BusyReset;
         let state = app.state::<AppState>();
         let settings = state.storage.load_settings();
 
-        let raw_text = match capture_item_text(
-            state.platform.as_ref().as_ref(),
-            settings.one_click_copy,
-            settings.advanced_mod_copy,
-            settings.only_when_poe2_focused,
-        )
-        .await
-        {
-            Ok(txt) => txt,
-            Err(err) => {
-                if err.contains("not focused") {
-                    return;
-                }
-                position_and_show_overlay(&app, state.platform.as_ref().as_ref());
-                let _ = app.emit_to("overlay", "overlay:event", OverlayEvent::Error { message: err });
+        // Hide existing overlay first so PoE 2 regains focus and cursor hover
+        let was_visible = if let Some(win) = app.get_webview_window("overlay") {
+            if win.is_visible().unwrap_or(false) {
+                state.overlay_dismiss_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = win.hide();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if was_visible {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+
+        if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+
+        // Serialize clipboard capture only; evaluation runs independently
+        let raw_text = {
+            let lock = CLIPBOARD_CAPTURE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+            let _guard = lock.lock().await;
+            if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
                 return;
             }
+            match capture_item_text(
+                state.platform.as_ref().as_ref(),
+                settings.one_click_copy,
+                settings.advanced_mod_copy,
+                settings.only_when_poe2_focused,
+            )
+            .await
+            {
+                Ok(txt) => txt,
+                Err(err) => {
+                    if err.contains("not focused")
+                        || ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen
+                    {
+                        return;
+                    }
+                    position_and_show_overlay(&app, state.platform.as_ref().as_ref());
+                    let _ = app.emit_to(
+                        "overlay",
+                        "overlay:event",
+                        OverlayEvent::Error { message: err },
+                    );
+                    return;
+                }
+            }
         };
+
+        if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
 
         let preview_name = parser::parse_item(&raw_text).ok().map(|i| i.name);
         position_and_show_overlay(&app, state.platform.as_ref().as_ref());
@@ -304,6 +522,9 @@ fn trigger_hotkey_check(app: AppHandle) {
 
         match run_item_evaluation(&state, &raw_text).await {
             Ok(result) => {
+                if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 let _ = app.emit_to(
                     "overlay",
                     "overlay:event",
@@ -313,8 +534,12 @@ fn trigger_hotkey_check(app: AppHandle) {
                         min_value_exalted: settings.min_value_exalted,
                     },
                 );
+                start_outside_click_watcher(app.clone());
             }
             Err(err) => {
+                if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 let _ = app.emit_to(
                     "overlay",
                     "overlay:event",
@@ -518,6 +743,25 @@ async fn test_ai_connection(
 }
 
 #[tauri::command]
+async fn fetch_ai_models(
+    state: State<'_, AppState>,
+    base_url: String,
+    api_key: Option<String>,
+    current_model: Option<String>,
+) -> Result<AiModelsResult, String> {
+    let stored = load_api_key();
+    let effective = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(stored.as_deref());
+    state
+        .ai
+        .fetch_models(&base_url, effective, current_model.as_deref())
+        .await
+}
+
+#[tauri::command]
 async fn evaluate_raw_item(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -645,6 +889,67 @@ async fn search_trade_similar(
         state.storage.append_eval_log(&log_entry);
     }
 
+    if settings.send_anomaly_reports {
+        if let Ok(est) = &res {
+            let app_ver = env!("CARGO_PKG_VERSION").to_string();
+            // Selected mods missing from the Trade API stat index
+            let unmatched: Vec<&String> = selected_mods
+                .iter()
+                .filter(|m| {
+                    !est.matched_mods.contains(*m)
+                        && !(item.weapon_stats.is_some()
+                            && (m.to_lowercase().contains("добавляет ")
+                                || m.to_lowercase().contains("adds ")
+                                || m.to_lowercase().contains("физического урона")
+                                || m.to_lowercase().contains("physical damage")
+                                || m.to_lowercase().contains("шанса критического")
+                                || m.to_lowercase().contains("critical hit chance")))
+                })
+                .collect();
+            if !unmatched.is_empty() {
+                send_anomaly_async(
+                    &state,
+                    app_ver.clone(),
+                    "unmatched_trade_mod",
+                    format!("unmatched:{:?}", unmatched),
+                    serde_json::json!({
+                        "item_name": item.name,
+                        "item_class": item.item_class,
+                        "locale": item.locale,
+                        "unmatched_mods": unmatched,
+                    }),
+                );
+            }
+
+            // Large gap between local score and live Trade median on endgame rares
+            if item.rarity == parser::ItemRarity::Rare && item.item_level.unwrap_or(75) >= 65 {
+                let rep = parser::scorer::score_rare_item(&item);
+                let underpriced = rep.score < 40 && est.total_matches >= 5 && est.median_exalted >= 12.0;
+                let overpriced = rep.score >= 82 && est.total_matches >= 50 && est.median_exalted <= 1.5;
+                if underpriced || overpriced {
+                    send_anomaly_async(
+                        &state,
+                        app_ver,
+                        "score_vs_trade",
+                        format!("mismatch:{}:{}", item.name, rep.score),
+                        serde_json::json!({
+                            "direction": if underpriced { "underpriced" } else { "overpriced" },
+                            "item_name": item.name,
+                            "item_class": item.item_class,
+                            "ilvl": item.item_level,
+                            "score": rep.score,
+                            "grade": rep.grade,
+                            "trade_median_ex": est.median_exalted,
+                            "trade_lots": est.total_matches,
+                            "selected_mods": selected_mods,
+                            "raw_clipboard": item.raw_text,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
     res
 }
 
@@ -658,6 +963,14 @@ struct FlagPayload {
     verdict_action: String,
     score: Option<u8>,
     summary: String,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    price_info: Option<String>,
+    #[serde(default)]
+    trade_url: Option<String>,
+    #[serde(default)]
+    breakdown: Option<String>,
     raw_clipboard: String,
 }
 
@@ -682,6 +995,10 @@ fn flag_eval_item(
         "verdict_action": payload.verdict_action,
         "score": payload.score,
         "summary": payload.summary,
+        "engine": payload.engine,
+        "price_info": payload.price_info,
+        "trade_url": payload.trade_url,
+        "breakdown": payload.breakdown,
         "raw_clipboard": payload.raw_clipboard,
     });
     state.storage.append_eval_log(&entry);
@@ -700,6 +1017,78 @@ fn flag_eval_item(
         });
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn ask_ai_for_item(
+    state: State<'_, AppState>,
+    item: ParsedItem,
+    market_price: Option<CachedPrice>,
+    divine_to_exalted: Option<f64>,
+    trade_estimate: Option<TradeEstimate>,
+) -> Result<AskAiResult, String> {
+    let settings = state.storage.load_settings();
+    let api_key = load_api_key();
+    let lang = resolve_response_lang(&settings, Some(item.locale));
+    let active_build = load_active_build(&state.storage);
+    let build_fit = active_build
+        .as_ref()
+        .map(|b| evaluate_build_fit(&item, b, lang))
+        .filter(|fit| !fit.notes.is_empty());
+
+    let res = state
+        .ai
+        .ask_on_demand(
+            &settings,
+            api_key.as_deref(),
+            FEEDBACK_ENDPOINT,
+            &item,
+            market_price.as_ref(),
+            divine_to_exalted,
+            trade_estimate.as_ref(),
+            active_build.as_ref(),
+            build_fit.as_ref(),
+            lang,
+        )
+        .await?;
+
+    if settings.send_anomaly_reports {
+        if let Some(score) = res.verdict.local_score {
+            let local_trash_ai_good = score < 38
+                && matches!(
+                    res.verdict.action,
+                    ai::VerdictAction::Sell | ai::VerdictAction::Craft
+                );
+            let local_high_ai_trash =
+                score >= 68 && matches!(res.verdict.action, ai::VerdictAction::Trash);
+            if local_trash_ai_good || local_high_ai_trash {
+                let app_ver = env!("CARGO_PKG_VERSION").to_string();
+                send_anomaly_async(
+                    &state,
+                    app_ver,
+                    "ai_vs_local",
+                    format!("ai_vs_local:{}:{:?}:{}", item.name, res.verdict.action, score),
+                    serde_json::json!({
+                        "item_name": item.name,
+                        "item_class": item.item_class,
+                        "rarity": item.rarity,
+                        "local_score": score,
+                        "ai_action": res.verdict.action,
+                        "ai_summary": res.verdict.summary,
+                        "model_used": res.verdict.model_used,
+                        "raw_clipboard": item.raw_text,
+                    }),
+                );
+            }
+        }
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_trade_cooldown_secs(state: State<'_, AppState>) -> u64 {
+    state.trade.active_cooldown_secs().unwrap_or(0)
 }
 
 #[tauri::command]
@@ -750,10 +1139,20 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn hide_overlay(app: AppHandle) {
+fn hide_overlay(app: AppHandle, state: State<'_, AppState>) {
+    state
+        .overlay_dismiss_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = win.hide();
     }
+}
+
+#[tauri::command]
+fn set_overlay_pinned(state: State<'_, AppState>, pinned: bool) {
+    state
+        .overlay_pinned
+        .store(pinned, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -936,6 +1335,9 @@ pub fn run() {
                 trade,
                 ai,
                 platform,
+                sent_anomalies: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                overlay_pinned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                overlay_dismiss_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             });
 
             let league_bg = initial_settings.league.clone();
@@ -953,6 +1355,7 @@ pub fn run() {
             sync_market,
             fetch_leagues,
             test_ai_connection,
+            fetch_ai_models,
             evaluate_raw_item,
             import_pob2_build,
             clear_active_build,
@@ -960,11 +1363,14 @@ pub fn run() {
             ggg_list_characters,
             ggg_refresh_character,
             search_trade_similar,
+            ask_ai_for_item,
+            get_trade_cooldown_secs,
             flag_eval_item,
             get_eval_log_path,
             evaluate_passive_text,
             open_url,
             hide_overlay,
+            set_overlay_pinned,
             open_settings,
             get_app_version,
             check_for_update,

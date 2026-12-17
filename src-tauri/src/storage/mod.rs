@@ -22,6 +22,7 @@ pub struct AppSettings {
     pub min_value_exalted: f64,     // configurable threshold ("from 5 exalts")
     pub auto_hide_seconds: u32,     // 0 = stay until Esc/close
     pub ai_enabled: bool,
+    pub ai_auto_evaluate: bool,     // when Own Key is enabled, auto-run AI on hotkey instead of on-demand button
     pub ai_skip_priced_items: bool, // skip LLM for currency/uniques already priced by market feed
     pub ai_provider_preset: String, // "openai" | "openrouter" | "gemini" | "deepseek" | "ollama" | "lmstudio" | "custom"
     pub ai_base_url: String,
@@ -35,6 +36,7 @@ pub struct AppSettings {
     pub pob2_install_path: String,  // optional path to local PathOfBuilding-PoE2 for headless LuaJIT calc
     pub tree_json_path: String,     // optional path to custom PoE 2 tree.json
     pub enable_eval_log: bool,      // write each check & trade query to eval_log.jsonl for batch audit
+    pub send_anomaly_reports: bool, // send anonymous parser/scoring mismatch reports (no PII)
 }
 
 impl Default for AppSettings {
@@ -49,8 +51,9 @@ impl Default for AppSettings {
             advanced_mod_copy: true,
             only_when_poe2_focused: true,
             min_value_exalted: 5.0,
-            auto_hide_seconds: 14,
+            auto_hide_seconds: 7,
             ai_enabled: false,
+            ai_auto_evaluate: false,
             ai_skip_priced_items: true,
             ai_provider_preset: "gemini".to_string(),
             ai_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
@@ -64,6 +67,7 @@ impl Default for AppSettings {
             pob2_install_path: String::new(),
             tree_json_path: String::new(),
             enable_eval_log: true,
+            send_anomaly_reports: true,
         }
     }
 }

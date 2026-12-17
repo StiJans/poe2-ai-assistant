@@ -107,7 +107,11 @@ pub(crate) fn build_smart_craft_advice(
             } else if slot.is_ring {
                 ("Max Life · Mana · Flat Damage", "ХП · Мана · Плоский урон")
             } else if slot.is_belt {
-                ("Max Life · Mana · Armour", "Макс. ХП · Мана · Броня")
+                if max_life >= 40.0 {
+                    ("Armour · Mana", "Броня · Мана")
+                } else {
+                    ("Max Life · Mana · Armour", "Макс. ХП · Мана · Броня")
+                }
             } else if slot.is_jewel {
                 ("% Damage · Max ES · Block", "% Урон · Макс. ЭЩ · Блок")
             } else if max_life < 40.0 {
@@ -175,17 +179,7 @@ pub(crate) fn build_smart_craft_advice(
         ru_parts.push("F|Все 6 аффиксов заняты — продажа или сфера Ваал".to_string());
     }
 
-    // 3. Reminder to Anoint good Amulets (Distilled Emotions)
-    if slot.is_amulet
-        && !item.corrupted
-        && final_score >= 42
-        && !item.mods.iter().any(|m| m.kind == ModKind::Enchant)
-    {
-        en_parts.push("A|Add Anoint (Distilled Emotions)".to_string());
-        ru_parts.push("A|Добавить пассивку (Дист. эмоции)".to_string());
-    }
-
-    // 4. Reminder to fill empty Rune sockets on strong gear
+    // Reminder to fill empty Rune sockets on strong gear
     let rune_count = item.mods.iter().filter(|m| m.kind == ModKind::Rune).count() as u32;
     if item.sockets > rune_count && final_score >= 55 {
         let empty = item.sockets - rune_count;

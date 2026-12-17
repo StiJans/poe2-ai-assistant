@@ -16,6 +16,7 @@ pub struct CursorPos {
 pub trait PlatformAdapter: Send + Sync {
     fn is_poe2_focused(&self) -> bool;
     fn cursor_position(&self) -> Option<CursorPos>;
+    fn poll_dismiss_inputs(&self) -> (bool, bool, bool);
     fn send_copy_chord(&self, advanced_tiers: bool) -> Result<(), String>;
     fn apply_overlay_no_activate(&self, window: &WebviewWindow);
     fn os_name(&self) -> &'static str;
@@ -57,28 +58,37 @@ pub async fn capture_item_text(
         .ok()
         .flatten();
 
-        // Single user-initiated copy action (1 keypress = 1 read-only tooltip copy)
-        // Run SendInput on a blocking thread so its short frame-pacing sleeps never block tokio workers
-        adapter.send_copy_chord(advanced_tiers)?;
+        let poll_clipboard = |sentinel: &str, attempts: usize| {
+            let sentinel = sentinel.to_string();
+            async move {
+                for _ in 0..attempts {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let current = tokio::task::spawn_blocking(|| {
+                        let mut cb = arboard::Clipboard::new().ok()?;
+                        cb.get_text().ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
 
-        // Wait up to 420ms for PoE 2 to populate the clipboard
-        let mut captured: Option<String> = None;
-        for _ in 0..21 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let current = tokio::task::spawn_blocking(|| {
-                let mut cb = arboard::Clipboard::new().ok()?;
-                cb.get_text().ok()
-            })
-            .await
-            .ok()
-            .flatten();
-
-            if let Some(txt) = current {
-                if txt != sentinel && !txt.trim().is_empty() {
-                    captured = Some(txt);
-                    break;
+                    if let Some(txt) = current {
+                        if txt != sentinel && !txt.trim().is_empty() {
+                            return Some(txt);
+                        }
+                    }
                 }
+                None
             }
+        };
+
+        adapter.send_copy_chord(advanced_tiers)?;
+        let mut captured = poll_clipboard(sentinel, if advanced_tiers { 11 } else { 20 }).await;
+
+        // Some PoE 2 items (Runes/Socketables, Currency, Gems) or Alt-key timing races ignore Ctrl+Alt+C;
+        // fall back to plain Ctrl+C before reporting empty cursor.
+        if captured.is_none() && advanced_tiers {
+            adapter.send_copy_chord(false)?;
+            captured = poll_clipboard(sentinel, 12).await;
         }
 
         // Restore previous clipboard if nothing was captured so we don't clobber user's data

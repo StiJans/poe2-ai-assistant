@@ -132,9 +132,10 @@ Item Level: 32
     let item = parse_item(raw).expect("valid leveling boots");
     let report = score_rare_item(&item);
     assert!(
-        report.score >= 70,
-        "expected strong leveling score for Act 3 boots, got {}",
-        report.score
+        report.score >= 60 && report.grade == "B",
+        "expected strong Grade B leveling score for Act 3 boots, got {} ({})",
+        report.score,
+        report.grade
     );
     assert_eq!(report.suggested_action, "keep");
 }
@@ -180,7 +181,7 @@ fn suggests_anoint_and_specific_affix_target_for_amulet() {
     let craft_ru = report.craft_ru.expect("should give slot-specific craft advice");
     assert!(craft_ru.contains("Дух"), "expected Spirit prefix tip: {craft_ru}");
     assert!(craft_ru.contains("+Уровни"), "expected +Levels suffix tip: {craft_ru}");
-    assert!(craft_ru.contains("Дист. эмоции"), "expected anoint reminder: {craft_ru}");
+    assert!(!craft_ru.contains("Дист. эмоции"), "should not emit noisy anoint reminder: {craft_ru}");
 }
 
 #[test]
@@ -307,8 +308,8 @@ fn parses_ru_socketed_rune_gloves_without_dropping_explicit_mods() {
     assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 6);
     let report = score_rare_item(&item);
     assert!(
-        report.score >= 65,
-        "expected strong leveling score for 6-mod ilvl 38 gloves, got {} ({:?})",
+        report.score >= 60 && report.grade == "B",
+        "expected strong Grade B leveling score for 6-mod ilvl 38 gloves, got {} ({:?})",
         report.score,
         report.breakdown
     );
@@ -427,12 +428,16 @@ fn scores_belt_with_2_charm_slots_and_chaos_res_fairly() {
     let item = parse_item(raw).expect("valid RU 2-charm belt");
     let report = score_rare_item(&item);
     assert!(
-        report.score >= 40,
-        "expected >=40 score for 2-charm-slot + 96 Life + Cold/Chaos res belt, got {} ({:?})",
+        report.score >= 35 && report.score < 50,
+        "expected modest Grade C score for 2-charm-slot + 96 Life + Cold/Chaos res belt, got {} ({:?})",
         report.score,
         report.breakdown
     );
-    assert!(report.breakdown.iter().any(|f| f.label.contains("2 ячейки") && f.points >= 10));
+    assert_ne!(
+        report.suggested_action, "craft",
+        "Grade C belt with only 1 strong explicit should not suggest crafting"
+    );
+    assert!(report.breakdown.iter().any(|f| f.label.contains("2 ячейки") && f.points == 6));
     assert!(report.breakdown.iter().any(|f| f.label.contains("хаосу") && f.points >= 5));
 }
 
@@ -593,4 +598,118 @@ fn parses_fractured_and_desecrated_ru_headers_cleanly() {
     let item = parse_item(raw).expect("valid RU fractured/desecrated boots");
     assert!(item.mods.iter().any(|m| m.kind == ModKind::Fractured && m.text.contains("25%")));
     assert!(item.mods.iter().any(|m| m.kind == ModKind::Desecrated && m.text.contains("+35%")));
+}
+
+#[test]
+fn parses_ru_greater_body_rune_for_poe_ninja_lookup() {
+    let raw = "\
+Класс предмета: Усилители
+Редкость: Валюта
+Большая руна тела
+--------
+Размер стопки: 2/10
+Руна
+--------
+Требуется: Уровень 30
+--------
+Боевое оружие: 7% физического урона от атак похищается в виде здоровья
+Жезл или посох: +60 к максимуму энергетического щита
+Доспехи: +75 к максимуму здоровья";
+    let item = parse_item(raw).expect("valid RU rune");
+    assert_eq!(item.canonical_lookup_name, "Greater Body Rune");
+    assert_eq!(item.stack_size, Some((2, 10)));
+    assert_eq!(item.mods.len(), 0);
+}
+
+#[test]
+fn credits_combined_hybrid_life_on_armour_helm() {
+    let raw = "\
+Класс предмета: Шлемы
+Редкость: Редкий
+Моровая корона
+Большой шлем голиафа
+--------
+Броня: 528 (augmented)
+--------
+Требуется: Уровень 58, 69 (augmented) Сила
+--------
+Уровень предмета: 66
+--------
+{ Префикс \"Пластинчатый\" (Уровень: 4) — Броня }
++123(99-127) к броне
+{ Префикс \"Стойкий\" (Уровень: 7) — Здоровье }
++51(40-59) к максимуму здоровья
+{ Префикс \"Наутилоидный\" (Уровень: 3) — Здоровье, Броня }
+27(27-32)% повышение брони
++26(26-32) к максимуму здоровья
+{ Суффикс \"шторма\" (Уровень: 6) — Стихийный, Молния, Сопротивление }
++19(16-20)% к сопротивлению молнии
+{ Суффикс \"уместности\" (Уровень: 5) }
+15% снижение требований к характеристикам";
+    let item = parse_item(raw).expect("valid RU hybrid life helm");
+    let report = score_rare_item(&item);
+    // Combined +77 Life restores +5 points over split (+7 +2), moving score from 30 to 35
+    assert!(
+        report.score >= 35,
+        "expected combined hybrid life score >= 35, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+}
+
+#[test]
+fn does_not_promote_low_t2_iir_to_good_on_boots() {
+    let raw = "\
+Класс предмета: Сапоги
+Редкость: Редкий
+Разрушительная колея
+Искусные сандалии
+--------
+Энергетический щит: 70
+--------
+Уровень предмета: 65
+--------
+{ Префикс \"Молниеносная\" (Уровень: 2) — Скорость }
+30% повышение скорости передвижения
+{ Суффикс \"захвата\" (Уровень: 2) — Выпадение }
+11(11-14)% повышение редкости найденных предметов
+{ Суффикс \"грозовой тучи\" (Уровень: 5) — Стихийный, Молния, Сопротивление }
++21(21-25)% к сопротивлению молнии";
+    let item = parse_item(raw).expect("valid RU boots");
+    let report = score_rare_item(&item);
+    let iir = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("редкости"))
+        .expect("IIR factor");
+    assert_eq!(iir.quality, RollQuality::Mid, "11% IIR should stay Mid even at T2");
+}
+
+#[test]
+fn caps_campaign_ilvl58_armour_at_grade_b() {
+    let raw = "\
+Класс предмета: Нательные доспехи
+Редкость: Редкий
+Гипнотический подбой
+Доспех поединщика
+--------
+Броня: 418
+--------
+Требуется: Уровень 54, 86 Сила
+--------
+Уровень предмета: 58
+--------
+{ Префикс \"Баронский\" (Уровень: 7) }
++35(34-37) к духу
+{ Префикс \"Сильный\" (Уровень: 9) — Здоровье }
++71(60-79) к максимуму здоровья
+{ Суффикс \"моржа\" (Уровень: 4) — Стихийный, Холод, Сопротивление }
++29(26-30)% к сопротивлению холоду
+{ Суффикс \"грозовой тучи\" (Уровень: 5) — Стихийный, Молния, Сопротивление }
++21(21-25)% к сопротивлению молнии";
+    let item = parse_item(raw).expect("valid RU campaign chest");
+    let report = score_rare_item(&item);
+    assert!(report.score <= 64, "campaign ilvl 58 chest should cap at Grade B, got {}", report.score);
+    assert_eq!(report.grade, "B");
+    assert_eq!(report.suggested_action, "keep");
 }

@@ -1,104 +1,68 @@
 # PoE2 AI Assistant
 
-Lightweight desktop overlay and price checker for Path of Exile 2, built with Tauri v2 (Rust + React + TypeScript).
+A lightweight overlay and price checker for **Path of Exile 2** (Windows, macOS, Linux).
 
-Works offline/locally out of the box with no API key: parses clipboard items (`EN` and `RU`), scores rolls deterministically, caches `poe.ninja` prices in SQLite, and queries the official PoE 2 Trade API. Optional OpenAI-compatible AI support (Gemini, OpenAI, OpenRouter, DeepSeek, Ollama, LM Studio) can be enabled in Settings.
+Hover any item in-game, press `Alt+E`, and get an instant verdict — whether to vendor it, equip it while leveling, salvage it, slam an Exalt, or price-check it on Trade. Works out of the box with no API keys, no account login, and full support for **English** and **Russian** game clients.
 
-## Features
+## What it does
 
-- Small footprint (~6 MB Windows binary, native WebView2, settings window destroyed on close, 0% idle CPU).
-- Local item scoring (`S` to `D`, 0-100) with per-mod breakdown, `T1`/`T2` tier labels, and `ilvl`-scaled thresholds for leveling and endgame.
-- Covers weapons (1H/2H/Quarterstaff/Wand/Staff/Sceptre/Trap), armour (with total Armour/Evasion/ES scoring), jewellery, 2-3 charm slot belts, quivers, jewels, flasks/charms, waystones, Sekhema relics, and Precursor tablets.
-- Unidentified and quest items are detected explicitly instead of being scored as low-roll gear.
-- `poe.ninja` economy cache (30-min SQLite TTL) for currency, runes, soul cores, essences, omens, and fragments.
-- Official PoE 2 Trade API search from the overlay:
-  - Auto-selects strong mods and sums duplicate/hybrid stats (e.g. flat + hybrid Life).
-  - Applies `type_filters` (category, rarity, ilvl) and `equipment_filters` (`dps`, `crit`, `spirit`, `ar`, `ev`, `es`).
-  - Detects corrupted Vaal overrolls above normal unique ranges and queries Trade using the exact overrolled value.
-  - Trims low price-fixer outliers and respects `X-Rate-Limit-Ip` / `Retry-After` headers.
-- English and Russian PoE 2 client support, including `Ctrl+Alt+C` tiers, `(min-max)` roll ranges, English `(rune)` tags inside Russian tooltips, `Grants Skill:` / `Дарует умение:`, and fractured/desecrated headers.
-- Signed auto-updates via `tauri-plugin-updater` (`minisign`) with startup check and manual check button.
-- Optional BYOK AI via any OpenAI-compatible endpoint, with API keys stored in the OS keychain.
+- **Separates vendor trash from real drops instantly (0 ms local check)**
+  Scores rare and magic gear (`S` to `D`, 0-100) with a transparent per-mod breakdown: weapon tDPS, Armour/Evasion/ES totals, hybrid Life sums, Spirit, Movement Speed, +Skill Levels, resistances, and `T1`/`T2` tier badges from `Ctrl+Alt+C`.
+- **Clear, actionable verdicts**
+  Instead of guessing what a score means, the card tells you directly:
+  - `TRASH` — safe to vendor or disenchant.
+  - `SELF-USE` — solid upgrade for leveling or temporary gear, not worth spending currency on.
+  - `SALVAGE` — white gear with sockets or quality for the Salvage Bench.
+  - `CRAFT` — high-ilvl base with strong explicit rolls and open affix slots worth an Exalt/Omen.
+  - `CHECK TRADE` — uncached currency/unique or a Vaal-overrolled unique whose roll may beat the floor price.
+  - `SELL` — strong roll combo or live market price above your Exalted threshold.
+- **Live PoE 2 Trade & `poe.ninja` prices inside the overlay**
+  - Auto-selects the strongest mods, applies `type_filters` and `equipment_filters` (DPS, Armour/Evasion/ES, Spirit), trims price-fixer outliers, and opens the exact search in your browser in one click.
+  - Detects Vaal-corrupted overrolls on uniques (e.g., rolls above the normal max range) and searches Trade using the exact rolled value instead of showing the 1 ex floor price.
+  - Built-in sliding-window rate limiter and query cache to avoid 10-minute GGG `429` lockouts.
+  - Local SQLite cache of `poe.ninja` prices for currency, runes, soul cores, essences, omens, and fragments.
+- **Stays out of your way while mapping**
+  - Waits while your mouse is still so it never disappears while you are reading; starts a quiet countdown bar once you move away, pauses on hover, and closes immediately on any click back into the game, `Esc`, or pressing `Alt+E` on the next item.
+  - Native desktop footprint (~3-4 MB installer, ~6 MB executable, 0% CPU when hidden).
+- **On-demand AI second opinion (Free built-in quota or Own Key)**
+  Click the `AI` button in the overlay (highlighted automatically on borderline rares and fractured/desecrated drops) to get synergy and craft advice — includes 15 free daily checks out of the box with no setup, or connect your own OpenRouter, OpenAI, Google Gemini, DeepSeek, or local Ollama/LM Studio key for unlimited usage. API keys are stored in the OS keychain.
 
-*Build import (`PoB2` / GGG OAuth) and passive node hover analysis are present in the codebase behind a feature flag (`ENABLE_BUILD_FEATURES` / `ENABLE_PASSIVE_ADVISOR`) and disabled in v0.1.*
+## Safe for your account (GGG ToS)
 
-## GGG ToS Compliance
-
-- No memory reading, DLL injection, or graphics hooks.
+- No memory reading, DLL injection, or DirectX/Vulkan hooks.
 - No gameplay automation or multi-action macros.
-- Strictly `1 user keypress = 1 read-only action` (`Alt+E` copies tooltip text via `Ctrl+C` / `Ctrl+Alt+C`).
-- Trade API requests run directly from the user's machine with client-side rate limiting.
+- Strictly `1 keypress = 1 read-only action` (`Alt+E` copies tooltip text via `Ctrl+C` / `Ctrl+Alt+C`).
+- All Trade API requests go directly from your machine to GGG.
 
 ## Quick Start
 
-### Windows
-1. Set Path of Exile 2 display mode to **Windowed Fullscreen**.
-2. Download the latest release from GitHub Releases and run it.
-3. Select your active league and click **Sync Prices**.
-4. Close the settings window to minimize to the system tray.
-5. Hover an item in-game and press `Alt+E`. Drag the overlay by its header, pin it, toggle Trade mod checkboxes, or press `Esc` to close.
+1. Download the latest installer from [Releases](https://github.com/StiJans/poe2-ai-assistant/releases/latest) (Windows `.exe`, macOS `.dmg`, Linux `.AppImage` / `.deb` / `.rpm`).
+2. Set Path of Exile 2 display mode to **Windowed Fullscreen**.
+3. Open the app, pick your league, and click **Sync Prices**. Settings save automatically; closing the window keeps the overlay running in the system tray.
+4. Hover an item in-game and press `Alt+E`.
 
-### Linux / macOS
-- **Linux (X11/Wayland)**: If global synthetic input is restricted, disable *1-Click Capture* in Settings -> Advanced and press `Ctrl+C` before `Alt+E`.
-- **macOS**: Grant Accessibility permission in System Settings -> Privacy & Security and use passive clipboard mode if needed.
+> **Windows SmartScreen note**: Releases are open-source and not yet Authenticode-signed, so Windows may show an "Unknown publisher" prompt on the first run (*More info -> Run anyway*). Auto-updates inside the app are cryptographically verified via `minisign`.
 
-## Development
+### Linux & macOS notes
+- **Linux (X11/Wayland)**: If global synthetic copy is blocked by your compositor, disable *1-Click Capture* in Settings -> Advanced and press `Ctrl+C` before `Alt+E`.
+- **macOS**: Allow Accessibility permission in *System Settings -> Privacy & Security*, or use passive clipboard mode.
 
-### Prerequisites
-- Rust (`>= 1.82`)
-- Node.js (`>= 20`)
-- Windows: Visual Studio 2022 Build Tools (C++ workload) + WebView2 Runtime
-- Linux (Debian/Ubuntu):
-  ```bash
-  sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libappindicator3-dev librsvg2-dev patchelf
-  ```
-- macOS: `xcode-select --install`
+## Building from Source
 
-### Commands
+Requires Rust `>= 1.82` and Node.js `>= 20` (on Windows: Visual Studio Build Tools C++ + WebView2; on Linux: `libwebkit2gtk-4.1-dev`, `libxdo-dev`, `libssl-dev`, `libappindicator3-dev`, `librsvg2-dev`).
+
 ```bash
 npm install
-
-# Dev mode
-npm run tauri dev
-
-# Lint and tests
-cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test && cd ..
-npm run build
-
-# Release binary
-npm run tauri build -- --no-bundle
+npm run tauri dev          # Development build with hot reload
+npm run tauri build        # Production build
 ```
 
-### Signed Releases (GitHub Actions)
-1. Set your repository owner in `src-tauri/tauri.conf.json` (`plugins.updater.endpoints`).
-2. Add `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) in GitHub repository Secrets.
-3. Tag and push (`git tag v0.1.0 && git push --tags`). `.github/workflows/release.yml` builds installers and generates `latest.json`.
-
-## Project Layout
-
-```text
-.github/workflows/          CI and release workflows
-server/                     Optional Cloudflare Worker (update proxy, DAU stats, flag -> Telegram)
-src/
-  windows/
-    OverlayWindow.tsx       Item overlay, Trade checkboxes, price display
-    SettingsWindow.tsx      Settings, test tab, updater UI
-  i18n/index.ts             EN / RU strings
-  lib/tauri.ts              IPC bindings
-src-tauri/src/
-  parser/
-    mod.rs                  EN/RU clipboard item parser
-    locale.rs               Localization tables and RU->EN lookups
-    scorer/                 Local roll scorer (mod, mods, craft, special, tests)
-  market/                   poe.ninja sync and PoE 2 Trade API client
-  platform/                 OS window focus, input, and overlay adapters
-  ai/                       OpenAI-compatible client (optional BYOK)
-  storage/                  SQLite WAL cache, JSONL eval log, OS keychain
-  build/                    PoB2 / GGG OAuth modules (gated for v0.2)
-  passive/                  Passive tooltip OCR / StatEngine (gated for v0.2)
-  lib.rs                    Tray, hotkeys, updater commands, Tauri entrypoint
+Run checks:
+```bash
+npm run build
+cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

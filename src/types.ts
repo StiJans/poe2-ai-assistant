@@ -23,6 +23,7 @@ export interface AppSettings {
   min_value_exalted: number;
   auto_hide_seconds: number;
   ai_enabled: boolean;
+  ai_auto_evaluate: boolean;
   ai_skip_priced_items: boolean;
   ai_provider_preset: string;
   ai_base_url: string;
@@ -36,6 +37,7 @@ export interface AppSettings {
   pob2_install_path: string;
   tree_json_path: string;
   enable_eval_log: boolean;
+  send_anomaly_reports: boolean;
 }
 
 export interface MarketSyncInfo {
@@ -187,6 +189,7 @@ export interface ScoreFactor {
 
 export interface ItemVerdict {
   action: VerdictAction;
+  action_label?: string | null;
   summary: string;
   craft_advice: string | null;
   key_mods: string[];
@@ -277,6 +280,24 @@ export interface UpdateCheckResult {
 export interface UpdateProgress {
   downloaded: number;
   total: number | null;
+}
+
+export interface AiModelOption {
+  id: string;
+  hint: string;
+}
+
+export interface AiModelsResult {
+  models: AiModelOption[];
+  current_available: boolean;
+}
+
+export interface AskAiResult {
+  verdict: ItemVerdict;
+  remaining_today: number | null;
+  daily_limit: number | null;
+  used_cloud: boolean;
+  latency_ms: number;
 }
 
 export type OverlayEvent =

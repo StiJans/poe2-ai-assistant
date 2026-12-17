@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
-import { ChevronDown, Download, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, ChevronDown, Download, Globe, RefreshCw, X } from "lucide-react";
 import { api } from "../lib/tauri";
 import { resolveUiLang, translations } from "../i18n";
 import type {
+  AiModelOption,
   AppSettings,
   BuildContext,
   CheckResult,
@@ -12,52 +13,68 @@ import type {
 } from "../types";
 
 const ENABLE_BUILD_FEATURES = false;
+const ENABLE_TEST_TAB = import.meta.env.DEV;
 
 const PROVIDER_PRESETS: Record<
   string,
-  { label: string; baseUrl: string; fast: string; smart: string }
+  { label: string; baseUrl: string; fast: string; smart: string; models: string[] }
 > = {
   gemini: {
     label: "Google Gemini (Free / $0.10 per 1k)",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     fast: "gemini-2.5-flash-lite",
     smart: "gemini-2.5-flash",
+    models: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
   },
   openai: {
     label: "OpenAI (gpt-4o-mini)",
     baseUrl: "https://api.openai.com/v1",
     fast: "gpt-4o-mini",
     smart: "gpt-4o",
+    models: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-5-mini", "gpt-4o"],
   },
   openrouter: {
     label: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
     fast: "google/gemini-2.5-flash-lite",
-    smart: "anthropic/claude-sonnet-4",
+    smart: "anthropic/claude-sonnet-4.6",
+    models: [
+      "google/gemini-2.5-flash-lite",
+      "openai/gpt-4o-mini",
+      "openai/gpt-5-mini",
+      "deepseek/deepseek-chat-v3.1",
+      "anthropic/claude-haiku-4.5",
+      "anthropic/claude-sonnet-4.6",
+      "openrouter/auto",
+    ],
   },
   deepseek: {
     label: "DeepSeek",
     baseUrl: "https://api.deepseek.com/v1",
     fast: "deepseek-chat",
     smart: "deepseek-reasoner",
+    models: ["deepseek-chat", "deepseek-reasoner"],
   },
   ollama: {
     label: "Ollama (Local)",
     baseUrl: "http://localhost:11434/v1",
     fast: "qwen2.5:7b",
     smart: "qwen2.5:14b",
+    models: ["qwen2.5:7b", "qwen2.5:14b", "llama3.1:8b"],
   },
   lmstudio: {
     label: "LM Studio (Local)",
     baseUrl: "http://localhost:1234/v1",
     fast: "local-model",
     smart: "local-model",
+    models: ["local-model"],
   },
   custom: {
     label: "Custom OpenAI-compatible",
     baseUrl: "https://api.openai.com/v1",
     fast: "gpt-4o-mini",
     smart: "gpt-4o",
+    models: ["gpt-4o-mini"],
   },
 };
 
@@ -184,11 +201,14 @@ export function SettingsWindow() {
   const [marketMeta, setMarketMeta] = useState<MarketSyncInfo | null>(null);
   const [activeBuild, setActiveBuild] = useState<BuildContext | null>(null);
   const [leagues, setLeagues] = useState<string[]>([]);
-  const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [liveModels, setLiveModels] = useState<AiModelOption[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastSavedJsonRef = useRef<string | null>(null);
+  const savedBadgeTimerRef = useRef<number | null>(null);
 
   // Build tab state
   const [pobInput, setPobInput] = useState("");
@@ -204,7 +224,7 @@ export function SettingsWindow() {
   const [testingPassive, setTestingPassive] = useState(false);
 
   // Auto-updater state
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.1.1");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -212,6 +232,7 @@ export function SettingsWindow() {
 
   useEffect(() => {
     void api.getSettings().then((payload) => {
+      lastSavedJsonRef.current = JSON.stringify(payload.settings);
       setSettings(payload.settings);
       setHasApiKey(payload.has_api_key);
       setHasGggToken(payload.has_ggg_token);
@@ -242,6 +263,80 @@ export function SettingsWindow() {
     };
   }, []);
 
+  const flashSavedBadge = () => {
+    setSavedToast(true);
+    if (savedBadgeTimerRef.current !== null) {
+      window.clearTimeout(savedBadgeTimerRef.current);
+    }
+    savedBadgeTimerRef.current = window.setTimeout(() => {
+      setSavedToast(false);
+      savedBadgeTimerRef.current = null;
+    }, 1800);
+  };
+
+  // Debounced auto-save on settings change
+  useEffect(() => {
+    if (!settings) return;
+    const serialized = JSON.stringify(settings);
+    if (lastSavedJsonRef.current === null || serialized === lastSavedJsonRef.current) {
+      return;
+    }
+    const id = window.setTimeout(() => {
+      void api
+        .saveSettings(settings)
+        .then((payload) => {
+          lastSavedJsonRef.current = JSON.stringify(payload.settings);
+          setHasApiKey(payload.has_api_key);
+          setHasGggToken(payload.has_ggg_token);
+          setMarketMeta(payload.market_meta);
+          flashSavedBadge();
+        })
+        .catch((e) => setErrorMsg(String(e)));
+    }, 450);
+    return () => window.clearTimeout(id);
+  }, [settings]);
+
+  // Auto-dismiss non-error toasts
+  useEffect(() => {
+    if (!statusMsg) return;
+    const id = window.setTimeout(() => setStatusMsg(null), 3500);
+    return () => window.clearTimeout(id);
+  }, [statusMsg]);
+
+  // Fetch provider models and replace retired/missing model IDs
+  useEffect(() => {
+    if (!settings?.ai_enabled) return;
+    const preset = settings.ai_provider_preset;
+    const canFetchWithoutKey =
+      preset === "openrouter" || preset === "ollama" || preset === "lmstudio";
+    if (!canFetchWithoutKey && !hasApiKey && !apiKeyInput.trim()) {
+      setLiveModels([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingModels(true);
+    void api
+      .fetchAiModels(settings.ai_base_url, apiKeyInput, settings.fast_model)
+      .then((res) => {
+        if (cancelled) return;
+        setLiveModels(res.models);
+        if (!res.current_available && res.models.length > 0) {
+          const best =
+            res.models.find((m) => m.id !== "openrouter/auto")?.id ?? res.models[0].id;
+          setSettings((prev) => (prev ? { ...prev, fast_model: best } : prev));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLiveModels([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings?.ai_enabled, settings?.ai_provider_preset, settings?.ai_base_url, hasApiKey]);
+
   if (!settings) {
     return (
       <div className="flex h-full items-center justify-center bg-[#0d0d10] text-sm text-[#9c958a]">
@@ -253,26 +348,18 @@ export function SettingsWindow() {
   const lang = resolveUiLang(settings.ui_language);
   const t = translations[lang];
 
-  const handleSave = async () => {
-    setSaving(true);
+  const persistApiKeyIfTyped = async () => {
+    if (!apiKeyInput.trim()) return;
     setErrorMsg(null);
     try {
-      const payload = await api.saveSettings(
-        settings,
-        apiKeyInput.trim().length > 0 ? apiKeyInput : undefined
-      );
+      const payload = await api.saveSettings(settings, apiKeyInput);
+      lastSavedJsonRef.current = JSON.stringify(payload.settings);
       setSettings(payload.settings);
       setHasApiKey(payload.has_api_key);
-      setHasGggToken(payload.has_ggg_token);
-      setMarketMeta(payload.market_meta);
-      setActiveBuild(payload.active_build);
       setApiKeyInput("");
-      setSavedToast(true);
-      setTimeout(() => setSavedToast(false), 1800);
+      flashSavedBadge();
     } catch (e) {
       setErrorMsg(String(e));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -307,6 +394,39 @@ export function SettingsWindow() {
     }
   };
 
+  const handleRefreshModels = async () => {
+    setLoadingModels(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.fetchAiModels(
+        settings.ai_base_url,
+        apiKeyInput,
+        settings.fast_model
+      );
+      setLiveModels(res.models);
+      if (!res.current_available && res.models.length > 0) {
+        const best =
+          res.models.find((m) => m.id !== "openrouter/auto")?.id ?? res.models[0].id;
+        setSettings((prev) => (prev ? { ...prev, fast_model: best } : prev));
+        setStatusMsg(
+          lang === "ru"
+            ? `Модель обновлена на актуальную: ${best}`
+            : `Updated retired model to: ${best}`
+        );
+      } else {
+        setStatusMsg(
+          lang === "ru"
+            ? `Загружено моделей: ${res.models.length}`
+            : `Loaded ${res.models.length} models`
+        );
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
   const handleTestAi = async () => {
     setErrorMsg(null);
     setStatusMsg(t.testing);
@@ -316,6 +436,16 @@ export function SettingsWindow() {
         settings.fast_model,
         apiKeyInput
       );
+      // Persist AI mode, model, and API key immediately once connection succeeds
+      const payload = await api.saveSettings(
+        settings,
+        apiKeyInput.trim().length > 0 ? apiKeyInput : undefined
+      );
+      lastSavedJsonRef.current = JSON.stringify(payload.settings);
+      setSettings(payload.settings);
+      setHasApiKey(payload.has_api_key);
+      setApiKeyInput("");
+      flashSavedBadge();
       setStatusMsg(msg);
     } catch (e) {
       setStatusMsg(null);
@@ -457,9 +587,9 @@ export function SettingsWindow() {
     }
   };
 
-  const visibleTabs = ENABLE_BUILD_FEATURES
-    ? (["setup", "build", "test"] as const)
-    : (["setup", "test"] as const);
+  const visibleTabs: Array<"setup" | "build" | "test"> = ["setup"];
+  if (ENABLE_BUILD_FEATURES) visibleTabs.push("build");
+  if (ENABLE_TEST_TAB) visibleTabs.push("test");
 
   return (
     <div
@@ -472,8 +602,8 @@ export function SettingsWindow() {
       }}
     >
       {/* Header */}
-      <header className="poe-header-glow flex items-center justify-between border-b border-[#2b272f] px-6 py-3.5">
-        <div className="flex items-center gap-6">
+      <header className="poe-header-glow flex items-center justify-between border-b border-[#2b272f] px-6 py-3">
+        <div className="flex items-center gap-5">
           <div className="flex items-center gap-2.5">
             <span className="h-3 w-3 rotate-45 border border-[#e9c983] bg-[#b58d3e]" />
             <span className="text-[15px] font-bold tracking-wide text-[#e9c983]">
@@ -484,45 +614,55 @@ export function SettingsWindow() {
             </span>
           </div>
 
-          <nav className="flex items-center gap-1">
-            {visibleTabs.map((key) => {
-              const label =
-                key === "setup" ? t.tabSetup : key === "build" ? t.tabBuild : t.tabTest;
-              return (
-                <button
-                  key={key}
-                  onClick={() => setTab(key)}
-                  className={`rounded-[4px] px-3.5 py-1.5 text-[13px] font-medium transition ${
-                    tab === key
-                      ? "bg-[#242129] text-[#f2ece1] shadow-inner"
-                      : "text-[#9c958a] hover:bg-[#1b1920] hover:text-[#e6e1d6]"
-                  }`}
-                >
-                  {label}
-                  {key === "build" && activeBuild && (
-                    <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[#63d491] align-middle" />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          {visibleTabs.length > 1 && (
+            <nav className="flex items-center gap-1">
+              {visibleTabs.map((key) => {
+                const label =
+                  key === "setup" ? t.tabSetup : key === "build" ? t.tabBuild : t.tabTest;
+                return (
+                  <button
+                    key={key}
+                    onClick={() => setTab(key)}
+                    className={`rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition ${
+                      tab === key
+                        ? "bg-[#242129] text-[#f2ece1] shadow-inner"
+                        : "text-[#9c958a] hover:bg-[#1b1920] hover:text-[#e6e1d6]"
+                    }`}
+                  >
+                    {label}
+                    {key === "build" && activeBuild && (
+                      <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[#63d491] align-middle" />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5">
-          <select
-            value={settings.ui_language}
-            onChange={(e) => setSettings({ ...settings, ui_language: e.target.value })}
-            aria-label={t.uiLanguage}
-            className="rounded-[4px] border border-[#322e36] bg-[#121116] px-2.5 py-1.5 text-[13px] text-[#d9d3c7] focus:border-[#c8a662] focus:outline-none"
+          <span
+            className={`flex items-center gap-1 text-xs font-medium text-[#6ce09b] transition-opacity duration-200 ${
+              savedToast ? "opacity-100" : "opacity-0 pointer-events-none"
+            }`}
           >
-            <option value="auto">{t.autoDetect}</option>
-            <option value="en">EN</option>
-            <option value="ru">RU</option>
-          </select>
+            <Check className="h-3.5 w-3.5" />
+            {t.saved}
+          </span>
 
-          <button onClick={handleSave} disabled={saving} className={btnPrimaryCls}>
-            {savedToast ? t.saved : t.saveSettings}
-          </button>
+          <DarkSelect
+            value={settings.ui_language}
+            onChange={(val) => setSettings({ ...settings, ui_language: val })}
+            options={[
+              { value: "auto", label: t.autoDetect, shortLabel: t.autoDetect },
+              { value: "en", label: "English", shortLabel: "EN" },
+              { value: "ru", label: "Русский", shortLabel: "RU" },
+            ]}
+            icon={<Globe className="h-3.5 w-3.5 shrink-0 text-[#8f887d]" />}
+            align="right"
+            compact
+            title={t.uiLanguage}
+          />
         </div>
       </header>
 
@@ -554,16 +694,27 @@ export function SettingsWindow() {
         </div>
       )}
 
-      {/* Notification Banner */}
+      {/* Floating Toast (no layout shift) */}
       {(errorMsg || statusMsg) && (
         <div
-          className={`border-b px-6 py-2 text-[13px] ${
+          className={`fixed bottom-4 right-5 z-50 flex max-w-md items-start gap-2.5 rounded-[5px] border px-3.5 py-2.5 text-[13px] shadow-[0_12px_32px_rgba(0,0,0,0.8)] ${
             errorMsg
-              ? "border-[#6b3034] bg-[#211113] text-[#f28d8d]"
-              : "border-[#2e5940] bg-[#102117] text-[#7ce0a5]"
+              ? "border-[#7a363c] bg-[#1e1012]/98 text-[#f29191]"
+              : "border-[#2e5e43] bg-[#102016]/98 text-[#7ce0a5]"
           }`}
         >
-          {errorMsg ?? statusMsg}
+          <span className="leading-snug">{errorMsg ?? statusMsg}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setErrorMsg(null);
+              setStatusMsg(null);
+            }}
+            className="shrink-0 rounded p-0.5 text-[#9c958a] transition hover:bg-white/10 hover:text-[#ece7dc]"
+            aria-label="Close"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -608,12 +759,11 @@ export function SettingsWindow() {
 
               {settings.ai_enabled && (
                 <div className="border-t border-[#26232c] pt-3.5 space-y-3.5">
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className="grid grid-cols-2 gap-3.5">
                     <Field label={t.providerPreset}>
-                      <select
+                      <DarkSelect
                         value={settings.ai_provider_preset}
-                        onChange={(e) => {
-                          const key = e.target.value;
+                        onChange={(key) => {
                           const p = PROVIDER_PRESETS[key];
                           setSettings({
                             ...settings,
@@ -623,42 +773,78 @@ export function SettingsWindow() {
                             smart_model: p.smart,
                           });
                         }}
-                        className={inputCls}
-                      >
-                        {Object.entries(PROVIDER_PRESETS).map(([k, v]) => (
-                          <option key={k} value={k}>
-                            {v.label}
-                          </option>
-                        ))}
-                      </select>
+                        options={Object.entries(PROVIDER_PRESETS).map(([k, v]) => ({
+                          value: k,
+                          label: v.label,
+                        }))}
+                      />
                     </Field>
 
-                    <Field label={t.apiKey} hint={hasApiKey ? t.apiKeyStored : undefined}>
-                      <input
-                        type="password"
-                        value={apiKeyInput}
-                        onChange={(e) => setApiKeyInput(e.target.value)}
-                        placeholder={hasApiKey ? "••••••••••••••••" : t.apiKeyPlaceholder}
-                        className={`${inputCls} font-mono`}
+                    <Field label={t.fastModel}>
+                      <ModelPicker
+                        value={settings.fast_model}
+                        onChange={(val) => setSettings({ ...settings, fast_model: val })}
+                        options={
+                          liveModels.length > 0
+                            ? liveModels
+                            : (PROVIDER_PRESETS[settings.ai_provider_preset]?.models ?? []).map(
+                                (id) => ({ id, hint: "" })
+                              )
+                        }
+                        loading={loadingModels}
+                        onRefresh={() => void handleRefreshModels()}
+                        lang={lang}
                       />
                     </Field>
                   </div>
 
-                  <div className="flex items-center justify-between gap-3">
+                  <Field label={t.apiKey} hint={hasApiKey ? t.apiKeyStored : undefined}>
+                    <div className="flex items-center gap-2.5">
+                      <input
+                        type="password"
+                        value={apiKeyInput}
+                        onChange={(e) => setApiKeyInput(e.target.value)}
+                        onBlur={() => void persistApiKeyIfTyped()}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void persistApiKeyIfTyped();
+                          }
+                        }}
+                        placeholder={hasApiKey ? "••••••••••••••••" : t.apiKeyPlaceholder}
+                        className={`${inputCls} min-w-0 flex-1 font-mono`}
+                      />
+                      <button onClick={handleTestAi} className={`${btnSecondaryCls} shrink-0`}>
+                        {t.testConnection}
+                      </button>
+                    </div>
+                  </Field>
+
+                  <div className="space-y-2">
                     <label className="flex cursor-pointer items-center gap-2.5 text-[13px] text-[#cfc8bc]">
                       <input
                         type="checkbox"
-                        checked={settings.ai_skip_priced_items}
+                        checked={settings.ai_auto_evaluate}
                         onChange={(e) =>
-                          setSettings({ ...settings, ai_skip_priced_items: e.target.checked })
+                          setSettings({ ...settings, ai_auto_evaluate: e.target.checked })
                         }
                         className="h-4 w-4 accent-[#d4b06a]"
                       />
-                      {t.aiSkipPriced}
+                      {t.aiAutoEvaluate}
                     </label>
-                    <button onClick={handleTestAi} className={btnSecondaryCls}>
-                      {t.testConnection}
-                    </button>
+                    {settings.ai_auto_evaluate && (
+                      <label className="flex cursor-pointer items-center gap-2.5 text-[13px] text-[#cfc8bc]">
+                        <input
+                          type="checkbox"
+                          checked={settings.ai_skip_priced_items}
+                          onChange={(e) =>
+                            setSettings({ ...settings, ai_skip_priced_items: e.target.checked })
+                          }
+                          className="h-4 w-4 accent-[#d4b06a]"
+                        />
+                        {t.aiSkipPriced}
+                      </label>
+                    )}
                   </div>
 
                   <details className="group border-t border-[#232028] pt-2.5">
@@ -666,30 +852,12 @@ export function SettingsWindow() {
                       <ChevronDown className="h-4 w-4 transition group-open:rotate-180" />
                       {t.advancedAiOptions}
                     </summary>
-                    <div className="mt-3 grid grid-cols-3 gap-3.5">
+                    <div className="mt-3">
                       <Field label={t.baseUrl}>
                         <input
                           value={settings.ai_base_url}
                           onChange={(e) =>
                             setSettings({ ...settings, ai_base_url: e.target.value })
-                          }
-                          className={`${inputCls} font-mono text-xs`}
-                        />
-                      </Field>
-                      <Field label={t.fastModel}>
-                        <input
-                          value={settings.fast_model}
-                          onChange={(e) =>
-                            setSettings({ ...settings, fast_model: e.target.value })
-                          }
-                          className={`${inputCls} font-mono text-xs`}
-                        />
-                      </Field>
-                      <Field label={t.smartModel}>
-                        <input
-                          value={settings.smart_model}
-                          onChange={(e) =>
-                            setSettings({ ...settings, smart_model: e.target.value })
                           }
                           className={`${inputCls} font-mono text-xs`}
                         />
@@ -759,17 +927,11 @@ export function SettingsWindow() {
                 <div className="flex-1">
                   <Field label={t.league}>
                     {leagues.length > 0 ? (
-                      <select
+                      <DarkSelect
                         value={settings.league}
-                        onChange={(e) => setSettings({ ...settings, league: e.target.value })}
-                        className={inputCls}
-                      >
-                        {leagues.map((l) => (
-                          <option key={l} value={l}>
-                            {l}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(val) => setSettings({ ...settings, league: val })}
+                        options={leagues.map((l) => ({ value: l, label: l }))}
+                      />
                     ) : (
                       <input
                         value={settings.league}
@@ -826,6 +988,12 @@ export function SettingsWindow() {
                     checked={settings.only_when_poe2_focused}
                     onChange={(v) => setSettings({ ...settings, only_when_poe2_focused: v })}
                     title={t.onlyPoe2Focus}
+                  />
+                  <ToggleRow
+                    checked={settings.send_anomaly_reports}
+                    onChange={(v) => setSettings({ ...settings, send_anomaly_reports: v })}
+                    title={t.sendAnomalyReports}
+                    desc={t.sendAnomalyReportsDesc}
                   />
                   {ENABLE_BUILD_FEATURES && (
                     <>
@@ -1254,6 +1422,255 @@ function ResPill({ label, val, cap }: { label: string; val: number; cap: number 
   );
 }
 
+function DarkSelect({
+  value,
+  onChange,
+  options,
+  icon,
+  align = "left",
+  compact = false,
+  title,
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  options: Array<{ value: string; label: string; shortLabel?: string }>;
+  icon?: React.ReactNode;
+  align?: "left" | "right";
+  compact?: boolean;
+  title?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onOutside);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onOutside);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const activeOpt = options.find((o) => o.value === value);
+  const display = activeOpt?.shortLabel ?? activeOpt?.label ?? value;
+
+  return (
+    <div ref={rootRef} className={`relative ${compact ? "" : "w-full"}`}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title={title ?? activeOpt?.label}
+        className={
+          compact
+            ? "flex h-[32px] items-center gap-1.5 rounded-[4px] border border-[#322e36] bg-[#121116] px-2.5 text-xs font-medium text-[#d9d3c7] transition hover:border-[#4d4438] focus:border-[#c8a662] focus:outline-none"
+            : `${inputCls} flex items-center justify-between gap-2 text-left`
+        }
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          {icon}
+          <span className="truncate">{display}</span>
+        </span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-[#8f887d] transition ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+
+      {open && (
+        <div
+          className={`absolute top-full z-40 mt-1 overflow-hidden rounded-[5px] border border-[#3d3745] bg-[#131218] py-1 shadow-[0_14px_34px_rgba(0,0,0,0.88)] ${
+            align === "right" ? "right-0 min-w-[128px]" : "left-0 w-full min-w-[180px]"
+          }`}
+        >
+          <div className="max-h-60 overflow-y-auto">
+            {options.map((opt) => {
+              const active = opt.value === value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[13px] transition ${
+                    active
+                      ? "bg-[#282114] text-[#f0d084]"
+                      : "text-[#d4cec3] hover:bg-[#1e1c24] hover:text-[#f5f0e6]"
+                  }`}
+                >
+                  <span className="truncate">{opt.label}</span>
+                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#e9c983]" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ModelPicker({
+  value,
+  onChange,
+  options,
+  loading,
+  onRefresh,
+  lang,
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  options: AiModelOption[];
+  loading: boolean;
+  onRefresh: () => void;
+  lang: "en" | "ru";
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setQuery("");
+    window.setTimeout(() => searchRef.current?.focus(), 0);
+    const onOutside = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onOutside);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onOutside);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const trimmed = query.trim();
+  const lower = trimmed.toLowerCase();
+  const filtered = lower
+    ? options.filter((o) => o.id.toLowerCase().includes(lower))
+    : options;
+  const exactMatch = trimmed.length > 0 && options.some((o) => o.id === trimmed);
+
+  return (
+    <div ref={rootRef} className="relative flex min-w-0 items-center gap-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title={value}
+        className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[4px] border border-[#2f2c33] bg-[#101014] px-3 py-2 text-left font-mono text-xs text-[#ece7dc] transition focus:border-[#c8a662] focus:outline-none"
+      >
+        <span className="truncate">{value || "—"}</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-[#8f887d] transition ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+
+      <button
+        type="button"
+        onClick={onRefresh}
+        disabled={loading}
+        title={lang === "ru" ? "Обновить список моделей" : "Refresh live models"}
+        className="flex h-[36px] w-[36px] shrink-0 items-center justify-center rounded-[4px] border border-[#2f2c33] bg-[#16151c] text-[#a7a095] transition hover:border-[#594d3b] hover:text-[#f0d084] disabled:opacity-50"
+      >
+        <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+      </button>
+
+      {open && (
+        <div className="absolute left-0 top-full z-30 mt-1 w-full min-w-[260px] overflow-hidden rounded-[5px] border border-[#3d3745] bg-[#131218] shadow-[0_14px_34px_rgba(0,0,0,0.88)]">
+          <div className="border-b border-[#25222c] p-1.5">
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && trimmed) {
+                  e.preventDefault();
+                  onChange(filtered.length === 1 ? filtered[0].id : trimmed);
+                  setOpen(false);
+                }
+              }}
+              placeholder={
+                lang === "ru"
+                  ? "Поиск или свой ID модели..."
+                  : "Search or enter custom model ID..."
+              }
+              className="w-full rounded-[3px] border border-[#2c2932] bg-[#0c0c10] px-2.5 py-1.5 font-mono text-xs text-[#ece7dc] placeholder:text-[#6e685e] focus:border-[#c8a662] focus:outline-none"
+            />
+          </div>
+
+          <div className="max-h-56 overflow-y-auto py-1">
+            {filtered.map((opt) => {
+              const active = opt.id === value;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    onChange(opt.id);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left font-mono text-xs transition ${
+                    active
+                      ? "bg-[#282114] text-[#f0d084]"
+                      : "text-[#d4cec3] hover:bg-[#1e1c24] hover:text-[#f5f0e6]"
+                  }`}
+                >
+                  <span className="truncate">{opt.id}</span>
+                  {opt.hint && (
+                    <span className="shrink-0 text-[10px] text-[#8f887d]">{opt.hint}</span>
+                  )}
+                </button>
+              );
+            })}
+
+            {trimmed && !exactMatch && (
+              <button
+                type="button"
+                onClick={() => {
+                  onChange(trimmed);
+                  setOpen(false);
+                }}
+                className="flex w-full items-center justify-between gap-2 border-t border-[#25222c] px-2.5 py-1.5 text-left font-mono text-xs text-[#78e0a1] hover:bg-[#18241d]"
+              >
+                <span className="truncate">
+                  {lang === "ru" ? `Использовать: ${trimmed}` : `Use custom: ${trimmed}`}
+                </span>
+              </button>
+            )}
+
+            {filtered.length === 0 && !trimmed && (
+              <div className="px-2.5 py-2 text-xs text-[#7a746a]">
+                {loading
+                  ? lang === "ru"
+                    ? "Загрузка списка..."
+                    : "Loading models..."
+                  : lang === "ru"
+                    ? "Нет моделей"
+                    : "No models"}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Field({
   label,
   hint,
@@ -1264,11 +1681,11 @@ function Field({
   children: React.ReactNode;
 }) {
   return (
-    <label className="block space-y-1.5">
+    <div className="block space-y-1.5">
       <span className="block text-xs font-medium text-[#b5afa5]">{label}</span>
       {children}
       {hint && <span className="block text-[11px] text-[#80796f]">{hint}</span>}
-    </label>
+    </div>
   );
 }
 

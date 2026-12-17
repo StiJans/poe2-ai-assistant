@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Check, Copy, ExternalLink, Flag, Pin, Search, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Flag, Pin, Search, Sparkles, X } from "lucide-react";
 import { api } from "../lib/tauri";
 import { resolveUiLang, translations, type Lang } from "../i18n";
 import type {
+  AskAiResult,
   CheckResult,
   ItemRarity,
   OverlayEvent,
@@ -103,27 +104,45 @@ const startOverlayDrag = (e: React.MouseEvent) => {
 export function OverlayWindow() {
   const [lang, setLang] = useState<Lang>(() => resolveUiLang("auto"));
   const [event, setEvent] = useState<OverlayEvent | null>(null);
+  const [eventSeq, setEventSeq] = useState(0);
   const [pinned, setPinned] = useState(false);
-  const hoveredRef = useRef(false);
-  const timerRef = useRef<number | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [mouseMoved, setMouseMoved] = useState(false);
+  const [tradeBusy, setTradeBusy] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const pinnedRef = useRef(false);
+  const fadeTimerRef = useRef<number | null>(null);
 
   const t = translations[lang];
 
-  const clearTimer = () => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
+  const clearFadeTimer = () => {
+    if (fadeTimerRef.current !== null) {
+      window.clearTimeout(fadeTimerRef.current);
+      fadeTimerRef.current = null;
     }
   };
 
-  const scheduleHide = (seconds: number) => {
-    clearTimer();
-    if (seconds <= 0 || pinned) return;
-    timerRef.current = window.setTimeout(() => {
-      if (!hoveredRef.current && !pinned) {
-        void api.hideOverlay();
-      }
-    }, seconds * 1000);
+  const dismissWithFade = (unpin = false) => {
+    if (unpin) {
+      pinnedRef.current = false;
+      setPinned(false);
+      void api.setOverlayPinned(false);
+    }
+    setClosing(true);
+    clearFadeTimer();
+    fadeTimerRef.current = window.setTimeout(() => {
+      fadeTimerRef.current = null;
+      void api.hideOverlay();
+    }, 130);
+  };
+
+  const togglePin = () => {
+    setPinned((prev) => {
+      const next = !prev;
+      pinnedRef.current = next;
+      void api.setOverlayPinned(next);
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -131,9 +150,18 @@ export function OverlayWindow() {
       setLang(resolveUiLang(p.settings.ui_language));
     });
 
-    let unlisten: (() => void) | null = null;
+    let unlistenEvent: (() => void) | null = null;
+    let unlistenDismiss: (() => void) | null = null;
+    let unlistenMouseMoved: (() => void) | null = null;
+
     void api
       .onOverlayEvent((payload) => {
+        clearFadeTimer();
+        setClosing(false);
+        setTradeBusy(false);
+        setHovered(false);
+        setMouseMoved(false);
+        setEventSeq((n) => n + 1);
         setEvent(payload);
         if (payload.status === "result" || payload.status === "passive") {
           void api.getSettings().then((p) => {
@@ -143,31 +171,78 @@ export function OverlayWindow() {
               setLang(resolveUiLang(p.settings.ui_language));
             }
           });
-          scheduleHide(payload.auto_hide_seconds);
-        } else if (payload.status === "error") {
-          scheduleHide(3);
-        } else {
-          clearTimer();
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenEvent = fn;
+      });
+
+    void api
+      .onOverlayDismiss(() => {
+        if (!pinnedRef.current) {
+          dismissWithFade(false);
+        }
+      })
+      .then((fn) => {
+        unlistenDismiss = fn;
+      });
+
+    void api
+      .onOverlayMouseMoved(() => {
+        setMouseMoved(true);
+      })
+      .then((fn) => {
+        unlistenMouseMoved = fn;
       });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        clearTimer();
-        void api.hideOverlay();
+        dismissWithFade(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
 
     return () => {
-      clearTimer();
+      clearFadeTimer();
       window.removeEventListener("keydown", onKeyDown);
-      if (unlisten) unlisten();
+      if (unlistenEvent) unlistenEvent();
+      if (unlistenDismiss) unlistenDismiss();
+      if (unlistenMouseMoved) unlistenMouseMoved();
     };
-  }, [pinned]);
+  }, []);
+
+  const effectiveHideSeconds = (() => {
+    if (!event) return 0;
+    if (event.status === "error") return 3;
+    if (event.status === "result") {
+      if (event.auto_hide_seconds <= 0) return 0;
+      if (event.result.verdict.action === "trash") {
+        return Math.min(event.auto_hide_seconds, 4);
+      }
+      return event.auto_hide_seconds;
+    }
+    if (event.status === "passive") return event.auto_hide_seconds;
+    return 0;
+  })();
+
+  const needsMovement = event?.status === "result" || event?.status === "passive";
+  const timerRunning = Boolean(
+    event &&
+      !closing &&
+      !pinned &&
+      !hovered &&
+      !tradeBusy &&
+      (!needsMovement || mouseMoved) &&
+      effectiveHideSeconds > 0
+  );
+
+  useEffect(() => {
+    if (!timerRunning) return;
+    const id = window.setTimeout(() => {
+      dismissWithFade(false);
+    }, effectiveHideSeconds * 1000);
+    return () => window.clearTimeout(id);
+  }, [timerRunning, effectiveHideSeconds, eventSeq]);
 
   if (!event) {
     return <div className="h-full w-full bg-transparent" />;
@@ -176,89 +251,154 @@ export function OverlayWindow() {
   return (
     <div
       className="h-full w-full p-1.5 bg-transparent"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !pinned) {
+          dismissWithFade(false);
+        }
+      }}
       onContextMenu={(e) => {
         if (!window.getSelection()?.toString().trim()) {
           e.preventDefault();
         }
       }}
-      onMouseEnter={() => {
-        hoveredRef.current = true;
-        clearTimer();
-      }}
-      onMouseLeave={() => {
-        hoveredRef.current = false;
-        if (event.status === "result" || event.status === "passive") {
-          scheduleHide(event.auto_hide_seconds);
-        }
-      }}
     >
-      {event.status === "loading" && (
-        <div
-          onMouseDown={startOverlayDrag}
-          data-tauri-drag-region
-          className="cursor-grab active:cursor-grabbing overflow-hidden rounded-[5px] border border-[#4a3f2d] bg-[#101014]/96 shadow-2xl"
-        >
-          <div className="h-[3px] w-full bg-[#d4b06a]" />
-          <div className="flex items-center justify-between gap-2 px-4 py-3">
-            <span className="truncate text-sm font-medium text-[#e9c983]">
-              {event.item_name ? `${event.item_name} — ${t.analyzing}` : t.analyzing}
-            </span>
-            <button
-              onClick={() => void api.hideOverlay()}
-              className="rounded p-1 text-[#7a7369] hover:bg-[#232128] hover:text-[#ece7dc]"
-              title={t.close}
-            >
-              <X className="h-4 w-4" />
-            </button>
+      <div
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => {
+          setHovered(false);
+          setMouseMoved(true);
+        }}
+        className={`max-h-full transition-all duration-150 ease-out origin-top-left ${
+          closing ? "opacity-0 scale-[0.985]" : "opacity-100 scale-100"
+        }`}
+      >
+        {event.status === "loading" && (
+          <div
+            onMouseDown={startOverlayDrag}
+            data-tauri-drag-region
+            className="cursor-grab active:cursor-grabbing overflow-hidden rounded-[5px] border border-[#4a3f2d] bg-[#101014]/96 shadow-2xl"
+          >
+            <div className="h-[3px] w-full bg-[#d4b06a]" />
+            <div className="flex items-center justify-between gap-2 px-4 py-3">
+              <span className="truncate text-sm font-medium text-[#e9c983]">
+                {event.item_name ? `${event.item_name} — ${t.analyzing}` : t.analyzing}
+              </span>
+              <button
+                onClick={() => dismissWithFade(true)}
+                className="rounded p-1 text-[#7a7369] hover:bg-[#232128] hover:text-[#ece7dc]"
+                title={t.close}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {event.status === "error" && (
-        <div
-          onMouseDown={startOverlayDrag}
-          data-tauri-drag-region
-          className="cursor-grab active:cursor-grabbing overflow-hidden rounded-[5px] border border-[#7a363c] bg-[#120e10]/96 shadow-2xl"
-        >
-          <div className="h-[3px] w-full bg-[#d65656]" />
-          <div className="flex items-start justify-between gap-2 px-4 py-3 text-[13px] text-[#f29191]">
-            <span>{event.message}</span>
-            <button
-              onClick={() => void api.hideOverlay()}
-              className="rounded p-1 text-[#7a7369] hover:text-[#ece7dc]"
-            >
-              <X className="h-4 w-4" />
-            </button>
+        {event.status === "error" && (
+          <div
+            onMouseDown={startOverlayDrag}
+            data-tauri-drag-region
+            className="cursor-grab active:cursor-grabbing overflow-hidden rounded-[5px] border border-[#7a363c] bg-[#120e10]/96 shadow-2xl"
+          >
+            <div className="h-[3px] w-full bg-[#d65656]" />
+            <div className="flex items-start justify-between gap-2 px-4 py-3 text-[13px] text-[#f29191]">
+              <span>{event.message}</span>
+              <button
+                onClick={() => dismissWithFade(true)}
+                className="rounded p-1 text-[#7a7369] hover:text-[#ece7dc]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <AutoHideBar
+              running={timerRunning}
+              visible={!pinned && effectiveHideSeconds > 0}
+              durationMs={effectiveHideSeconds * 1000}
+              resetKey={eventSeq}
+              colorClass="bg-[#d65656]"
+            />
           </div>
-        </div>
-      )}
+        )}
 
-      {event.status === "result" && (
-        <ResultCard
-          key={event.result.item.raw_text}
-          result={event.result}
-          minThreshold={event.min_value_exalted}
-          pinned={pinned}
-          onTogglePin={() => setPinned((p) => !p)}
-          onClose={() => {
-            clearTimer();
-            void api.hideOverlay();
-          }}
-          t={t}
-        />
-      )}
-      {event.status === "passive" && (
-        <PassiveNodeCard
-          data={event.result}
-          pinned={pinned}
-          onTogglePin={() => setPinned((p) => !p)}
-          onClose={() => {
-            clearTimer();
-            void api.hideOverlay();
-          }}
-          t={t}
-        />
-      )}
+        {event.status === "result" && (
+          <ResultCard
+            key={`${eventSeq}-${event.result.item.raw_text}`}
+            result={event.result}
+            minThreshold={event.min_value_exalted}
+            pinned={pinned}
+            onTogglePin={togglePin}
+            onClose={() => dismissWithFade(true)}
+            onTradeBusyChange={setTradeBusy}
+            timerRunning={timerRunning}
+            timerVisible={!pinned && effectiveHideSeconds > 0}
+            timerDurationMs={effectiveHideSeconds * 1000}
+            timerResetKey={eventSeq}
+            t={t}
+          />
+        )}
+        {event.status === "passive" && (
+          <PassiveNodeCard
+            data={event.result}
+            pinned={pinned}
+            onTogglePin={togglePin}
+            onClose={() => dismissWithFade(true)}
+            timerRunning={timerRunning}
+            timerVisible={!pinned && effectiveHideSeconds > 0}
+            timerDurationMs={effectiveHideSeconds * 1000}
+            timerResetKey={eventSeq}
+            t={t}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AutoHideBar({
+  running,
+  visible,
+  durationMs,
+  resetKey,
+  colorClass,
+}: {
+  running: boolean;
+  visible: boolean;
+  durationMs: number;
+  resetKey: number;
+  colorClass: string;
+}) {
+  const [shrunk, setShrunk] = useState(false);
+
+  useEffect(() => {
+    if (!running || !visible || durationMs <= 0) {
+      setShrunk(false);
+      return;
+    }
+    setShrunk(false);
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => setShrunk(true));
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [running, visible, durationMs, resetKey]);
+
+  if (!visible) return null;
+
+  return (
+    <div className="h-[2px] w-full shrink-0 bg-[#1a181f] overflow-hidden">
+      <div
+        className={`h-full w-full origin-left ${colorClass} ${running ? "opacity-75" : "opacity-30"}`}
+        style={{
+          transform: shrunk ? "scaleX(0)" : "scaleX(1)",
+          transition:
+            running && shrunk
+              ? `transform ${durationMs}ms linear`
+              : "transform 160ms ease-out, opacity 160ms ease-out",
+        }}
+      />
     </div>
   );
 }
@@ -268,12 +408,20 @@ function PassiveNodeCard({
   pinned,
   onTogglePin,
   onClose,
+  timerRunning,
+  timerVisible,
+  timerDurationMs,
+  timerResetKey,
   t,
 }: {
   data: PassiveCheckResult;
   pinned: boolean;
   onTogglePin: () => void;
   onClose: () => void;
+  timerRunning: boolean;
+  timerVisible: boolean;
+  timerDurationMs: number;
+  timerResetKey: number;
   t: (typeof translations)[Lang];
 }) {
   const { report, verdict_text, ocr_engine, from_ai, latency_ms } = data;
@@ -310,7 +458,7 @@ function PassiveNodeCard({
   const rec = recMap[report.recommendation] ?? recMap.situational;
 
   return (
-    <div className="flex max-h-full flex-col overflow-hidden rounded-[5px] border border-[#40382d] bg-[#101014]/96 shadow-[0_16px_44px_rgba(0,0,0,0.9)]">
+    <div className="flex max-h-[calc(100vh-12px)] flex-col overflow-hidden rounded-[5px] border border-[#40382d] bg-[#101014]/96 shadow-[0_16px_44px_rgba(0,0,0,0.9)]">
       <div className="h-[3px] w-full shrink-0 bg-[#d4b06a]" />
 
       {/* Header */}
@@ -425,6 +573,13 @@ function PassiveNodeCard({
         </span>
         <span>{latency_ms}ms · Esc</span>
       </div>
+      <AutoHideBar
+        running={timerRunning}
+        visible={timerVisible}
+        durationMs={timerDurationMs}
+        resetKey={timerResetKey}
+        colorClass="bg-[#d4b06a]"
+      />
     </div>
   );
 }
@@ -435,6 +590,11 @@ function ResultCard({
   pinned,
   onTogglePin,
   onClose,
+  onTradeBusyChange,
+  timerRunning,
+  timerVisible,
+  timerDurationMs,
+  timerResetKey,
   t,
 }: {
   result: CheckResult;
@@ -442,6 +602,11 @@ function ResultCard({
   pinned: boolean;
   onTogglePin: () => void;
   onClose: () => void;
+  onTradeBusyChange: (busy: boolean) => void;
+  timerRunning: boolean;
+  timerVisible: boolean;
+  timerDurationMs: number;
+  timerResetKey: number;
   t: (typeof translations)[Lang];
 }) {
   const { item, market_price, divine_to_exalted, verdict, build_fit, poe2db_url, latency_ms } = result;
@@ -475,18 +640,77 @@ function ResultCard({
   const [tradeLoading, setTradeLoading] = useState(false);
   const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(null);
   const [tradeError, setTradeError] = useState<string | null>(null);
+  const [tradeCooldown, setTradeCooldown] = useState(0);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiOverride, setAiOverride] = useState<AskAiResult | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [flagged, setFlagged] = useState(false);
 
+  const activeVerdict = aiOverride?.verdict ?? verdict;
+  const displayLatency = aiOverride?.latency_ms ?? latency_ms;
+
+  useEffect(() => {
+    void api.getTradeCooldownSecs().then(setTradeCooldown).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (tradeCooldown <= 0) return;
+    const id = window.setInterval(() => {
+      setTradeCooldown((s) => (s > 1 ? s - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [tradeCooldown > 0]);
+
   // Sync verdict and header price when live Trade results arrive.
-  const effectiveAction =
+  const promotedToSell = Boolean(
     !item.unidentified &&
-    tradeResult &&
-    tradeResult.sample_count >= 1 &&
-    tradeResult.median_exalted >= minThreshold
-      ? "sell"
-      : verdict.action;
+      tradeResult &&
+      tradeResult.sample_count >= 1 &&
+      tradeResult.median_exalted >= minThreshold
+  );
+  const effectiveAction = promotedToSell ? "sell" : activeVerdict.action;
+  const effectiveLabel = promotedToSell
+    ? t.verdictSell
+    : item.unidentified
+      ? t.verdictIdentify
+      : activeVerdict.action_label || actionLabel[effectiveAction];
   const effStyle = VERDICT_STYLE[effectiveAction] ?? VERDICT_STYLE.keep;
+
+  const canAskAi =
+    !item.unidentified &&
+    !activeVerdict.from_ai &&
+    !["quest", "normal"].includes(item.rarity);
+  const suggestAi =
+    canAskAi &&
+    (((item.rarity === "rare" || item.rarity === "magic") &&
+      activeVerdict.local_score !== null &&
+      activeVerdict.local_score >= 38 &&
+      activeVerdict.local_score <= 74 &&
+      (item.item_level ?? 75) >= 65) ||
+      item.mods.some((m) => m.kind === "fractured" || m.kind === "desecrated") ||
+      (/jewel|самоцвет/i.test(item.item_class) && (activeVerdict.local_score ?? 0) >= 35));
+
+  const handleAskAi = async () => {
+    if (aiLoading) return;
+    setAiLoading(true);
+    onTradeBusyChange(true);
+    setAiError(null);
+    try {
+      const res = await api.askAiForItem(
+        item,
+        market_price,
+        divine_to_exalted,
+        tradeResult
+      );
+      setAiOverride(res);
+    } catch (e) {
+      setAiError(String(e));
+    } finally {
+      setAiLoading(false);
+      onTradeBusyChange(false);
+    }
+  };
   const approxDivRate =
     divine_to_exalted && divine_to_exalted > 0
       ? divine_to_exalted
@@ -497,6 +721,28 @@ function ResultCard({
   const handleFlag = () => {
     if (flagged) return;
     setFlagged(true);
+    const priceParts: string[] = [];
+    if (tradeResult) {
+      if (tradeResult.sample_count > 0) {
+        priceParts.push(
+          `Trade: ${tradeResult.min_exalted.toFixed(1)}-${tradeResult.max_exalted.toFixed(1)} ex (med ${tradeResult.median_exalted.toFixed(1)} ex, ${tradeResult.total_matches} lots)`
+        );
+      } else {
+        priceParts.push(`Trade: 0 lots (${tradeResult.matched_mods.length} mods)`);
+      }
+    }
+    if (market_price) {
+      priceParts.push(
+        `Market: ${market_price.exalted_value.toFixed(1)} ex (${market_price.source})`
+      );
+    }
+    const breakdownStr =
+      verdict.score_breakdown.length > 0
+        ? verdict.score_breakdown
+            .slice(0, 6)
+            .map((f) => `${f.label} (${f.points > 0 ? `+${f.points}` : f.points})`)
+            .join(" | ")
+        : null;
     void api.flagEvalItem({
       item_name: item.name,
       base_type: item.base_type,
@@ -504,8 +750,12 @@ function ResultCard({
       rarity: item.rarity,
       locale: item.locale,
       verdict_action: effectiveAction,
-      score: verdict.local_score,
-      summary: verdict.summary,
+      score: activeVerdict.local_score,
+      summary: activeVerdict.summary,
+      engine: activeVerdict.from_ai ? `AI: ${activeVerdict.model_used}` : "Local",
+      price_info: priceParts.length > 0 ? priceParts.join(" · ") : null,
+      trade_url: tradeResult?.trade_url ?? null,
+      breakdown: breakdownStr,
       raw_clipboard: item.raw_text,
     });
   };
@@ -520,9 +770,9 @@ function ResultCard({
     } else {
       lines.push(item.unidentified ? t.verdictIdentify : actionLabel[verdict.action]);
     }
-    lines.push(verdict.summary);
-    if (verdict.score_breakdown.length > 0) {
-      for (const f of verdict.score_breakdown) {
+    lines.push(activeVerdict.summary);
+    if (activeVerdict.score_breakdown.length > 0) {
+      for (const f of activeVerdict.score_breakdown) {
         const pts = f.points > 0 ? `+${f.points}` : `${f.points}`;
         lines.push(`• ${f.label} (${pts})`);
       }
@@ -536,8 +786,8 @@ function ResultCard({
         lines.push(`• ${m.text}${tag}`);
       }
     }
-    if (verdict.craft_advice) {
-      for (const line of verdict.craft_advice.split("\n")) {
+    if (activeVerdict.craft_advice) {
+      for (const line of activeVerdict.craft_advice.split("\n")) {
         lines.push(line.replace(/^[A-Z]\|/, "• "));
       }
     }
@@ -553,16 +803,20 @@ function ResultCard({
   };
 
   const handleTradeSearch = async (modsOverride?: string[]) => {
+    if (tradeCooldown > 0) return;
     const modsToUse = modsOverride ?? selectedMods;
     setTradeLoading(true);
+    onTradeBusyChange(true);
     setTradeError(null);
     try {
       const est = await api.searchTradeSimilar(item, modsToUse);
       setTradeResult(est);
     } catch (e) {
       setTradeError(String(e));
+      void api.getTradeCooldownSecs().then(setTradeCooldown).catch(() => {});
     } finally {
       setTradeLoading(false);
+      onTradeBusyChange(false);
     }
   };
 
@@ -575,7 +829,7 @@ function ResultCard({
   };
 
   return (
-    <div className="flex max-h-full flex-col overflow-hidden rounded-[5px] border border-[#40382d] bg-[#101014]/96 shadow-[0_16px_44px_rgba(0,0,0,0.9)]">
+    <div className="flex max-h-[calc(100vh-12px)] flex-col overflow-hidden rounded-[5px] border border-[#40382d] bg-[#101014]/96 shadow-[0_16px_44px_rgba(0,0,0,0.9)]">
       {/* Top Rarity Bar */}
       <div className={`h-[3px] w-full shrink-0 ${rarity.topRule}`} />
 
@@ -625,14 +879,21 @@ function ResultCard({
         <div className="flex shrink-0 items-center gap-1">
           <button
             onClick={handleFlag}
-            title={item.locale === "ru" ? "Пометить в логе как спорную оценку" : "Flag in eval log for review"}
-            className={`rounded p-1 transition ${
+            title={t.flagTooltip}
+            className={`flex items-center gap-1 rounded px-1.5 py-1 transition ${
               flagged
-                ? "bg-[#3d2914] text-[#f0b454]"
+                ? "bg-[#1f3628] text-[#78e0a1]"
                 : "text-[#756f66] hover:bg-[#232128] hover:text-[#ece7dc]"
             }`}
           >
-            <Flag className="h-3.5 w-3.5" />
+            {flagged ? (
+              <>
+                <Check className="h-3.5 w-3.5" />
+                <span className="text-[11px] font-medium leading-none">{t.flagSent}</span>
+              </>
+            ) : (
+              <Flag className="h-3.5 w-3.5" />
+            )}
           </button>
           <button
             onClick={handleCopyCard}
@@ -678,7 +939,7 @@ function ResultCard({
           )}
           <div>
             <div className={`text-[14px] font-extrabold tracking-wide ${effStyle.text}`}>
-              {item.unidentified ? t.verdictIdentify : actionLabel[effectiveAction]}
+              {effectiveLabel}
             </div>
             {verdict.local_score !== null && (
               <div className="mt-1 flex items-center gap-2">
@@ -739,7 +1000,7 @@ function ResultCard({
       </div>
 
       {/* Scrollable Body */}
-      <div className="overflow-y-auto px-3.5 py-2.5 space-y-2.5">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5">
         {/* Build Fit Strip (only shown when active build matches/warns) */}
         {build_fit && build_fit.notes.length > 0 && (
           <div className="rounded-[4px] border border-[#2d3642] bg-[#12171f] px-2.5 py-1.5 space-y-0.5">
@@ -763,7 +1024,7 @@ function ResultCard({
           </div>
         )}
 
-        <p className="text-[12.5px] leading-snug text-[#d4cec3]">{verdict.summary}</p>
+        <p className="text-[12.5px] leading-snug text-[#d4cec3]">{activeVerdict.summary}</p>
 
         {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
         {verdict.score_breakdown.length > 0 && (
@@ -895,83 +1156,162 @@ function ResultCard({
           )}
 
         {/* Live Trade API Result Strip */}
-        {tradeError && (
+        {(tradeError || aiError) && (
           <div className="rounded-[3px] border border-[#6b3034] bg-[#211113] px-2.5 py-1.5 text-xs text-[#f28d8d]">
-            {tradeError}
+            {aiError ?? tradeError}
           </div>
         )}
-        {tradeResult && (
-          <div className="rounded-[4px] border border-[#3d3426] bg-[#171513] px-3 py-2 text-xs space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              {tradeResult.sample_count > 0 ? (
-                <span className="font-bold text-[#f0d084]">
-                  {tradeResult.min_exalted.toFixed(1)} – {tradeResult.max_exalted.toFixed(1)} ex{" "}
-                  <span className="font-normal text-[#b5afa5]">
-                    ({t.tradeMedian} {tradeResult.median_exalted.toFixed(1)} ex)
-                  </span>
-                </span>
-              ) : (
-                <span className="text-[#a7a095]">{t.tradeNoMatches}</span>
-              )}
-              <button
-                onClick={() => void api.openUrl(tradeResult.trade_url)}
-                className="flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[#e9c983] hover:underline"
-              >
-                {t.tradeOpenSite}
-                <ExternalLink className="h-3 w-3" />
-              </button>
-            </div>
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[#8f887d]">
-              <span className="flex items-center gap-1.5">
-                <span>
-                  {tradeResult.total_matches} lots
-                  {tradeResult.trimmed_outliers > 0
-                    ? ` · ${tradeResult.trimmed_outliers} ${t.tradeTrimmed}`
-                    : ""}
-                </span>
-                {tradeResult.sample_count > 0 && (
-                  <span
-                    className={
-                      tradeResult.median_exalted >= minThreshold
-                        ? "font-semibold text-[#6ce09b]"
-                        : "text-[#cf7878]"
-                    }
-                  >
-                    ·{" "}
-                    {tradeResult.median_exalted >= minThreshold
-                      ? `≥ ${minThreshold} ex`
-                      : `< ${minThreshold} ex`}
-                  </span>
+        {tradeResult && (() => {
+          const fmtEx = (v: number) =>
+            v >= 10 ? `${Math.round(v)}` : Number.isInteger(Math.round(v * 10) / 10) ? `${Math.round(v)}` : v.toFixed(1);
+          const reliable =
+            tradeResult.sample_count >= 3 &&
+            tradeResult.total_matches >= 10 &&
+            tradeResult.min_exalted > 0 &&
+            tradeResult.max_exalted <= tradeResult.min_exalted * 4.0;
+          const fastEx = tradeResult.min_exalted;
+          const fairEx = Math.max(fastEx, tradeResult.median_exalted * 0.92);
+          const ru = item.locale === "ru";
+
+          return (
+            <div className="rounded-[4px] border border-[#3d3426] bg-[#171513] px-3 py-2 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                {tradeResult.sample_count > 0 ? (
+                  reliable ? (
+                    <span className="font-bold text-[#f0d084]">
+                      {Math.abs(fairEx - fastEx) < 0.8 ? (
+                        <>~{fmtEx(fairEx)} ex</>
+                      ) : ru ? (
+                        <>
+                          Быстро ~{fmtEx(fastEx)} ex{" "}
+                          <span className="font-normal text-[#8f887d]">·</span> Рынок ~
+                          {fmtEx(fairEx)} ex
+                        </>
+                      ) : (
+                        <>
+                          Fast ~{fmtEx(fastEx)} ex{" "}
+                          <span className="font-normal text-[#8f887d]">·</span> Fair ~
+                          {fmtEx(fairEx)} ex
+                        </>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="font-bold text-[#f0d084]">
+                      {tradeResult.min_exalted.toFixed(1)} – {tradeResult.max_exalted.toFixed(1)} ex{" "}
+                      <span className="font-normal text-[#b5afa5]">
+                        ({t.tradeMedian} {tradeResult.median_exalted.toFixed(1)} ex)
+                      </span>
+                    </span>
+                  )
+                ) : (
+                  <span className="text-[#a7a095]">{t.tradeNoMatches}</span>
                 )}
-              </span>
-              {tradeResult.sample_count === 0 && selectedMods.length > 1 && (
                 <button
-                  onClick={handleRelaxAndRetry}
-                  disabled={tradeLoading}
-                  className="font-semibold text-[#e9c983] hover:underline disabled:opacity-50"
+                  onClick={() => void api.openUrl(tradeResult.trade_url)}
+                  className="flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[#e9c983] hover:underline"
                 >
-                  {t.tradeRelaxRetry}
+                  {t.tradeOpenSite}
+                  <ExternalLink className="h-3 w-3" />
                 </button>
-              )}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[#8f887d]">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {tradeResult.total_matches} lots
+                    {reliable ? ` · ${t.tradeMedian} ${tradeResult.median_exalted.toFixed(1)} ex` : ""}
+                    {tradeResult.trimmed_outliers > 0
+                      ? ` · ${tradeResult.trimmed_outliers} ${t.tradeTrimmed}`
+                      : ""}
+                    {tradeResult.sample_count > 0 && !reliable
+                      ? ru
+                        ? " · мало аналогов"
+                        : " · few listings"
+                      : ""}
+                  </span>
+                  {tradeResult.sample_count > 0 && (
+                    <span
+                      className={
+                        tradeResult.median_exalted >= minThreshold
+                          ? "font-semibold text-[#6ce09b]"
+                          : "text-[#cf7878]"
+                      }
+                    >
+                      ·{" "}
+                      {tradeResult.median_exalted >= minThreshold
+                        ? `≥ ${minThreshold} ex`
+                        : `< ${minThreshold} ex`}
+                    </span>
+                  )}
+                </span>
+                {tradeResult.sample_count === 0 && selectedMods.length > 1 && (
+                  <button
+                    onClick={handleRelaxAndRetry}
+                    disabled={tradeLoading || tradeCooldown > 0}
+                    className="font-semibold text-[#e9c983] hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {t.tradeRelaxRetry}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Craft Hints */}
-        {verdict.craft_advice && <CraftAdviceBlock advice={verdict.craft_advice} lang={item.locale} />}
+        {activeVerdict.craft_advice && (
+          <CraftAdviceBlock advice={activeVerdict.craft_advice} lang={item.locale} />
+        )}
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between border-t border-[#232026] bg-[#0c0c10] px-3.5 py-2 text-[11px] text-[#7a746a]">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => void handleTradeSearch()}
-            disabled={tradeLoading}
-            className="flex items-center gap-1 rounded-[3px] border border-[#4a3f2d] bg-[#1c1813] px-2 py-0.5 text-[11px] font-semibold text-[#e9c983] transition hover:bg-[#29231a] disabled:opacity-50"
-          >
-            <Search className="h-3 w-3" />
-            {tradeLoading ? t.tradeSearching : t.tradeSearchBtn}
-          </button>
+      <div className="flex shrink-0 items-center justify-between border-t border-[#232026] bg-[#0c0c10] px-3.5 py-2 text-[11px] text-[#7a746a]">
+        <div className="flex items-center gap-1.5">
+          <div className="group relative">
+            <button
+              onClick={() => void handleTradeSearch()}
+              disabled={tradeLoading || tradeCooldown > 0}
+              className="flex items-center gap-1 rounded-[3px] border border-[#4a3f2d] bg-[#1c1813] px-2 py-0.5 text-[11px] font-semibold text-[#e9c983] transition hover:bg-[#29231a] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Search className="h-3 w-3" />
+              {tradeLoading
+                ? t.tradeSearching
+                : tradeCooldown > 0
+                  ? `${t.tradeSearchBtn} (${tradeCooldown}s)`
+                  : t.tradeSearchBtn}
+            </button>
+            {tradeCooldown > 0 && (
+              <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[260px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
+                {item.locale === "ru"
+                  ? "Пауза лимита PoE Trade — дождитесь таймера"
+                  : "PoE Trade rate-limit pause — wait for timer"}
+              </div>
+            )}
+          </div>
+          {canAskAi && (
+            <div className="group relative">
+              <button
+                onClick={() => void handleAskAi()}
+                disabled={aiLoading}
+                className={`flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] font-semibold transition disabled:opacity-50 ${
+                  suggestAi
+                    ? "border-[#8c6e35] bg-[#261d10] text-[#f2d282] shadow-[0_0_8px_rgba(212,176,106,0.2)] hover:bg-[#332716]"
+                    : "border-[#2f2c33] bg-[#16151a] text-[#b8b1a6] hover:border-[#4a444f] hover:text-[#ece7dc]"
+                }`}
+              >
+                <Sparkles className={`h-3 w-3 ${aiLoading ? "animate-pulse" : ""}`} />
+                {aiLoading ? "..." : "AI"}
+              </button>
+              <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
+                {suggestAi
+                  ? item.locale === "ru"
+                    ? "Спорный предмет — рекомендуется спросить AI"
+                    : "Borderline item — recommended to ask AI"
+                  : item.locale === "ru"
+                    ? "Спросить второе мнение у AI"
+                    : "Ask AI for a second opinion"}
+              </div>
+            </div>
+          )}
           <button
             onClick={() => void api.openUrl(poe2db_url)}
             className="flex items-center gap-1 rounded-[3px] border border-[#2f2c33] bg-[#16151a] px-2 py-0.5 text-[11px] text-[#b8b1a6] transition hover:border-[#4a444f] hover:text-[#ece7dc]"
@@ -981,10 +1321,24 @@ function ResultCard({
           </button>
         </div>
 
-        <span>
-          {verdict.from_ai ? verdict.model_used : t.badgeFree} · {latency_ms}ms · ≥{minThreshold}ex
+        <span className="truncate pl-2">
+          {activeVerdict.from_ai
+            ? aiOverride?.used_cloud &&
+              aiOverride.remaining_today !== null &&
+              aiOverride.daily_limit !== null
+              ? `Cloud AI (${aiOverride.remaining_today}/${aiOverride.daily_limit})`
+              : activeVerdict.model_used.split("/").pop()
+            : t.badgeFree}{" "}
+          · {displayLatency}ms
         </span>
       </div>
+      <AutoHideBar
+        running={timerRunning}
+        visible={timerVisible}
+        durationMs={timerDurationMs}
+        resetKey={timerResetKey}
+        colorClass={effStyle.bar}
+      />
     </div>
   );
 }

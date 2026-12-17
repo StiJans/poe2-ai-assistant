@@ -303,8 +303,11 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     let mut total_res: f64 = 0.0;
     let mut move_speed: f64 = 0.0;
     let mut max_life: f64 = 0.0;
+    let mut life_mod_count: u8 = 0;
+    let mut life_mod_points: i32 = 0;
     let mut plus_skills: f64 = 0.0;
     let mut top_roll_count: u8 = 0;
+    let mut strong_explicit_rolls: usize = 0;
 
     for m in &item.mods {
         if m.kind == ModKind::Rune {
@@ -330,9 +333,18 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         if eval.quality == RollQuality::Top {
             top_roll_count += 1;
         }
+        if m.kind != ModKind::Implicit
+            && matches!(eval.quality, RollQuality::Top | RollQuality::Good)
+        {
+            strong_explicit_rolls += 1;
+        }
         total_res += eval.res_contrib;
         move_speed = move_speed.max(eval.ms_contrib);
-        max_life += eval.life_contrib;
+        if eval.life_contrib > 0.0 {
+            max_life += eval.life_contrib;
+            life_mod_count += 1;
+            life_mod_points += eval.points as i32;
+        }
         plus_skills = plus_skills.max(eval.skill_contrib);
 
         breakdown.push(ScoreFactor {
@@ -341,6 +353,23 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             quality: eval.quality,
             tier: m.tier,
         });
+    }
+
+    // Hybrid Life bonus: when flat + hybrid Life split across 2 mods (e.g. +51 and +26 = +77 Life),
+    // restore the missing points compared to evaluating the combined Life pool directly.
+    if life_mod_count >= 2 {
+        let combined_life_pts: i32 = if max_life >= (90.0 * scale).max(38.0) {
+            20
+        } else if max_life >= (65.0 * scale).max(26.0) {
+            14
+        } else if max_life >= (40.0 * scale).max(16.0) {
+            7
+        } else {
+            2
+        };
+        if combined_life_pts > life_mod_points {
+            raw_score += combined_life_pts - life_mod_points;
+        }
     }
 
     // 5. Slot-specific sanity checks & synergies
@@ -401,26 +430,27 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         .map(|f| f.label.clone())
         .collect();
 
-    let final_score = raw_score.clamp(0, 100) as u8;
+    // Campaign gear (ilvl < 65) caps at Grade B (64/100) unless it carries endgame-liquid rolls
+    // (+2/+3 skills or 30%+ MS boots), avoiding misleading Grade A badges on leveling drops.
+    let has_liquid_low_ilvl_roll = plus_skills >= 2.0 || (slot.is_boots && move_speed >= 30.0);
+    let mut final_score = raw_score.clamp(0, 100) as u8;
+    if is_leveling && !has_liquid_low_ilvl_roll {
+        final_score = final_score.min(64);
+    }
     let grade = grade_from_score(final_score);
 
     let open_p = item.open_prefixes.unwrap_or(0);
     let open_s = item.open_suffixes.unwrap_or(0);
     let has_open = (open_p > 0 || open_s > 0) && !item.corrupted;
-    let explicit_count = item
-        .mods
-        .iter()
-        .filter(|m| matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated))
-        .count();
     let weapon_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);
 
-    // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares with a strong foundation
-    let strong_craft_base = (final_score >= 60 && good_or_top >= 2)
-        || (explicit_count <= 4 && good_or_top >= 2 && final_score >= 42);
+    // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares
+    // with Grade B+ (score >= 48) and at least 2 strong explicit rolls.
     let worth_crafting = has_open
         && item.rarity == ItemRarity::Rare
         && ilvl >= 70
-        && strong_craft_base
+        && final_score >= 48
+        && strong_explicit_rolls >= 2
         && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
 
     let (suggested_action, summary_en, summary_ru) = if final_score >= 68 {

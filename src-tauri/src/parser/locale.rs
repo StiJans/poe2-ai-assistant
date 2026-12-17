@@ -247,6 +247,44 @@ pub fn ru_to_en_market_name(ru_name: &str) -> Option<&'static str> {
     }
 }
 
+/// Maps Russian PoE 2 Rune names (Lesser / base / Greater / Perfect) to poe.ninja English names.
+pub fn ru_to_en_dynamic_market_name(ru_name: &str) -> Option<String> {
+    if let Some(exact) = ru_to_en_market_name(ru_name) {
+        return Some(exact.to_string());
+    }
+    let low = ru_name.trim().to_lowercase();
+    let (tier_prefix, rest) = if let Some(r) = low.strip_prefix("малая руна ") {
+        ("Lesser ", r)
+    } else if let Some(r) = low.strip_prefix("большая руна ") {
+        ("Greater ", r)
+    } else if let Some(r) = low.strip_prefix("совершенная руна ") {
+        ("Perfect ", r)
+    } else {
+        ("", low.strip_prefix("руна ")?)
+    };
+
+    let rune_en = match rest.trim() {
+        "тела" => "Body",
+        "железа" => "Iron",
+        "разума" => "Mind",
+        "пустыни" => "Desert",
+        "ледника" => "Glacial",
+        "бури" => "Storm",
+        "вдохновения" => "Inspiration",
+        "камня" => "Stone",
+        "зрения" => "Vision",
+        "возрождения" => "Rebirth",
+        "решимости" => "Resolve",
+        "крепости" | "стойкости" => "Robust",
+        "заряда" => "Charging",
+        "адепта" | "искусности" => "Adept",
+        "барьера" | "защиты" => "Ward",
+        _ => return None,
+    };
+
+    Some(format!("{tier_prefix}{rune_en} Rune"))
+}
+
 /// Maps Russian or English PoE 2 item classes to valid poe2db.tw category slugs.
 pub fn item_class_to_poe2db_slug(item_class: &str) -> Option<&'static str> {
     let low = item_class.trim().to_lowercase();
@@ -290,6 +328,8 @@ pub fn item_class_to_poe2db_slug(item_class: &str) -> Option<&'static str> {
         Some("Relics")
     } else if low.contains("omen") || low.contains("предзнаменован") {
         Some("Omen")
+    } else if low.contains("socketable") || low.contains("augment") || low.contains("усилител") {
+        Some("Runes")
     } else if low.contains("boot") || low.contains("сапог") || low.contains("ботин") {
         Some("Boots")
     } else if low.contains("glove") || low.contains("перчат") {

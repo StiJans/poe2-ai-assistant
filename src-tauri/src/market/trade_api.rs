@@ -5,12 +5,14 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const TRADE_USER_AGENT: &str = "PoE2-AI-Assistant/0.2.0 (https://github.com/poe2-ai-assistant)";
+const TRADE_USER_AGENT: &str =
+    "PoE2-AI-Assistant/0.1.1 (https://github.com/StiJans/poe2-ai-assistant)";
 const STATS_CACHE_TTL: i64 = 86_400; // 24 hours
+const TRADE_QUERY_CACHE_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeListingSummary {
@@ -109,6 +111,9 @@ struct TradeOnline {
 struct RateLimiter {
     next_allowed: Instant,
     cooldown_until: Instant,
+    search_rules: Vec<(usize, u64)>,
+    search_hits: VecDeque<Instant>,
+    cache: HashMap<String, (Instant, TradeEstimate)>,
 }
 
 pub struct TradeApiClient {
@@ -131,8 +136,116 @@ impl TradeApiClient {
             limiter: Mutex::new(RateLimiter {
                 next_allowed: now,
                 cooldown_until: now,
+                search_rules: vec![(5, 10), (12, 60), (15, 300)],
+                search_hits: VecDeque::new(),
+                cache: HashMap::new(),
             }),
         }
+    }
+
+    fn cache_get(&self, key: &str) -> Option<TradeEstimate> {
+        let guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        let (ts, est) = guard.cache.get(key)?;
+        if ts.elapsed() < TRADE_QUERY_CACHE_TTL {
+            Some(est.clone())
+        } else {
+            None
+        }
+    }
+
+    fn cache_put(&self, key: String, est: TradeEstimate) {
+        let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard
+            .cache
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < TRADE_QUERY_CACHE_TTL);
+        if guard.cache.len() >= 64 {
+            if let Some(oldest_k) = guard
+                .cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.cache.remove(&oldest_k);
+            }
+        }
+        guard.cache.insert(key, (now, est));
+    }
+
+    /// Enforces sliding-window search buckets before sending POST /trade2/search so we pause
+    /// briefly until a slot frees instead of tripping a 600s GGG penalty.
+    async fn wait_search_slot(&self, locale: GameLocale) -> Result<(), String> {
+        let wait_dur = {
+            let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if guard.cooldown_until > now {
+                let rem = (guard.cooldown_until - now).as_secs().max(1);
+                return Err(match locale {
+                    GameLocale::Ru => format!("Лимит Trade API: подождите {rem} сек."),
+                    GameLocale::En => format!("Trade API cooldown: wait {rem}s."),
+                });
+            }
+
+            let max_period = guard
+                .search_rules
+                .iter()
+                .map(|(_, p)| *p)
+                .max()
+                .unwrap_or(300);
+            while let Some(front) = guard.search_hits.front() {
+                if now.saturating_duration_since(*front) >= Duration::from_secs(max_period + 5) {
+                    guard.search_hits.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            let mut block_until: Option<Instant> = None;
+            for &(max_hits, period_secs) in &guard.search_rules {
+                let window = Duration::from_secs(period_secs);
+                let safe_cap = max_hits.saturating_sub(1).max(1);
+                let mut count = 0usize;
+                let mut oldest_in_window: Option<Instant> = None;
+                for &t in &guard.search_hits {
+                    if now.saturating_duration_since(t) < window {
+                        count += 1;
+                        if oldest_in_window.is_none() {
+                            oldest_in_window = Some(t);
+                        }
+                    }
+                }
+                if count >= safe_cap {
+                    if let Some(oldest) = oldest_in_window {
+                        let unlock = oldest + Duration::from_secs(period_secs + 2);
+                        block_until = Some(block_until.map_or(unlock, |b| b.max(unlock)));
+                    }
+                }
+            }
+
+            if let Some(until) = block_until {
+                if until > now {
+                    guard.cooldown_until = guard.cooldown_until.max(until);
+                    let rem = (until - now).as_secs().max(1);
+                    return Err(match locale {
+                        GameLocale::Ru => format!("Пауза лимита Trade: {rem} сек."),
+                        GameLocale::En => format!("Trade rate-limit pause: {rem}s."),
+                    });
+                }
+            }
+
+            let target = if guard.next_allowed > now {
+                guard.next_allowed
+            } else {
+                now
+            };
+            guard.next_allowed = target + Duration::from_millis(900);
+            guard.search_hits.push_back(target);
+            target.saturating_duration_since(now)
+        };
+        if !wait_dur.is_zero() {
+            tokio::time::sleep(wait_dur).await;
+        }
+        Ok(())
     }
 
     /// Returns remaining cooldown seconds when GGG rate limiting is active.
@@ -175,18 +288,24 @@ impl TradeApiClient {
     }
 
     /// Updates pacing & 429 cooldown dynamically from GGG's `X-Rate-Limit-Ip` / `Retry-After` headers.
-    fn record_rate_limit_headers(&self, headers: &reqwest::header::HeaderMap, is_429: bool) {
+    fn record_rate_limit_headers(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        is_429: bool,
+        is_search: bool,
+    ) {
         let mut pacing_delay = Duration::from_millis(850);
         let mut penalty_secs: u64 = 0;
+        let mut parsed_rules: Vec<(usize, u64)> = Vec::new();
 
         if let Some(retry_after) = headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
         {
-            penalty_secs = penalty_secs.max(retry_after.min(120));
+            penalty_secs = penalty_secs.max(retry_after.min(600) + 2);
         } else if is_429 {
-            penalty_secs = 25;
+            penalty_secs = 30;
         }
 
         if let (Some(rules_raw), Some(state_raw)) = (
@@ -200,15 +319,20 @@ impl TradeApiClient {
                 let r_parts: Vec<u64> = rule.split(':').filter_map(|p| p.parse().ok()).collect();
                 let s_parts: Vec<u64> = state.split(':').filter_map(|p| p.parse().ok()).collect();
                 if s_parts.len() >= 3 && s_parts[2] > 0 {
-                    penalty_secs = penalty_secs.max(s_parts[2].min(120));
+                    penalty_secs = penalty_secs.max(s_parts[2].min(600) + 2);
+                }
+                if r_parts.len() >= 2 && r_parts[0] > 0 && r_parts[1] > 0 {
+                    parsed_rules.push((r_parts[0] as usize, r_parts[1]));
                 }
                 if r_parts.len() >= 2 && !s_parts.is_empty() {
                     let max_hits = r_parts[0];
                     let period_secs = r_parts[1];
                     let cur_hits = s_parts[0];
-                    if cur_hits + 1 >= max_hits {
-                        // Near bucket limit: pause briefly instead of tripping a 60s penalty
-                        let gap = (period_secs / max_hits.max(1)).clamp(2, 6);
+                    if cur_hits >= max_hits {
+                        let pause = (period_secs / max_hits.max(1)).clamp(8, 30);
+                        penalty_secs = penalty_secs.max(pause);
+                    } else if cur_hits + 1 >= max_hits {
+                        let gap = (period_secs / max_hits.max(1)).clamp(3, 10);
                         pacing_delay = pacing_delay.max(Duration::from_secs(gap));
                     }
                 }
@@ -216,6 +340,9 @@ impl TradeApiClient {
         }
 
         let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        if is_search && !parsed_rules.is_empty() {
+            guard.search_rules = parsed_rules;
+        }
         let now = Instant::now();
         if penalty_secs > 0 {
             let until = now + Duration::from_secs(penalty_secs);
@@ -261,7 +388,7 @@ impl TradeApiClient {
             .await
             .map_err(|e| format!("Failed to fetch PoE 2 trade stats: {e}"))?;
         let is_429 = resp.status().as_u16() == 429;
-        self.record_rate_limit_headers(resp.headers(), is_429);
+        self.record_rate_limit_headers(resp.headers(), is_429, false);
 
         if !resp.status().is_success() {
             return Err(format!("Trade2 stats HTTP {}", resp.status()));
@@ -305,6 +432,20 @@ impl TradeApiClient {
         tolerance_pct: u8,
         divine_to_exalted: f64,
     ) -> Result<TradeEstimate, String> {
+        let mut sorted_mods: Vec<&str> = selected_mods.iter().map(String::as_str).collect();
+        sorted_mods.sort_unstable();
+        let cache_key = format!(
+            "{league}|{}|{}|{:?}|{}|{}",
+            item.name,
+            item.base_type,
+            item.item_level,
+            tolerance_pct,
+            sorted_mods.join("||")
+        );
+        if let Some(cached) = self.cache_get(&cache_key) {
+            return Ok(cached);
+        }
+
         let stat_map = self
             .load_stat_map(storage, item.locale)
             .await
@@ -399,7 +540,7 @@ impl TradeApiClient {
         let encoded_league = url_encode(league);
         let search_url = format!("{host}/api/trade2/search/poe2/{encoded_league}");
 
-        self.wait_rate_limit(item.locale).await?;
+        self.wait_search_slot(item.locale).await?;
         let search_resp = self
             .http
             .post(&search_url)
@@ -411,15 +552,15 @@ impl TradeApiClient {
             .await
             .map_err(|e| format!("PoE 2 Trade search failed: {e}"))?;
         let search_429 = search_resp.status().as_u16() == 429;
-        self.record_rate_limit_headers(search_resp.headers(), search_429);
+        self.record_rate_limit_headers(search_resp.headers(), search_429, true);
 
         if !search_resp.status().is_success() {
             let status = search_resp.status();
             if search_429 {
-                let rem = self.active_cooldown_secs().unwrap_or(20);
+                let rem = self.active_cooldown_secs().unwrap_or(30);
                 return Err(match item.locale {
-                    GameLocale::Ru => format!("Лимит запросов PoE Trade (429): подождите {rem} сек."),
-                    GameLocale::En => format!("PoE Trade rate limit (429): wait {rem}s."),
+                    GameLocale::Ru => format!("Лимит Trade (429): пауза {rem} сек."),
+                    GameLocale::En => format!("PoE Trade limit (429): wait {rem}s."),
                 });
             }
             let txt = search_resp.text().await.unwrap_or_default();
@@ -465,7 +606,7 @@ impl TradeApiClient {
             .await
             .map_err(|e| format!("PoE 2 Trade fetch failed: {e}"))?;
         let fetch_429 = fetch_resp.status().as_u16() == 429;
-        self.record_rate_limit_headers(fetch_resp.headers(), fetch_429);
+        self.record_rate_limit_headers(fetch_resp.headers(), fetch_429, false);
 
         if !fetch_resp.status().is_success() {
             if fetch_429 {
@@ -538,7 +679,7 @@ impl TradeApiClient {
             (min, mid, max)
         };
 
-        Ok(TradeEstimate {
+        let estimate = TradeEstimate {
             query_id: search.id,
             trade_url,
             total_matches: search.total,
@@ -549,7 +690,9 @@ impl TradeApiClient {
             max_exalted: max_ex,
             matched_mods,
             listings,
-        })
+        };
+        self.cache_put(cache_key, estimate.clone());
+        Ok(estimate)
     }
 }
 
@@ -772,7 +915,11 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("sanctum.relic")
     } else if low.contains("omen") || low.contains("предзнамен") {
         Some("currency.omen")
-    } else if low.contains("rune") || low.contains("рун") {
+    } else if low.contains("rune")
+        || low.contains("рун")
+        || low.contains("socketable")
+        || low.contains("усилител")
+    {
         Some("currency.rune")
     } else if low.contains("soul core") || low.contains("ядр") && low.contains("душ") {
         Some("currency.soulcore")

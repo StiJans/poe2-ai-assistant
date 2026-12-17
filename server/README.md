@@ -1,10 +1,13 @@
-# Update Proxy & Flag Collector (Cloudflare Worker)
+# Update Proxy & Telemetry Collector (Cloudflare Worker)
 
-Minimal Cloudflare Worker (free tier: 100k requests/day) providing three endpoints:
+Minimal Cloudflare Worker (free tier: 100k requests/day) providing five endpoints:
 
 - `GET /latest.json`: proxies `latest.json` from GitHub Releases and counts anonymous daily unique checks (salted SHA-256 hash in KV, 48h TTL, no raw IPs stored).
 - `POST /v1/flag`: forwards user-flagged items (explicit click on the Flag icon in the overlay) to a private Telegram chat.
-- `GET /v1/stats`: returns `{ date, dau, flags }` protected by `Authorization: Bearer <ADMIN_TOKEN>`.
+- `POST /v1/anomaly`: stores automated parser/scoring anomaly reports in KV (rate-limited, max 200/day, 14-day TTL, no Telegram notifications).
+- `POST /v1/ai`: optional rate-limited Cloud AI proxy via OpenRouter (3/min burst, 15/day per hashed IP, 1500/day global cap, server-enforced PoE 2 prompt).
+- `GET /v1/anomalies`: returns collected anomalies (`?date=YYYY-MM-DD`, defaults to today) protected by `Authorization: Bearer <ADMIN_TOKEN>`.
+- `GET /v1/stats`: returns `{ date, dau, flags, anomalies, ai_calls }` protected by `Authorization: Bearer <ADMIN_TOKEN>`.
 
 ## Deploy
 
