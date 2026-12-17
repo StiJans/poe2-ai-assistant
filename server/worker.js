@@ -403,8 +403,8 @@ async function handleCloudAi(request, env) {
   // Native Cloudflare Workers AI fallback (zero geo-blocks, works for RU/CIS without VPN)
   if (!content && env.AI) {
     const cfModels = [
-      { id: "@cf/meta/llama-4-scout-17b-16e-instruct", extra: { max_tokens: 700 } },
       { id: "@cf/mistralai/mistral-small-3.1-24b-instruct", extra: { max_tokens: 700 } },
+      { id: "@cf/meta/llama-4-scout-17b-16e-instruct", extra: { max_tokens: 700 } },
       { id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", extra: { max_tokens: 700 } },
     ];
     for (const cfModel of cfModels) {
