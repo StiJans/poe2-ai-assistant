@@ -7,7 +7,7 @@
 Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, macOS, Linux; English & Russian clients).
 
 **What it does:**
-- Separates vendor trash from real drops in ~1 ms (`S`–`D`, 0–100) with clear verdicts (`TRASH`, `SELF-USE`, `SALVAGE`, `CRAFT`, `CHECK TRADE`, `SELL`) and per-mod breakdown.
+- Separates vendor trash from real drops in ~1 ms (`S`–`D`, 0–100) with clear verdicts (`TRASH`, `SELF-USE`, `SALVAGE`, `CRAFT`, `CHECK TRADE`, `SELL`) and visual `min–max` roll bars next to every mod (plus score breakdown on hover over `n/100`).
 - Checks live PoE 2 Trade prices right inside the overlay (auto-picks key mods, applies weapon DPS / defense filters, trims price-fixer outliers, shows Fast / Fair sell range) and caches `poe.ninja` prices for currency, runes, essences, omens, and uniques.
 - Optional **AI** button in the overlay for mod synergy & crafting advice — 50 free daily checks built in (no setup), or connect your own OpenRouter, OpenAI, Gemini, DeepSeek, or local Ollama key.
 
@@ -21,7 +21,7 @@ Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, 
 Лёгкий оверлей и прайс-чекер для **Path of Exile 2** (Windows, macOS, Linux; русский и английский клиенты).
 
 **Что делает:**
-- За ~1 мс отделяет мусор от годного лута (`S`–`D`, 0–100), даёт понятный вердикт (`МУСОР`, `СЕБЕ`, `НА РАЗБОР`, `ДОКРАФТИТЬ`, `ПРОВЕРИТЬ`, `ПРОДАТЬ`) и раскладывает вклад каждого мода.
+- За ~1 мс отделяет мусор от годного лута (`S`–`D`, 0–100), даёт понятный вердикт (`МУСОР`, `СЕБЕ`, `НА РАЗБОР`, `ДОКРАФТИТЬ`, `ПРОВЕРИТЬ`, `ПРОДАТЬ`) и показывает наглядную шкалу ролла `min–max` напротив каждого мода (а подробный расчёт оценки — при наведении на `n/100`).
 - Проверяет живые цены на PoE 2 Trade прямо в оверлее (сам отмечает сильные моды, фильтрует по DPS / броне / щиту, отсекает фейк-лоты и показывает вилку «Быстро / Рынок») + локальный кэш `poe.ninja` для валюты, рун, сущностей, оменов и уников.
 - Кнопка **AI** прямо в оверлее для разбора синергии и советов по крафту — работает из коробки без ключей и VPN (50 бесплатных проверок в день) либо со своим ключом OpenRouter / Gemini / OpenAI / DeepSeek / Ollama.
 
@@ -32,13 +32,13 @@ Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, 
 
 ## Screenshots
 
-| Sell + Live Trade Price Guide (RU) | Self-Use + Cloud AI (EN) |
+| Roll Bars + AI Verdict + Trade Guide (EN) | Endgame Drop ~1 Div + AI Verdict (EN) |
 | :---: | :---: |
-| ![Sell verdict with Fast/Fair Trade price guide](docs/screenshots/sell-ru.jpg) | ![Self-Use verdict with Cloud AI analysis](docs/screenshots/self-use-en.jpg) |
+| ![Gloves verdict with roll bars, AI verdict and Trade guide](docs/screenshots/sell-en.jpg) | ![Quiver verdict with Divine price and roll bars](docs/screenshots/quiver-en.png) |
 
-| Instant Local Check (1 ms, RU) | In-Game Overlay (EN) |
+| Roll Bars + AI Verdict + Trade Guide (RU) | Instant Local Check + Roll Bars (RU) |
 | :---: | :---: |
-| ![Instant local check with AI button](docs/screenshots/local-ru.jpg) | ![In-game overlay next to PoE 2 inventory](docs/screenshots/trash-en.jpg) |
+| ![Sell verdict with roll bars, AI verdict and Trade guide](docs/screenshots/sell-ru.jpg) | ![Instant local check with min-max roll bars](docs/screenshots/local-ru.png) |
 
 ## Feature Details
 

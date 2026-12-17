@@ -41,11 +41,15 @@ pub(crate) fn score_flask_or_charm(item: &ParsedItem) -> LocalScoreReport {
         };
 
         score += pts as i32;
+        let (min_value, max_value) = super::mods::parse_roll_range_bounds(m.roll_range.as_deref());
         breakdown.push(ScoreFactor {
             label: m.text.clone(),
             points: pts,
             quality,
             tier: m.tier,
+            roll_pct: m.roll_pct,
+            min_value,
+            max_value,
         });
     }
 
@@ -143,11 +147,15 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
         };
 
         score += pts as i32;
+        let (min_value, max_value) = super::mods::parse_roll_range_bounds(m.roll_range.as_deref());
         breakdown.push(ScoreFactor {
             label: m.text.clone(),
             points: pts,
             quality,
             tier: m.tier,
+            roll_pct: m.roll_pct,
+            min_value,
+            max_value,
         });
     }
 
@@ -233,11 +241,15 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
         };
 
         score += pts as i32;
+        let (min_value, max_value) = super::mods::parse_roll_range_bounds(m.roll_range.as_deref());
         breakdown.push(ScoreFactor {
             label: m.text.clone(),
             points: pts,
             quality,
             tier: m.tier,
+            roll_pct: m.roll_pct,
+            min_value,
+            max_value,
         });
     }
 
@@ -342,12 +354,7 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
         };
 
         raw_score += pts as i32;
-        breakdown.push(ScoreFactor {
-            label: m.text.clone(),
-            points: pts,
-            quality,
-            tier: m.tier,
-        });
+        breakdown.push(ScoreFactor::plain(m.text.clone(), pts, quality, m.tier));
     }
 
     breakdown.sort_by(|a, b| {

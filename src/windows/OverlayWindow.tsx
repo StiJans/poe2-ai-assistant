@@ -620,6 +620,27 @@ function ResultCard({
 
   // Select up to 4 Top/Good mods by default for Trade filtering; fall back to 3 positive mods.
   const itemModSet = new Set(item.mods.map((m) => m.text));
+  const fmtNum = (n: number) =>
+    Number.isInteger(n) ? `${n}` : `${Number(n.toFixed(1))}`;
+  const formatSyntheticLabel = (label: string, ru: boolean) => {
+    if (!ru) return label.replace(/^Weapon\s+/, "").replace(/\btDPS\b/, "DPS");
+    return label
+      .replace(/^Evasion\b/, "Уклонение")
+      .replace(/^Armour\b/, "Броня")
+      .replace(/^ES\b/, "ЭЩ")
+      .replace(/^Spirit\b/, "Дух")
+      .replace(/^Weapon\s+/, "")
+      .replace(/\btDPS\b/, "DPS")
+      .replace(/\bphys\b/, "физ")
+      .replace(/\belem\b/, "стих");
+  };
+  const baseStatChips = verdict.score_breakdown.filter(
+    (f) => !itemModSet.has(f.label) && f.quality !== "penalty" && !/^Base ilvl/i.test(f.label)
+  );
+  const modListFactors = [
+    ...verdict.score_breakdown.filter((f) => itemModSet.has(f.label)),
+    ...verdict.score_breakdown.filter((f) => !itemModSet.has(f.label) && f.quality === "penalty"),
+  ];
   const isIncludedInWeaponDps = (label: string, points: number, quality: RollQuality) =>
     item.weapon_stats !== null && points === 0 && quality === "mid" && itemModSet.has(label);
 
@@ -860,6 +881,14 @@ function ResultCard({
                 {item.open_prefixes ?? 0}P / {item.open_suffixes ?? 0}S
               </span>
             )}
+            {baseStatChips.map((chip, i) => (
+              <span
+                key={i}
+                className="rounded border border-[#2f2c36] bg-[#1d1c22] px-1.5 py-[1px] text-[11px] font-medium text-[#cfc9be]"
+              >
+                {formatSyntheticLabel(chip.label, item.locale === "ru")}
+              </span>
+            ))}
             {item.rarity === "unique" && item.avg_roll_pct !== null && (
               <span
                 className={`font-medium ${
@@ -951,17 +980,43 @@ function ResultCard({
               {effectiveLabel}
             </div>
             {verdict.local_score !== null && (
-              <div className="mt-1 flex items-center gap-2">
+              <div className="group relative mt-1 flex cursor-help items-center gap-2">
                 <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[#242229]">
                   <div
                     className={`h-full rounded-full ${effStyle.bar}`}
                     style={{ width: `${verdict.local_score}%` }}
                   />
                 </div>
-                <span className="text-xs font-bold text-[#ece7dc]">
+                <span className="text-xs font-bold text-[#ece7dc] underline decoration-[#5a544c] decoration-dotted underline-offset-2">
                   {verdict.local_score}
                   <span className="font-normal text-[#857e73]">/100</span>
                 </span>
+                {verdict.score_breakdown.length > 0 && (
+                  <div className="pointer-events-none absolute left-0 top-full z-50 mt-2 w-[310px] rounded-[4px] border border-[#3d3745] bg-[#141319] p-2.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_12px_32px_rgba(0,0,0,0.95)] transition-opacity duration-150 group-hover:opacity-100">
+                    <div className="mb-1.5 flex items-center justify-between border-b border-[#272430] pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#9c958a]">
+                      <span>{item.locale === "ru" ? "Расчёт оценки" : "Score breakdown"}</span>
+                      <span className="font-mono text-[#ece7dc]">{verdict.local_score}/100</span>
+                    </div>
+                    <div className="space-y-1">
+                      {verdict.score_breakdown.slice(0, 8).map((f, i) => {
+                        const rowSt = ROLL_ROW[f.quality];
+                        const pStr = f.points > 0 ? `+${f.points}` : `${f.points}`;
+                        return (
+                          <div key={i} className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[#c9c3b8]">
+                              {itemModSet.has(f.label)
+                                ? f.label
+                                : formatSyntheticLabel(f.label, item.locale === "ru")}
+                            </span>
+                            <span className={`shrink-0 font-mono font-bold ${rowSt.pts}`}>
+                              {pStr}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1046,11 +1101,14 @@ function ResultCard({
         )}
 
         {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
-        {verdict.score_breakdown.length > 0 && (
+        {modListFactors.length > 0 && (
           <div className="space-y-1 border-t border-[#232026] pt-2">
-            {verdict.score_breakdown.slice(0, 7).map((f, idx) => {
+            {modListFactors.slice(0, 7).map((f, idx) => {
               const st = ROLL_ROW[f.quality];
               const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
+              const displayLabel = itemModSet.has(f.label)
+                ? f.label
+                : formatSyntheticLabel(f.label, item.locale === "ru");
               const pts = inDps
                 ? item.locale === "ru"
                   ? "в DPS"
@@ -1063,12 +1121,13 @@ function ResultCard({
                 !inDps &&
                 !(item.weapon_stats !== null && /critical hit chance|шанса критического/i.test(f.label));
               const checked = selectedMods.includes(f.label);
+              const rollPct = f.roll_pct ?? null;
 
               return (
                 <div
                   key={idx}
-                  title={f.label}
-                  className={`flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${st.rowBg}`}
+                  title={f.label.length > 34 ? f.label : undefined}
+                  className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${st.rowBg}`}
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${st.stripe}`} />
@@ -1085,10 +1144,20 @@ function ResultCard({
                         T{f.tier}
                       </span>
                     )}
-                    <span className={`truncate ${st.text}`}>{f.label}</span>
+                    <span className={`truncate ${st.text}`}>{displayLabel}</span>
                   </div>
-                  <span className={`shrink-0 font-mono text-xs font-bold ${st.pts}`}>
-                    {pts}
+                  <span className="shrink-0">
+                    {inDps ? (
+                      <span className="font-mono text-[11px] text-[#85a8cc]">{pts}</span>
+                    ) : f.points < 0 ? (
+                      <span className="font-mono text-[11px] font-bold text-[#f28d8d]">{pts}</span>
+                    ) : rollPct !== null ? (
+                      <RollFloatBar
+                        pct={rollPct}
+                        minLabel={f.min_value != null ? fmtNum(f.min_value) : undefined}
+                        maxLabel={f.max_value != null ? fmtNum(f.max_value) : undefined}
+                      />
+                    ) : null}
                   </span>
                 </div>
               );
@@ -1140,11 +1209,25 @@ function ResultCard({
                         ? "text-[#7a746a]"
                         : "text-[#9fb3cc]";
 
+                  const ru = item.locale === "ru";
+                  const uniqBounds = (() => {
+                    if (!m.roll_range) return { lo: undefined, hi: undefined };
+                    if (m.roll_range.includes("/")) {
+                      const parts = m.roll_range.split("/").map((s) => s.trim());
+                      return {
+                        lo: parts[0]?.split("-")[0]?.trim(),
+                        hi: parts[parts.length - 1]?.split("-").pop()?.trim(),
+                      };
+                    }
+                    const [lo, hi] = m.roll_range.split("-").map((s) => s.trim());
+                    return { lo, hi };
+                  })();
+
                   return (
                     <div
                       key={idx}
-                      title={m.text}
-                      className={`flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${rowBg}`}
+                      title={m.text.length > 34 ? m.text : undefined}
+                      className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${rowBg}`}
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${stripe}`} />
@@ -1158,16 +1241,23 @@ function ResultCard({
                         )}
                         {m.kind === "implicit" && (
                           <span className="shrink-0 rounded bg-[#222028] px-1 py-0.5 text-[10px] font-medium leading-none text-[#9c958a]">
-                            {item.locale === "ru" ? "собств." : "impl."}
+                            {ru ? "собств." : "impl."}
                           </span>
                         )}
                         <span className={`truncate ${textCls}`}>{m.text}</span>
                       </div>
-                      {badgeText && (
+                      {m.roll_pct !== null ? (
+                        <RollFloatBar
+                          pct={m.is_overroll ? 100 : m.roll_pct}
+                          minLabel={uniqBounds.lo}
+                          maxLabel={m.is_overroll ? "MAX+" : uniqBounds.hi}
+                          overroll={m.is_overroll}
+                        />
+                      ) : badgeText ? (
                         <span className={`shrink-0 font-mono text-xs font-bold ${badgeCls}`}>
                           {badgeText}
                         </span>
-                      )}
+                      ) : null}
                     </div>
                   );
                 })}
@@ -1358,6 +1448,61 @@ function ResultCard({
         resetKey={timerResetKey}
         colorClass={effStyle.bar}
       />
+    </div>
+  );
+}
+
+function RollFloatBar({
+  pct,
+  minLabel,
+  maxLabel,
+  overroll = false,
+}: {
+  pct: number;
+  minLabel?: string;
+  maxLabel?: string;
+  overroll?: boolean;
+}) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const isTop = overroll || clamped >= 88;
+  return (
+    <div className="flex shrink-0 items-center gap-1 select-none">
+      <span className="w-[22px] text-right font-mono text-[10px] leading-none text-[#787168]">
+        {minLabel ?? ""}
+      </span>
+      <div className="relative flex h-3.5 w-12 items-center">
+        <div
+          className="h-[4px] w-full rounded-full opacity-90"
+          style={{
+            background:
+              "linear-gradient(90deg, #5d534a 0%, #5b7899 42%, #48a870 76%, #efc65e 100%)",
+          }}
+        />
+        <span
+          className="pointer-events-none absolute top-0 -translate-x-1/2"
+          style={{ left: `${clamped}%` }}
+        >
+          <span
+            className={`block h-0 w-0 border-x-[3.5px] border-t-[4.5px] border-x-transparent ${
+              isTop
+                ? "border-t-[#f7dc88] drop-shadow-[0_0_3px_rgba(242,204,108,0.85)]"
+                : "border-t-[#f2eee7]"
+            }`}
+          />
+          <span
+            className={`mx-auto block h-[5px] w-[1.5px] rounded-full ${
+              isTop ? "bg-[#f7dc88]" : "bg-[#f2eee7]"
+            }`}
+          />
+        </span>
+      </div>
+      <span
+        className={`w-[30px] text-left font-mono text-[10px] leading-none ${
+          overroll ? "font-bold text-[#f2cc6c]" : "text-[#b5afa5]"
+        }`}
+      >
+        {maxLabel ?? ""}
+      </span>
     </div>
   );
 }

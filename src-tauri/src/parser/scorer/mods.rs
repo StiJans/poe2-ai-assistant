@@ -248,8 +248,13 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // 10. Critical Chance / Damage Bonus
-    else if lower.contains("critical") || lower.contains("критического") {
+    // 10. Critical Chance / Damage Bonus (exclude defensive "reduced extra damage from critical hits")
+    else if (lower.contains("critical") || lower.contains("критическ"))
+        && !lower.contains("reduced")
+        && !lower.contains("уменьшение")
+        && !lower.contains("по вам")
+        && !lower.contains("taken")
+    {
         let is_base_crit = lower.contains('+') && val <= 5.0;
         let (top_t, good_t) = if slot.is_jewel {
             (14.0, 9.0)
@@ -386,9 +391,10 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // Life / Mana gained on Kill (sustain on PoE 2 quivers/rings)
+    // Life / Mana gained on Kill (sustain on PoE 2 quivers/rings/gloves)
     else if (lower.contains("life on kill")
         || lower.contains("mana on kill")
+        || lower.contains("per enemy killed")
         || lower.contains("за каждого убитого"))
         && (lower.contains("life")
             || lower.contains("mana")
@@ -464,7 +470,8 @@ pub(crate) fn evaluate_mod_roll(
     }
 
     // Small tier boost when Ctrl+Alt+C confirms T1/T2 roll on a meaningful mod
-    if out.points > 0 {
+    // (Skip on Jewels because every Jewel affix is single-tier "T1" in PoE 2.)
+    if out.points > 0 && !slot.is_jewel {
         if m.tier == Some(1) {
             out.points += 3;
             out.quality = RollQuality::Top;
@@ -477,4 +484,308 @@ pub(crate) fn evaluate_mod_roll(
     }
 
     out
+}
+
+/// Parses `(lo, hi)` numeric bounds from a captured `Ctrl+Alt+C` range string like `"10-20"`.
+pub(crate) fn parse_roll_range_bounds(range: Option<&str>) -> (Option<f64>, Option<f64>) {
+    let Some(r) = range else {
+        return (None, None);
+    };
+    let first = r.split('/').next().unwrap_or(r).trim();
+    let Some((lo_s, hi_s)) = first.split_once('-') else {
+        return (None, None);
+    };
+    match (lo_s.trim().parse::<f64>(), hi_s.trim().parse::<f64>()) {
+        (Ok(lo), Ok(hi)) => {
+            if hi >= lo {
+                (Some(lo), Some(hi))
+            } else {
+                (Some(hi), Some(lo))
+            }
+        }
+        _ => (None, None),
+    }
+}
+
+/// Computes `(cross_tier_roll_pct, known_min, known_t1_max)` for a single mod row.
+/// Shows where the rolled value sits across the full game range (lowest tier -> T1 ceiling)
+/// on this slot, e.g. +32% Cold Res in `6–45` -> `(Some(67), Some(6.0), Some(45.0))`.
+/// On Jewels (all mods are single-tier T1), uses the exact `(min-max)` roll range directly.
+/// For mods without a fixed table range, falls back to a smooth tier-based estimate.
+pub(crate) fn estimate_mod_roll_bar(
+    m: &ItemMod,
+    slot: &SlotContext,
+) -> (Option<u8>, Option<f64>, Option<f64>) {
+    // Jewels have single-tier mods in PoE 2: the Ctrl+Alt+C `(min-max)` range IS the full range.
+    if slot.is_jewel {
+        let (lo, hi) = parse_roll_range_bounds(m.roll_range.as_deref());
+        if m.roll_pct.is_some() || (lo.is_some() && hi.is_some()) {
+            return (m.roll_pct, lo, hi);
+        }
+        return (None, None, None);
+    }
+    let lower = m.text.to_lowercase();
+    let is_thorns = lower.contains("thorns") || lower.contains("шипами");
+    let val = if is_thorns && m.values.len() >= 2 {
+        m.values[1]
+    } else {
+        m.values.first().copied().unwrap_or(0.0)
+    };
+
+    let known_bounds: Option<(f64, f64)> = if (lower.contains("level of all") && lower.contains("skill"))
+        || (lower.contains("уровн")
+            && (lower.contains("умени") || lower.contains("чар") || lower.contains("навык")))
+    {
+        let hi = if slot.is_two_hand_attack
+            || (slot.is_caster && (lower.contains("staff") || (!slot.is_armour_slot && val >= 5.0)))
+        {
+            7.0
+        } else if slot.is_weapon || slot.is_caster {
+            5.0
+        } else if slot.is_amulet || slot.is_quiver {
+            3.0
+        } else {
+            2.0
+        };
+        Some((1.0, hi))
+    } else if lower.contains("movement speed") || lower.contains("скорости передвижения") {
+        Some((10.0, 35.0))
+    } else if lower.contains("to spirit") || lower.contains("к духу") {
+        Some((15.0, if slot.is_amulet { 50.0 } else { 60.0 }))
+    } else if lower.contains("increased spirit") || lower.contains("увеличение духа") {
+        Some((15.0, 60.0))
+    } else if lower.contains("all elemental resistances")
+        || lower.contains("сопротивлению всем стихиям")
+    {
+        Some((4.0, if slot.is_ring { 16.0 } else { 20.0 }))
+    } else if (lower.contains("chaos") || lower.contains("хаосу"))
+        && (lower.contains("resistance") || lower.contains("сопротивлению"))
+    {
+        Some((7.0, 27.0))
+    } else if lower.contains("charm slot")
+        || (lower.contains("ячейк") && lower.contains("оберег"))
+    {
+        Some((1.0, 3.0))
+    } else if lower.contains("resistance") || lower.contains("сопротивлению") {
+        Some((6.0, 45.0))
+    } else if lower.contains("maximum life") || lower.contains("максимуму здоровья") {
+        let hi = if slot.is_body || (slot.is_armour_slot && !slot.is_boots && !slot.is_gloves) {
+            199.0
+        } else if slot.is_belt {
+            179.0
+        } else {
+            159.0
+        };
+        Some((10.0, hi))
+    } else if lower.contains("maximum mana") || lower.contains("максимуму маны") {
+        Some((15.0, if slot.is_caster || slot.is_body { 180.0 } else { 160.0 }))
+    } else if lower.contains("rarity of items found") || lower.contains("редкости найденных предметов")
+    {
+        Some((6.0, 32.0))
+    } else if lower.contains("attack speed")
+        || lower.contains("cast speed")
+        || lower.contains("скорости атаки")
+        || lower.contains("скорости сотворения")
+    {
+        Some(if slot.is_jewel {
+            (2.0, 7.0)
+        } else if slot.is_weapon {
+            (5.0, 25.0)
+        } else if slot.is_caster {
+            (5.0, 22.0)
+        } else if slot.is_gloves || slot.is_quiver {
+            (5.0, 16.0)
+        } else {
+            (5.0, 13.0)
+        })
+    } else if (lower.contains("armour") && lower.contains("elemental damage"))
+        || (lower.contains("брони") && lower.contains("урону от стихий"))
+    {
+        Some((10.0, 40.0))
+    } else if lower.contains("all attributes") || lower.contains("всем характеристикам") {
+        Some((4.0, 25.0))
+    } else if lower.contains("to strength")
+        || lower.contains("to dexterity")
+        || lower.contains("to intelligence")
+        || lower.contains("к силе")
+        || lower.contains("к ловкости")
+        || lower.contains("к интеллекту")
+    {
+        Some((5.0, 33.0))
+    } else if (lower.contains("increased")
+        || lower.contains("увеличение")
+        || lower.contains("повышение"))
+        && (lower.contains("armour")
+            || lower.contains("evasion")
+            || lower.contains("energy shield")
+            || lower.contains("брон")
+            || lower.contains("уклонен")
+            || lower.contains("энергетического щита"))
+    {
+        Some((10.0, if slot.is_jewel { 20.0 } else { 110.0 }))
+    } else if lower.contains("to armour")
+        || lower.contains("to evasion")
+        || lower.contains("к броне")
+        || lower.contains("к уклонению")
+    {
+        Some((10.0, if slot.is_body { 400.0 } else { 200.0 }))
+    } else if lower.contains("maximum energy shield")
+        || lower.contains("максимуму энергетического щита")
+    {
+        Some((8.0, if slot.is_body { 140.0 } else { 90.0 }))
+    } else if lower.contains("increased physical damage")
+        || lower.contains("увеличение физического урона")
+    {
+        Some(if slot.is_weapon {
+            (20.0, 179.0)
+        } else if slot.is_jewel {
+            (5.0, 20.0)
+        } else {
+            (10.0, 40.0)
+        })
+    } else if (lower.contains("gain") && lower.contains("as extra"))
+        || lower.contains("в виде дополнительного урона")
+    {
+        Some((5.0, if slot.is_two_hand_attack || (slot.is_caster && val > 32.0) { 55.0 } else { 30.0 }))
+    } else if (lower.contains("critical") || lower.contains("критическ"))
+        && !lower.contains("reduced")
+        && !lower.contains("уменьшение")
+        && !lower.contains("по вам")
+        && !lower.contains("taken")
+    {
+        let is_base_crit = lower.contains('+') && val <= 5.0;
+        Some(if is_base_crit {
+            (0.5, 5.0)
+        } else if slot.is_jewel {
+            (5.0, 20.0)
+        } else {
+            (10.0, 45.0)
+        })
+    } else if lower.contains("spell damage")
+        || lower.contains("урона от чар")
+        || lower.contains("damage with bow skills")
+        || lower.contains("урона умениями лука")
+        || lower.contains("projectile damage")
+        || lower.contains("урона от снарядов")
+        || lower.contains("elemental damage with attacks")
+        || lower.contains("урона от стихий от атак")
+    {
+        Some(if slot.is_jewel {
+            (5.0, 20.0)
+        } else if slot.is_caster {
+            (15.0, 110.0)
+        } else {
+            (10.0, 45.0)
+        })
+    } else if lower.contains("accuracy") || lower.contains("меткости") {
+        Some((20.0, if slot.is_weapon { 600.0 } else { 350.0 }))
+    } else if lower.contains("stun threshold") || lower.contains("порогу оглушения") {
+        Some((7.0, 240.0))
+    } else if lower.contains("thorns") || lower.contains("шипами") {
+        Some((4.0, 92.0))
+    } else if lower.contains("mana regeneration") || lower.contains("регенерации маны") {
+        Some((10.0, 70.0))
+    } else if (lower.contains("regenerate") && lower.contains("life"))
+        || (lower.contains("регенерация") && lower.contains("здоровья"))
+    {
+        Some((2.0, 45.0))
+    } else if lower.contains("leeches") || lower.contains("похищается") {
+        Some((3.0, 9.0))
+    } else if lower.contains("life on kill")
+        || (lower.contains("life") && lower.contains("per enemy killed"))
+        || (lower.contains("здоровья") && lower.contains("убитого"))
+    {
+        Some((5.0, 70.0))
+    } else if lower.contains("mana on kill")
+        || (lower.contains("mana") && lower.contains("per enemy killed"))
+        || (lower.contains("маны") && lower.contains("убитого"))
+    {
+        Some((3.0, 35.0))
+    } else if lower.contains("block chance")
+        || lower.contains("шанса блока")
+        || lower.contains("шансу блока")
+    {
+        Some((5.0, 30.0))
+    } else if lower.contains("attribute requirements") || lower.contains("требований к характеристикам")
+    {
+        Some((15.0, 35.0))
+    } else if (lower.contains("critical") || lower.contains("критическ"))
+        && (lower.contains("reduced") || lower.contains("уменьшение") || lower.contains("по вам"))
+    {
+        Some((15.0, 50.0))
+    } else if (lower.contains("flask") || lower.contains("флакон"))
+        && (lower.contains("recovery") || lower.contains("восстановл"))
+    {
+        Some((10.0, 40.0))
+    } else if (lower.contains("flask") || lower.contains("флакон") || lower.contains("оберег") || lower.contains("charm"))
+        && (lower.contains("charge") || lower.contains("заряд"))
+    {
+        Some((10.0, 35.0))
+    } else if (lower.contains("recharge") || lower.contains("перезарядк"))
+        && (lower.contains("energy shield") || lower.contains("энергетического щита"))
+    {
+        Some((10.0, 40.0))
+    } else if (lower.contains("duration") && lower.contains("on you"))
+        || (lower.contains("длительности") && lower.contains("на вас"))
+    {
+        Some((15.0, 55.0))
+    } else if lower.contains("chance to")
+        && (lower.contains("ignite")
+            || lower.contains("shock")
+            || lower.contains("freeze")
+            || lower.contains("bleed")
+            || lower.contains("poison"))
+        || lower.contains("шанса наложения")
+    {
+        Some((15.0, 100.0))
+    } else {
+        None
+    };
+
+    if let Some((min_v, cap)) = known_bounds {
+        if val > 0.0 && cap > min_v {
+            let tier_hi = m
+                .roll_range
+                .as_deref()
+                .and_then(|r| r.split('/').next())
+                .and_then(|seg| seg.split('-').nth(1))
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let min_cap_from_tier = if tier_hi > 0.0 && m.tier.is_some_and(|t| t >= 2) {
+                (tier_hi * 1.12).ceil()
+            } else {
+                tier_hi
+            };
+            let eff_min = min_v.min(val);
+            let eff_cap = cap.max(val).max(min_cap_from_tier);
+            let span = (eff_cap - eff_min).max(1.0);
+            let mut pct = (((val - eff_min) / span) * 100.0).round().clamp(5.0, 100.0) as u8;
+            if m.tier == Some(1) {
+                let within = m.roll_pct.unwrap_or(50) as u16;
+                let t1_floor = (88 + (within * 12) / 100).min(100) as u8;
+                pct = pct.max(t1_floor);
+            }
+            return (Some(pct), Some(eff_min), Some(eff_cap));
+        }
+    }
+
+    // Fallback for any other mod when Ctrl+Alt+C provided its tier number (T1..T10+)
+    if let Some(t) = m.tier {
+        let (lo, hi): (u16, u16) = match t {
+            1 => (88, 100),
+            2 => (74, 87),
+            3 => (60, 73),
+            4 => (46, 59),
+            5 => (34, 45),
+            6 => (24, 33),
+            7 => (15, 23),
+            8 => (8, 14),
+            _ => (4, 7),
+        };
+        let within = m.roll_pct.unwrap_or(50) as u16;
+        let pct = (lo + ((hi - lo) * within) / 100).clamp(4, 100) as u8;
+        return (Some(pct), None, None);
+    }
+
+    (None, None, None)
 }

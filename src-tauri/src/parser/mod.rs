@@ -45,6 +45,9 @@ pub struct ItemMod {
     pub values: Vec<f64>,
     /// 0..=100 roll perfection within the mod's `(min-max)` range when captured via Ctrl+Alt+C.
     pub roll_pct: Option<u8>,
+    /// Original `(min-max)` roll range captured via Ctrl+Alt+C (e.g. `"31-35"` or `"13-19 / 27-32"`).
+    #[serde(default)]
+    pub roll_range: Option<String>,
     /// True if rolled value exceeds the normal `(min-max)` cap (e.g. Vaal Orb overroll `32(20-30)%`).
     pub is_overroll: bool,
 }
@@ -647,8 +650,8 @@ fn parse_mod_section(
             .or(default_kind)
             .unwrap_or(ModKind::Explicit);
         let (kind, tagged_cleaned) = strip_mod_tag(line, spec, fallback_kind);
-        // Compute roll perfection % & Vaal overroll flag from Ctrl+Alt+C `112(100-150)` annotations
-        let (roll_pct, is_overroll) = compute_inline_roll_stats(&tagged_cleaned);
+        // Compute roll perfection %, Vaal overroll flag, and range text from Ctrl+Alt+C `112(100-150)` annotations
+        let (roll_pct, is_overroll, roll_range) = compute_inline_roll_stats(&tagged_cleaned);
         // Strip Ctrl+Alt+C inline roll range annotations like `29(20-30)%` -> `29%`, `45(41-47)` -> `45`
         let cleaned = strip_inline_roll_ranges(&tagged_cleaned);
         let values = extract_numbers(&cleaned);
@@ -661,16 +664,18 @@ fn parse_mod_section(
             mod_name: pending_name.take(),
             values,
             roll_pct,
+            roll_range,
             is_overroll,
         });
     }
 }
 
-/// Computes `(avg_roll_pct, has_overroll)` for values immediately followed by `(min-max)` ranges,
-/// e.g. `112(100-150)%` -> `(Some(24), false)`, `32(20-30)%` -> `(Some(100), true)`.
-fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool) {
+/// Computes `(avg_roll_pct, has_overroll, roll_range_text)` for values immediately followed by `(min-max)` ranges,
+/// e.g. `112(100-150)%` -> `(Some(24), false, Some("100-150"))`, `32(20-30)%` -> `(Some(100), true, Some("20-30"))`.
+fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
     let chars: Vec<char> = s.chars().collect();
     let mut pcts: Vec<f64> = Vec::new();
+    let mut ranges: Vec<String> = Vec::new();
     let mut overroll = false;
     let mut i = 0;
 
@@ -680,18 +685,20 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
                 if let Some((lo_s, hi_s)) = inner.split_once('-').or_else(|| inner.split_once('–')) {
                     if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<f64>(), hi_s.trim().parse::<f64>()) {
-                        if hi > lo {
+                        let (lo_n, hi_n) = if hi >= lo { (lo, hi) } else { (hi, lo) };
+                        if hi_n > lo_n {
                             let mut j = i;
                             while j > 0 && (chars[j - 1].is_ascii_digit() || chars[j - 1] == '.') {
                                 j -= 1;
                             }
                             let val_str: String = chars[j..i].iter().collect();
                             if let Ok(val) = val_str.parse::<f64>() {
-                                if val > hi + 0.001 {
+                                if val > hi_n + 0.001 {
                                     overroll = true;
                                 }
-                                let pct = ((val - lo) / (hi - lo)).clamp(0.0, 1.0) * 100.0;
+                                let pct = ((val - lo_n) / (hi_n - lo_n)).clamp(0.0, 1.0) * 100.0;
                                 pcts.push(pct);
+                                ranges.push(format!("{}-{}", lo_s.trim(), hi_s.trim()));
                             }
                         }
                     }
@@ -703,11 +710,17 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool) {
         i += 1;
     }
 
+    let range_text = if ranges.is_empty() {
+        None
+    } else {
+        Some(ranges.join(" / "))
+    };
+
     if pcts.is_empty() {
-        (None, overroll)
+        (None, overroll, range_text)
     } else {
         let avg = pcts.iter().sum::<f64>() / pcts.len() as f64;
-        (Some(avg.round().clamp(0.0, 100.0) as u8), overroll)
+        (Some(avg.round().clamp(0.0, 100.0) as u8), overroll, range_text)
     }
 }
 

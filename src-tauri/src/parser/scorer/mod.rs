@@ -25,6 +25,29 @@ pub struct ScoreFactor {
     pub quality: RollQuality,
     /// Optional tier marker captured from Ctrl+Alt+C (e.g. Some(1) -> "T1")
     pub tier: Option<u8>,
+    /// Cross-tier roll strength 0..=100 relative to the T1 ceiling for this stat.
+    #[serde(default)]
+    pub roll_pct: Option<u8>,
+    /// Lowest-tier min value for this stat on this slot (e.g. 6.0 for elemental res).
+    #[serde(default)]
+    pub min_value: Option<f64>,
+    /// T1 ceiling value for this stat on this slot (e.g. 45.0 for elemental res), if available.
+    #[serde(default)]
+    pub max_value: Option<f64>,
+}
+
+impl ScoreFactor {
+    pub(crate) fn plain(label: String, points: i16, quality: RollQuality, tier: Option<u8>) -> Self {
+        Self {
+            label,
+            points,
+            quality,
+            tier,
+            roll_pct: None,
+            min_value: None,
+            max_value: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +105,7 @@ impl SlotContext {
             || cls.contains("щит")
             || cls.contains("buckler")
             || cls.contains("баклер")
+            || cls.contains("тарджет")
             || cls.contains("focus")
             || cls.contains("foci")
             || cls.contains("фокус");
@@ -182,12 +206,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         };
         if pts > 0 {
             raw_score += pts as i32;
-            breakdown.push(ScoreFactor {
-                label: format!("Base ilvl {lv}"),
-                points: pts,
-                quality: q,
-                tier: None,
-            });
+            breakdown.push(ScoreFactor::plain(format!("Base ilvl {lv}"), pts, q, None));
         }
     }
 
@@ -211,15 +230,15 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         if pts > 0 {
             highlights.push(format!("{:.0} DPS", ws.total_dps));
         }
-        breakdown.push(ScoreFactor {
-            label: format!(
+        breakdown.push(ScoreFactor::plain(
+            format!(
                 "Weapon {:.0} tDPS ({:.0} phys / {:.0} elem)",
                 ws.total_dps, ws.physical_dps, ws.elemental_dps
             ),
-            points: pts,
-            quality: q,
-            tier: None,
-        });
+            pts,
+            q,
+            None,
+        ));
     }
 
     // 3. Base Spirit (Sceptres / Body Armour / Amulets)
@@ -233,12 +252,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         };
         raw_score += pts as i32;
         highlights.push(format!("Spirit {sp}"));
-        breakdown.push(ScoreFactor {
-            label: format!("Spirit +{sp}"),
-            points: pts,
-            quality: q,
-            tier: None,
-        });
+        breakdown.push(ScoreFactor::plain(format!("Spirit +{sp}"), pts, q, None));
     }
 
     // 3b. Total Armour / Evasion / Energy Shield on armour pieces
@@ -290,12 +304,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             base_es_scored = is_es;
             raw_score += pts as i32;
             highlights.push(lbl.clone());
-            breakdown.push(ScoreFactor {
-                label: lbl,
-                points: pts,
-                quality: q,
-                tier: None,
-            });
+            breakdown.push(ScoreFactor::plain(lbl, pts, q, None));
         }
     }
 
@@ -347,11 +356,15 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         }
         plus_skills = plus_skills.max(eval.skill_contrib);
 
+        let (roll_pct, min_value, max_value) = mods::estimate_mod_roll_bar(m, &slot);
         breakdown.push(ScoreFactor {
             label: m.text.clone(),
             points: eval.points,
             quality: eval.quality,
             tier: m.tier,
+            roll_pct,
+            min_value,
+            max_value,
         });
     }
 
@@ -376,12 +389,12 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     if slot.is_boots && move_speed < (10.0 * scale).max(5.0) {
         let pen = if is_leveling { -12 } else { -20 };
         raw_score += pen as i32;
-        breakdown.push(ScoreFactor {
-            label: "No Movement Speed on Boots".to_string(),
-            points: pen,
-            quality: RollQuality::Penalty,
-            tier: None,
-        });
+        let lbl = if item.locale == crate::parser::GameLocale::Ru {
+            "Нет скорости передвижения на сапогах".to_string()
+        } else {
+            "No Movement Speed on Boots".to_string()
+        };
+        breakdown.push(ScoreFactor::plain(lbl, pen, RollQuality::Penalty, None));
     }
 
     let good_or_top = breakdown

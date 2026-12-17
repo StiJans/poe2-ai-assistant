@@ -1,6 +1,6 @@
 [package]
 name = "poe2-ai-assistant"
-version = "0.1.2"
+version = "0.1.3"
 description = "Lightweight cross-platform desktop overlay & AI assistant for Path of Exile 2"
 authors = ["PoE2 AI Assistant Contributors"]
 license = "MIT"

@@ -713,3 +713,121 @@ fn caps_campaign_ilvl58_armour_at_grade_b() {
     assert_eq!(report.grade, "B");
     assert_eq!(report.suggested_action, "keep");
 }
+
+#[test]
+fn computes_cross_tier_roll_pct_and_tier_range_for_mods() {
+    let raw = "\
+Класс предмета: Сапоги
+Редкость: Редкий
+Стремительные ботфорты
+Шёлковые туфли
+--------
+Уровень предмета: 75
+--------
+{ Префикс \"Молниеносная\" (Уровень: 2) — Скорость }
+30% повышение скорости передвижения
+{ Суффикс \"льда\" (Уровень: 3) — Стихийный, Холод, Сопротивление }
++32(31-35)% к сопротивлению холоду";
+    let item = parse_item(raw).expect("valid RU boots");
+    let report = score_rare_item(&item);
+
+    let cold = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("холоду"))
+        .expect("cold res factor present");
+    assert_eq!(cold.tier, Some(3));
+    assert_eq!(cold.min_value, Some(6.0));
+    assert_eq!(cold.max_value, Some(45.0));
+    assert_eq!(cold.roll_pct, Some(67));
+    assert_eq!(
+        item.mods.iter().find(|m| m.text.contains("холоду")).and_then(|m| m.roll_range.as_deref()),
+        Some("31-35")
+    );
+
+    let ms = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("передвижения"))
+        .expect("ms factor present");
+    assert_eq!(ms.min_value, Some(10.0));
+    assert_eq!(ms.max_value, Some(35.0));
+    assert_eq!(ms.roll_pct, Some(80));
+}
+
+#[test]
+fn buckler_t2_life_is_not_100pct_and_reduced_crit_taken_is_not_top_crit_multi() {
+    let raw = "\
+Класс предмета: Тарджеты
+Редкость: Редкий
+Агонический надзор
+Тарджет на меху мамонта
+--------
+Шанс блока: 25%
+Броня: 132 (augmented)
+Уклонение: 120 (augmented)
+--------
+Уровень предмета: 68
+--------
+{ Префикс \"Живучий\" (Уровень: 2) — Здоровье }
++168(160-179) к максимуму здоровья
+{ Суффикс \"гнёта\" (Уровень: 4) — Урон, Критический }
+34(28-34)% уменьшение дополнительного критического урона от ударов по вам
+{ Суффикс \"тюленя\" (Уровень: 8) — Стихийный, Холод, Сопротивление }
++8(6-10)% к сопротивлению холоду";
+    let item = parse_item(raw).expect("valid RU buckler");
+    let report = score_rare_item(&item);
+
+    let life = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("здоровья"))
+        .expect("life factor");
+    assert!(life.roll_pct.unwrap_or(100) < 95, "T2 168(160-179) life must not show 100%: {:?}", life);
+    assert!(life.max_value.unwrap_or(0.0) >= 199.0);
+
+    let red_crit = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("уменьшение дополнительного критического"))
+        .expect("reduced crit taken factor");
+    assert_ne!(red_crit.quality, RollQuality::Top, "defensive reduced crit taken must not score as Top offensive crit");
+    assert!(red_crit.points <= 6);
+}
+
+#[test]
+fn jewel_uses_exact_in_tier_roll_range_not_forced_t1_top() {
+    let raw = "\
+Класс предмета: Самоцветы
+Редкость: Редкий
+Ветреная лучина
+Изумруд
+--------
+Уровень предмета: 51
+--------
+{ Префикс \"Боевой\" (Уровень: 1) — Урон, Атака }
+17(10-20)% увеличение урона в ближнем бою
+{ Префикс \"Грозовой\" (Уровень: 1) — Урон, Молния }
+11(10-15)% увеличение урона от молнии";
+    let item = parse_item(raw).expect("valid RU emerald jewel");
+    let report = score_rare_item(&item);
+
+    let melee = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("ближнем"))
+        .expect("melee mod");
+    assert_eq!(melee.min_value, Some(10.0));
+    assert_eq!(melee.max_value, Some(20.0));
+    assert_eq!(melee.roll_pct, Some(70));
+
+    let light = report
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("молнии"))
+        .expect("lightning mod");
+    assert_eq!(light.min_value, Some(10.0));
+    assert_eq!(light.max_value, Some(15.0));
+    assert_eq!(light.roll_pct, Some(20));
+    assert_ne!(light.quality, RollQuality::Top, "low roll 11(10-15)% on jewel must not be forced Top");
+}

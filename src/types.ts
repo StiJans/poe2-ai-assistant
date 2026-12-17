@@ -116,6 +116,7 @@ export interface ItemMod {
   mod_name: string | null;
   values: number[];
   roll_pct: number | null;
+  roll_range?: string | null;
   is_overroll: boolean;
 }
 
@@ -185,6 +186,9 @@ export interface ScoreFactor {
   points: number;
   quality: RollQuality;
   tier: number | null;
+  roll_pct?: number | null;
+  min_value?: number | null;
+  max_value?: number | null;
 }
 
 export interface ItemVerdict {

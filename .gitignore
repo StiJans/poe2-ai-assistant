@@ -13,6 +13,7 @@ src-tauri/WixTools/
 *.log
 .DS_Store
 Thumbs.db
+.wrangler/
 
 # Local secrets / dev data
 .env
