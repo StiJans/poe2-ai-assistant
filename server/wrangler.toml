@@ -2,6 +2,9 @@ name = "poe2-ai-assistant-api"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 
+[placement]
+mode = "smart"
+
 [vars]
 GITHUB_REPO = "StiJans/poe2-ai-assistant"
 CLOUD_AI_MODEL = "google/gemini-3.5-flash-lite"
@@ -11,3 +14,6 @@ CLOUD_AI_MODEL = "google/gemini-3.5-flash-lite"
 [[kv_namespaces]]
 binding = "STATS_KV"
 id = "617e9eddf7a3436691577ce7863a3a8d"
+
+[ai]
+binding = "AI"

@@ -677,10 +677,15 @@ function ResultCard({
       : activeVerdict.action_label || actionLabel[effectiveAction];
   const effStyle = VERDICT_STYLE[effectiveAction] ?? VERDICT_STYLE.keep;
 
+  const hasOverroll = item.mods.some((m) => m.is_overroll);
+  const hasKnownPrice = Boolean(
+    market_price || (tradeResult && tradeResult.sample_count > 0)
+  );
   const canAskAi =
     !item.unidentified &&
     !activeVerdict.from_ai &&
-    !["quest", "normal"].includes(item.rarity);
+    !["quest", "normal", "currency", "gem"].includes(item.rarity) &&
+    !(item.rarity === "unique" && hasKnownPrice && !hasOverroll);
   const suggestAi =
     canAskAi &&
     (((item.rarity === "rare" || item.rarity === "magic") &&
@@ -770,7 +775,11 @@ function ResultCard({
     } else {
       lines.push(item.unidentified ? t.verdictIdentify : actionLabel[verdict.action]);
     }
-    lines.push(activeVerdict.summary);
+    lines.push(
+      activeVerdict.from_ai
+        ? `${item.locale === "ru" ? "AI вердикт" : "AI verdict"}: ${activeVerdict.summary}`
+        : activeVerdict.summary
+    );
     if (activeVerdict.score_breakdown.length > 0) {
       for (const f of activeVerdict.score_breakdown) {
         const pts = f.points > 0 ? `+${f.points}` : `${f.points}`;
@@ -1024,7 +1033,17 @@ function ResultCard({
           </div>
         )}
 
-        <p className="text-[12.5px] leading-snug text-[#d4cec3]">{activeVerdict.summary}</p>
+        {activeVerdict.from_ai ? (
+          <div className="rounded-r-[3px] border-l-2 border-[#d4b06a]/80 bg-[#191611] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#e2dcd1]">
+            <span className="mr-1.5 inline-flex items-center gap-1 font-semibold text-[#e9c983]">
+              <Sparkles className="h-3 w-3 shrink-0" />
+              {item.locale === "ru" ? "AI вердикт:" : "AI verdict:"}
+            </span>
+            <span>{activeVerdict.summary}</span>
+          </div>
+        ) : (
+          <p className="text-[12.5px] leading-snug text-[#d4cec3]">{activeVerdict.summary}</p>
+        )}
 
         {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
         {verdict.score_breakdown.length > 0 && (

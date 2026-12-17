@@ -232,7 +232,7 @@ async function handleListAnomalies(request, env) {
 
 async function handleCloudAi(request, env) {
   const apiKey = String(env.OPENROUTER_API_KEY || "").trim();
-  if (!apiKey) {
+  if (!apiKey && !env.AI) {
     return json(
       {
         error: "cloud_ai_unavailable",
@@ -319,13 +319,18 @@ async function handleCloudAi(request, env) {
       );
     }
 
+    // Check quotas before calling OpenRouter; increment daily counters only on success
     await env.STATS_KV.put(minKey, String(minHits + 1), { expirationTtl: 120 });
-    await env.STATS_KV.put(dayKey, String(dayHits + 1), { expirationTtl: 60 * 60 * 48 });
-    await env.STATS_KV.put(globalKey, String(globalHits + 1), { expirationTtl: 60 * 60 * 24 * 30 });
     remainingToday = Math.max(0, CLOUD_AI_PER_DAY - (dayHits + 1));
   }
 
-  const model = String(env.CLOUD_AI_MODEL || "google/gemini-3.5-flash-lite").trim();
+  const primaryModel = String(env.CLOUD_AI_MODEL || "google/gemini-3.5-flash-lite").trim();
+  const fallbackModels = [
+    primaryModel,
+    "deepseek/deepseek-chat-v3.1",
+    "openai/gpt-4o-mini",
+  ].filter((m, i, arr) => m && arr.indexOf(m) === i);
+
   const langInstruction =
     lang === "ru"
       ? "Respond strictly in concise Russian (PoE 2 terms allowed: экзы, дивайны, префикс, суффикс, крафт, омен)."
@@ -338,56 +343,124 @@ async function handleCloudAi(request, env) {
     "2. Tier numbering: T1 is BEST, higher numbers are lower tiers. Judge by ACTUAL STAT VALUES (Life, Res, DPS, Spirit, +Skills, MS), NOT tier number alone — Life/Armour/Damage have 10+ tiers so T4-T5 (+100 Life, 28% Res) are still solid rolls.\n" +
     "3. NO Crafting Bench exists in PoE 2 — never suggest 'adding a crafted mod'. Crafting uses Exalted Orbs, Omens, Essences, Chaos, Vaal, Runes/Soul Cores.\n" +
     "4. Attack weapons at ilvl 65+ with low DPS (<150 tDPS 1H / <260 tDPS 2H) and weak stats are `trash` — never `sell` or `craft`.\n" +
-    "5. Respect `Local Heuristic Baseline` as a strong anchor: do NOT mark Grade A/S (score >= 65) items as `trash` unless there is a concrete fatal flaw. For `sell`/`keep` items with open prefix/suffix slots, include concise `craft_advice`; set `craft_advice` to `null` for `trash` or full 0P/0S items.\n" +
-    `6. Respect the player's minimum sell threshold (${minExalted.toFixed(1)} Exalted).\n` +
-    `7. Keep \`summary\` under 170 chars and \`craft_advice\` under 120 chars. ${langInstruction}\n` +
+    "5. Action rules (anchor on `Local Heuristic Baseline`, `Verified Market Price`, and `Live Trade Estimate`): `sell` = strong tradeable endgame item (Grade A/S at ilvl 65+, or verified/trade price >= min threshold); `keep` = usable self-use/leveling gear (Grade B or low ilvl) not worth trading; `craft` = clean ilvl 65+ rare/magic base with strong rolls AND open slots worth an Exalt/Omen; `trash` = weak rolls/base or cheap commodity. Never mark Grade A/S (score >= 65) as `trash` without a fatal flaw. NEVER output `craft` for Unique or Corrupted items; set `craft_advice` to `null` for `trash`, Unique, Corrupted, or full 0P/0S items.\n" +
+    `6. HARD MARKET RULE: If \`Verified Market Price\` or \`Live Trade Estimate\` is present and BELOW ${minExalted.toFixed(1)} Exalted (with no Vaal overroll), NEVER output \`sell\` — output \`trash\` (or \`keep\` only if useful for leveling) and note that market price is below threshold.\n` +
+    `7. Write 1–2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in \`summary\` explaining WHY this verdict applies: cite 2–3 concrete mods/stats, synergy, or flaws. NEVER just repeat the item name/grade or write vague stubs like "Слабые моды". Keep \`craft_advice\` short and complete. ${langInstruction}\n` +
     '8. Output ONLY raw JSON (no markdown fences):\n{"action":"trash"|"sell"|"craft"|"keep","summary":"...","craft_advice":null|"...","key_mods":["..."],"estimated_tier":"vendor"|"low"|"mid"|"high"|"chase"}';
 
-  const upstreamResp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      "HTTP-Referer": "https://github.com/StiJans/poe2-ai-assistant",
-      "X-Title": "PoE2 AI Assistant",
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: itemContext.slice(0, 3500) },
-      ],
-      temperature: 0.0,
-      max_tokens: 700,
-    }),
-  });
+  let lastStatus = 502;
+  let chosenModel = primaryModel;
+  let content = null;
 
-  if (!upstreamResp.ok) {
-    const status = upstreamResp.status;
-    if (status === 402 || status === 401 || status === 403) {
-      return json(
-        {
-          error: "cloud_ai_exhausted",
-          message:
-            lang === "ru"
-              ? "Бесплатный Cloud AI временно недоступен — подключите свой API-ключ в Настройках."
-              : "Free Cloud AI is temporarily unavailable — add your own API key in Settings.",
+  if (apiKey) {
+    for (const candidate of fallbackModels) {
+      const upstreamResp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "User-Agent": "PoE2-AI-Assistant-Worker/1.0",
+          "HTTP-Referer": "https://github.com/StiJans/poe2-ai-assistant",
+          "X-Title": "PoE2 AI Assistant",
         },
-        503
-      );
+        body: JSON.stringify({
+          model: candidate,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: itemContext.slice(0, 3500) },
+          ],
+          temperature: 0.0,
+          max_tokens: 700,
+        }),
+      });
+
+      if (upstreamResp.ok) {
+        const data = await upstreamResp.json();
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text === "string" && text.trim()) {
+          content = text;
+          chosenModel = candidate;
+          break;
+        }
+        lastStatus = 502;
+        continue;
+      }
+
+      lastStatus = upstreamResp.status;
+      const errText = await upstreamResp.text().catch(() => "");
+      console.error(`OpenRouter /v1/ai (${candidate}) failed:`, lastStatus, errText.slice(0, 260));
+
+      // OpenRouter WAF policy block (e.g. geo-blocked edge PoP) affects all OpenRouter models — jump straight to Workers AI
+      if (lastStatus === 403 && errText.includes("security policy")) {
+        break;
+      }
+      if (lastStatus === 401 || lastStatus === 402) {
+        break;
+      }
     }
-    return json({ error: `upstream_${status}`, message: `Cloud AI HTTP ${status}` }, 502);
   }
 
-  const data = await upstreamResp.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !content.trim()) {
-    return json({ error: "empty_response", message: "Cloud AI returned empty response" }, 502);
+  // Native Cloudflare Workers AI fallback (zero geo-blocks, works for RU/CIS without VPN)
+  if (!content && env.AI) {
+    const cfModels = [
+      { id: "@cf/meta/llama-4-scout-17b-16e-instruct", extra: { max_tokens: 700 } },
+      { id: "@cf/mistralai/mistral-small-3.1-24b-instruct", extra: { max_tokens: 700 } },
+      { id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", extra: { max_tokens: 700 } },
+    ];
+    for (const cfModel of cfModels) {
+      try {
+        const aiRes = await env.AI.run(cfModel.id, {
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: itemContext.slice(0, 3500) },
+          ],
+          temperature: 0.0,
+          ...cfModel.extra,
+        });
+        const raw =
+          aiRes?.response ?? aiRes?.choices?.[0]?.message?.content ?? null;
+        if (typeof raw === "string" && raw.trim()) {
+          content = raw;
+          chosenModel = cfModel.id.split("/").pop() || cfModel.id;
+          break;
+        } else if (raw && typeof raw === "object") {
+          content = JSON.stringify(raw);
+          chosenModel = cfModel.id.split("/").pop() || cfModel.id;
+          break;
+        }
+      } catch (err) {
+        console.error(`Workers AI (${cfModel.id}) failed:`, String(err).slice(0, 240));
+      }
+    }
+  }
+
+  if (!content) {
+    return json(
+      {
+        error: `cloud_ai_${lastStatus}`,
+        message:
+          lang === "ru"
+            ? "Бесплатный Cloud AI временно недоступен — подключите свой API-ключ в Настройках."
+            : "Free Cloud AI is temporarily unavailable — add your own API key in Settings.",
+      },
+      503
+    );
+  }
+
+  if (env.STATS_KV) {
+    const ipHash = await shortHash(ip, env.HASH_SALT || "poe2");
+    const dayKey = `aiday:${today}:${ipHash}`;
+    const globalKey = `aiglobal:${today}`;
+    const dayHits = Number((await env.STATS_KV.get(dayKey)) || "0");
+    const globalHits = Number((await env.STATS_KV.get(globalKey)) || "0");
+    await env.STATS_KV.put(dayKey, String(dayHits + 1), { expirationTtl: 60 * 60 * 48 });
+    await env.STATS_KV.put(globalKey, String(globalHits + 1), { expirationTtl: 60 * 60 * 24 * 30 });
+    remainingToday = Math.max(0, CLOUD_AI_PER_DAY - (dayHits + 1));
   }
 
   return json({
     content,
-    model,
+    model: chosenModel,
     remaining_today: remainingToday,
     daily_limit: CLOUD_AI_PER_DAY,
   });

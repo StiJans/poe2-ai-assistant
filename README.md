@@ -1,31 +1,51 @@
 # PoE2 AI Assistant
 
-A lightweight overlay and price checker for **Path of Exile 2** (Windows, macOS, Linux).
+**[EN](#en) · [RU](#ru)** · [Download Latest Release](https://github.com/StiJans/poe2-ai-assistant/releases/latest)
 
-Hover any item in-game, press `Alt+E`, and get an instant verdict — whether to vendor it, equip it while leveling, salvage it, slam an Exalt, or price-check it on Trade. Works out of the box with no API keys, no account login, and full support for **English** and **Russian** game clients.
+## [EN]
 
-## What it does
+Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, macOS, Linux; English & Russian clients).
 
-- **Separates vendor trash from real drops instantly (0 ms local check)**
-  Scores rare and magic gear (`S` to `D`, 0-100) with a transparent per-mod breakdown: weapon tDPS, Armour/Evasion/ES totals, hybrid Life sums, Spirit, Movement Speed, +Skill Levels, resistances, and `T1`/`T2` tier badges from `Ctrl+Alt+C`.
-- **Clear, actionable verdicts**
-  Instead of guessing what a score means, the card tells you directly:
-  - `TRASH` — safe to vendor or disenchant.
-  - `SELF-USE` — solid upgrade for leveling or temporary gear, not worth spending currency on.
-  - `SALVAGE` — white gear with sockets or quality for the Salvage Bench.
-  - `CRAFT` — high-ilvl base with strong explicit rolls and open affix slots worth an Exalt/Omen.
-  - `CHECK TRADE` — uncached currency/unique or a Vaal-overrolled unique whose roll may beat the floor price.
-  - `SELL` — strong roll combo or live market price above your Exalted threshold.
-- **Live PoE 2 Trade & `poe.ninja` prices inside the overlay**
-  - Auto-selects the strongest mods, applies `type_filters` and `equipment_filters` (DPS, Armour/Evasion/ES, Spirit), trims price-fixer outliers, and opens the exact search in your browser in one click.
-  - Detects Vaal-corrupted overrolls on uniques (e.g., rolls above the normal max range) and searches Trade using the exact rolled value instead of showing the 1 ex floor price.
-  - Built-in sliding-window rate limiter and query cache to avoid 10-minute GGG `429` lockouts.
-  - Local SQLite cache of `poe.ninja` prices for currency, runes, soul cores, essences, omens, and fragments.
-- **Stays out of your way while mapping**
-  - Waits while your mouse is still so it never disappears while you are reading; starts a quiet countdown bar once you move away, pauses on hover, and closes immediately on any click back into the game, `Esc`, or pressing `Alt+E` on the next item.
-  - Native desktop footprint (~3-4 MB installer, ~6 MB executable, 0% CPU when hidden).
-- **On-demand AI second opinion (Free built-in quota or Own Key)**
-  Click the `AI` button in the overlay (highlighted automatically on borderline rares and fractured/desecrated drops) to get synergy and craft advice — includes 15 free daily checks out of the box with no setup, or connect your own OpenRouter, OpenAI, Google Gemini, DeepSeek, or local Ollama/LM Studio key for unlimited usage. API keys are stored in the OS keychain.
+**What it does:**
+- Separates vendor trash from real drops in ~1 ms (`S`–`D`, 0–100) with clear verdicts (`TRASH`, `SELF-USE`, `SALVAGE`, `CRAFT`, `CHECK TRADE`, `SELL`) and per-mod breakdown.
+- Checks live PoE 2 Trade prices right inside the overlay (auto-picks key mods, applies weapon DPS / defense filters, trims price-fixer outliers, shows Fast / Fair sell range) and caches `poe.ninja` prices for currency, runes, essences, omens, and uniques.
+- Optional **AI** button in the overlay for mod synergy & crafting advice — 15 free daily checks built in (no setup), or connect your own OpenRouter, OpenAI, Gemini, DeepSeek, or local Ollama key.
+
+**How it works:**
+1. Set Path of Exile 2 to **Windowed Fullscreen** and launch the app (runs quietly in the system tray, ~6 MB, 0% idle CPU).
+2. Hover any item in-game and press `Alt+E` — it copies the item tooltip via `Ctrl+Alt+C` / `Ctrl+C` (read-only, zero memory reading or hooks, GGG ToS compliant).
+3. Local evaluation pops up instantly. Click **Trade** for live market prices or **AI** for a second opinion. Click back into the game, press `Esc`, or hit `Alt+E` on the next item to dismiss.
+
+## [RU]
+
+Лёгкий оверлей и прайс-чекер для **Path of Exile 2** (Windows, macOS, Linux; русский и английский клиенты).
+
+**Что делает:**
+- За ~1 мс отделяет мусор от годного лута (`S`–`D`, 0–100), даёт понятный вердикт (`МУСОР`, `СЕБЕ`, `НА РАЗБОР`, `ДОКРАФТИТЬ`, `ПРОВЕРИТЬ`, `ПРОДАТЬ`) и раскладывает вклад каждого мода.
+- Проверяет живые цены на PoE 2 Trade прямо в оверлее (сам отмечает сильные моды, фильтрует по DPS / броне / щиту, отсекает фейк-лоты и показывает вилку «Быстро / Рынок») + локальный кэш `poe.ninja` для валюты, рун, сущностей, оменов и уников.
+- Кнопка **AI** прямо в оверлее для разбора синергии и советов по крафту — работает из коробки без ключей и VPN (15 бесплатных проверок в день) либо со своим ключом OpenRouter / Gemini / OpenAI / DeepSeek / Ollama.
+
+**Как работает:**
+1. Поставьте в PoE 2 режим **Оконный на весь экран** (Windowed Fullscreen) и запустите приложение (висит в трее, ~6 МБ, 0% CPU в простое).
+2. Наведите курсор на предмет в игре и нажмите `Alt+E` — ассистент просто копирует текст предмета через `Ctrl+Alt+C` / `Ctrl+C` (без чтения памяти и хуков, полностью по правилам GGG).
+3. Локальный разбор появляется мгновенно. Если предмет интересный — жмите **Trade** для проверки рынка или **AI** для второго мнения. Клик по игре, `Esc` или `Alt+E` по следующей вещи сразу закрывают оверлей.
+
+## Screenshots
+
+| Sell + Live Trade Price Guide (RU) | Self-Use + Cloud AI (EN) |
+| :---: | :---: |
+| ![Sell verdict with Fast/Fair Trade price guide](docs/screenshots/sell-ru.jpg) | ![Self-Use verdict with Cloud AI analysis](docs/screenshots/self-use-en.jpg) |
+
+| Instant Local Check (1 ms, RU) | In-Game Overlay (EN) |
+| :---: | :---: |
+| ![Instant local check with AI button](docs/screenshots/local-ru.jpg) | ![In-game overlay next to PoE 2 inventory](docs/screenshots/trash-en.jpg) |
+
+## Feature Details
+
+- **Verdicts at a glance**: `TRASH` (vendor/disenchant), `SELF-USE` (leveling/temp gear), `SALVAGE` (white gear with sockets/quality), `CRAFT` (clean `ilvl 65+` base with open slots worth an Exalt/Omen), `CHECK TRADE` (uncached item or Vaal-overrolled unique), `SELL` (endgame roll combo or Trade value above your Exalted threshold).
+- **Smart PoE 2 Trade**: Detects Vaal-corrupted overrolls on uniques and queries the exact rolled stat instead of showing a 1 ex floor price. Built-in sliding-window rate limiter and 3-minute query cache prevent 10-minute GGG `429` lockouts.
+- **Zero overlay clutter**: Waits while your mouse is still so it never vanishes mid-read; starts a subtle countdown bar once you move away, pauses on hover, and closes immediately on any click back into the game.
+- **Privacy & security**: API keys are stored in the OS keychain. All PoE 2 Trade requests go directly from your machine to GGG.
 
 ## Safe for your account (GGG ToS)
 

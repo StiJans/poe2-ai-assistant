@@ -308,7 +308,15 @@ impl AiClient {
         let model = parsed_resp
             .model
             .unwrap_or_else(|| "cloud-ai".to_string());
-        let verdict = parse_ai_verdict_json(&content, pre_score.as_ref(), &model)?;
+        let mut verdict = parse_ai_verdict_json(&content, pre_score.as_ref(), &model)?;
+        apply_ai_guardrails(
+            &mut verdict,
+            item,
+            market_price,
+            trade_estimate,
+            settings.min_value_exalted,
+            response_lang,
+        );
 
         Ok(AskAiResult {
             verdict,
@@ -361,9 +369,9 @@ impl AiClient {
             2. Tier numbering: T1 is BEST, higher numbers are lower tiers. Judge by ACTUAL STAT VALUES (Life, Res, DPS, Spirit, +Skills, MS), NOT tier number alone — Life/Armour/Damage have 10+ tiers so T4-T5 (+100 Life, 28% Res) are still solid rolls.\n\
             3. NO Crafting Bench exists in PoE 2 — never suggest 'adding a crafted mod'. Crafting uses Exalted Orbs, Omens, Essences, Chaos, Vaal, Runes/Soul Cores.\n\
             4. Attack weapons at ilvl 65+ with low DPS (<150 tDPS 1H / <260 tDPS 2H) and weak stats are `trash` — never `sell` or `craft`.\n\
-            5. Respect `Local Heuristic Baseline` as a strong anchor: do NOT mark Grade A/S (score >= 65) items as `trash` unless there is a concrete fatal flaw (e.g. endgame boots with 0% MS, or low-DPS weapon). For `sell`/`keep` items with open prefix/suffix slots, include concise `craft_advice` on whether an Exalt/Omen is worthwhile; set `craft_advice` to `null` for `trash` or full 0P/0S items.\n\
-            6. Respect the player's minimum sell threshold ({:.1} Exalted).\n\
-            7. Keep `summary` under 170 chars and `craft_advice` under 120 chars. {lang_instruction}\n\
+            5. Action rules (anchor on `Local Heuristic Baseline`, `Verified Market Price`, and `Live Trade Estimate`): `sell` = strong tradeable endgame item (Grade A/S at ilvl 65+, or verified/trade price >= min threshold); `keep` = usable self-use/leveling gear (Grade B or low ilvl) not worth trading; `craft` = clean ilvl 65+ rare/magic base with strong rolls AND open slots worth an Exalt/Omen; `trash` = weak rolls/base or cheap commodity. Never mark Grade A/S (score >= 65) as `trash` without a fatal flaw. NEVER output `craft` for Unique or Corrupted items; set `craft_advice` to `null` for `trash`, Unique, Corrupted, or full 0P/0S items.\n\
+            6. HARD MARKET RULE: If `Verified Market Price` or `Live Trade Estimate` is present and BELOW {:.1} Exalted (with no Vaal overroll), NEVER output `sell` — output `trash` (or `keep` only if useful for leveling) and note that market price is below threshold.\n\
+            7. Write 1-2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in `summary` explaining WHY this verdict applies: cite 2-3 concrete mods/stats, synergy, or flaws. NEVER just repeat the item name/grade or write vague stubs. Keep `craft_advice` short and complete. {lang_instruction}\n\
             8. Output ONLY raw JSON (no markdown fences):\n\
             {{\"action\":\"trash\"|\"sell\"|\"craft\"|\"keep\",\"summary\":\"...\",\"craft_advice\":null|\"...\",\"key_mods\":[\"...\"],\"estimated_tier\":\"vendor\"|\"low\"|\"mid\"|\"high\"|\"chase\"}}",
             settings.min_value_exalted
@@ -439,7 +447,16 @@ impl AiClient {
             .and_then(|c| c.message.content)
             .ok_or_else(|| "AI returned empty response".to_string())?;
 
-        parse_ai_verdict_json(&content, pre_score.as_ref(), model)
+        let mut verdict = parse_ai_verdict_json(&content, pre_score.as_ref(), model)?;
+        apply_ai_guardrails(
+            &mut verdict,
+            item,
+            market_price,
+            trade_estimate,
+            settings.min_value_exalted,
+            response_lang,
+        );
+        Ok(verdict)
     }
 
     /// Lightweight connectivity check for Settings ("Test Connection").
@@ -815,6 +832,63 @@ fn parse_ai_verdict_json(
         model_used: model.to_string(),
         from_ai: true,
     })
+}
+
+fn apply_ai_guardrails(
+    verdict: &mut ItemVerdict,
+    item: &ParsedItem,
+    market_price: Option<&CachedPrice>,
+    trade_estimate: Option<&TradeEstimate>,
+    min_exalted: f64,
+    response_lang: &str,
+) {
+    let ru = response_lang == "ru";
+    let has_overroll = item.mods.iter().any(|m| m.is_overroll);
+
+    let known_price = trade_estimate
+        .filter(|est| est.sample_count >= 1)
+        .map(|est| est.median_exalted)
+        .or_else(|| market_price.map(|p| p.exalted_value));
+
+    // Uniques and Corrupted items cannot be Exalt/Omen-crafted.
+    if item.rarity == ItemRarity::Unique || item.corrupted {
+        verdict.craft_advice = None;
+        if verdict.action == VerdictAction::Craft {
+            verdict.action = if known_price.is_some_and(|p| p >= min_exalted) {
+                VerdictAction::Sell
+            } else if verdict.local_score.is_some_and(|s| s >= 45) {
+                VerdictAction::Keep
+            } else {
+                VerdictAction::Trash
+            };
+        }
+    }
+
+    // Never recommend SELL when verified market/trade price is below the user's sell threshold (unless Vaal-overrolled).
+    if verdict.action == VerdictAction::Sell
+        && !has_overroll
+        && known_price.is_some_and(|p| p < min_exalted)
+    {
+        let p = known_price.unwrap_or(0.0);
+        if item.rarity == ItemRarity::Unique || item.rarity == ItemRarity::Currency {
+            verdict.action = VerdictAction::Trash;
+            verdict.summary = if ru {
+                format!(
+                    "Рынок ~{p:.1} экз — ниже порога ({min_exalted:.0} экз), продавать невыгодно."
+                )
+            } else {
+                format!(
+                    "Market ~{p:.1} ex — below your sell threshold ({min_exalted:.0} ex), not worth listing."
+                )
+            };
+        } else {
+            verdict.action = if verdict.local_score.is_some_and(|s| s >= 45) {
+                VerdictAction::Keep
+            } else {
+                VerdictAction::Trash
+            };
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1458,5 +1532,42 @@ mod tests {
         let v_sock = deterministic_fallback(&sock, None, 2.0, "ru");
         assert_eq!(v_sock.action, VerdictAction::Keep);
         assert!(v_sock.summary.contains("верстаке"));
+    }
+
+    #[test]
+    fn guardrails_block_ai_sell_on_cheap_unique_below_threshold() {
+        let raw = "\
+Класс предмета: Копья
+Редкость: Уникальный
+Цепное жало
+Охотничье копьё
+--------
+Уровень предмета: 66
+--------
+{ Уникальное свойство }
+25(20-25)% шанс изувечить при нанесении удара
+{ Уникальное свойство }
+Добавляет от 13(10-15) до 27(20-30) физического урона";
+        let item = parse_item(raw).expect("valid unique spear");
+        let price = CachedPrice {
+            item_name: "Цепное жало".to_string(),
+            category: "Unique".to_string(),
+            exalted_value: 0.35,
+            divine_value: 0.002,
+            chaos_value: None,
+            source: "poe.ninja".to_string(),
+            updated_at: 0,
+        };
+        let mut verdict = parse_ai_verdict_json(
+            r#"{"action":"sell","summary":"Уникальное копьё с неплохим уроном","craft_advice":"Докрафтить экзальтом","key_mods":[],"estimated_tier":"mid"}"#,
+            None,
+            "llama-4-scout",
+        )
+        .expect("valid json");
+
+        apply_ai_guardrails(&mut verdict, &item, Some(&price), None, 2.0, "ru");
+        assert_eq!(verdict.action, VerdictAction::Trash);
+        assert!(verdict.craft_advice.is_none());
+        assert!(verdict.summary.contains("ниже порога"));
     }
 }
