@@ -115,16 +115,22 @@ async function handleFlag(request, env) {
     const clip = escHtml(String(data.raw_clipboard).trim().slice(0, 2600));
     const text = `${header}\n\n<pre>${clip}</pre>`;
 
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    const botToken = String(env.TELEGRAM_BOT_TOKEN).trim().replace(/^bot/i, "");
+    const chatId = String(env.TELEGRAM_CHAT_ID).trim();
+    const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        chat_id: env.TELEGRAM_CHAT_ID,
+        chat_id: chatId,
         text,
         parse_mode: "HTML",
         disable_web_page_preview: true,
       }),
     });
+    if (!tgResp.ok) {
+      const errBody = await tgResp.text().catch(() => "");
+      console.error("Telegram sendMessage failed:", tgResp.status, errBody.slice(0, 200));
+    }
   }
 
   return json({ ok: true });
