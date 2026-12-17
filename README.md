@@ -9,7 +9,7 @@ Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, 
 **What it does:**
 - Separates vendor trash from real drops in ~1 ms (`S`–`D`, 0–100) with clear verdicts (`TRASH`, `SELF-USE`, `SALVAGE`, `CRAFT`, `CHECK TRADE`, `SELL`) and per-mod breakdown.
 - Checks live PoE 2 Trade prices right inside the overlay (auto-picks key mods, applies weapon DPS / defense filters, trims price-fixer outliers, shows Fast / Fair sell range) and caches `poe.ninja` prices for currency, runes, essences, omens, and uniques.
-- Optional **AI** button in the overlay for mod synergy & crafting advice — 15 free daily checks built in (no setup), or connect your own OpenRouter, OpenAI, Gemini, DeepSeek, or local Ollama key.
+- Optional **AI** button in the overlay for mod synergy & crafting advice — 50 free daily checks built in (no setup), or connect your own OpenRouter, OpenAI, Gemini, DeepSeek, or local Ollama key.
 
 **How it works:**
 1. Set Path of Exile 2 to **Windowed Fullscreen** and launch the app (runs quietly in the system tray, ~6 MB, 0% idle CPU).
@@ -23,7 +23,7 @@ Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, 
 **Что делает:**
 - За ~1 мс отделяет мусор от годного лута (`S`–`D`, 0–100), даёт понятный вердикт (`МУСОР`, `СЕБЕ`, `НА РАЗБОР`, `ДОКРАФТИТЬ`, `ПРОВЕРИТЬ`, `ПРОДАТЬ`) и раскладывает вклад каждого мода.
 - Проверяет живые цены на PoE 2 Trade прямо в оверлее (сам отмечает сильные моды, фильтрует по DPS / броне / щиту, отсекает фейк-лоты и показывает вилку «Быстро / Рынок») + локальный кэш `poe.ninja` для валюты, рун, сущностей, оменов и уников.
-- Кнопка **AI** прямо в оверлее для разбора синергии и советов по крафту — работает из коробки без ключей и VPN (15 бесплатных проверок в день) либо со своим ключом OpenRouter / Gemini / OpenAI / DeepSeek / Ollama.
+- Кнопка **AI** прямо в оверлее для разбора синергии и советов по крафту — работает из коробки без ключей и VPN (50 бесплатных проверок в день) либо со своим ключом OpenRouter / Gemini / OpenAI / DeepSeek / Ollama.
 
 **Как работает:**
 1. Поставьте в PoE 2 режим **Оконный на весь экран** (Windowed Fullscreen) и запустите приложение (висит в трее, ~6 МБ, 0% CPU в простое).

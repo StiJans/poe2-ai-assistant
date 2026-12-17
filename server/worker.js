@@ -2,7 +2,7 @@
 // - GET  /latest.json    Proxies GitHub Releases latest.json and counts anonymous daily active checks
 // - POST /v1/flag        Forwards user-flagged items (Flag button) to a private Telegram chat
 // - POST /v1/anomaly     Collects anonymous deduplicated parser/scoring anomalies into KV
-// - POST /v1/ai          Rate-limited free Cloud AI item evaluation via OpenRouter (15/day, 3/min)
+// - POST /v1/ai          Rate-limited free Cloud AI item evaluation via OpenRouter / Workers AI (50/day, 5/min)
 // - GET  /v1/anomalies   Reads collected anomalies for a date (Bearer ADMIN_TOKEN)
 // - GET  /v1/stats       Returns daily unique check, flag, anomaly, and AI counts (Bearer ADMIN_TOKEN)
 
@@ -10,8 +10,8 @@ const MAX_FLAG_BYTES = 12_000;
 const MAX_AI_BYTES = 6_000;
 const RATE_LIMIT_FLAGS_PER_HOUR = 20;
 const MAX_ANOMALIES_PER_DAY = 200;
-const CLOUD_AI_PER_MIN = 3;
-const CLOUD_AI_PER_DAY = 15;
+const CLOUD_AI_PER_MIN = 5;
+const CLOUD_AI_PER_DAY = 50;
 const CLOUD_AI_GLOBAL_DAILY_CAP = 1500;
 
 export default {
@@ -268,7 +268,7 @@ async function handleCloudAi(request, env) {
   if (env.STATS_KV) {
     const ipHash = await shortHash(ip, env.HASH_SALT || "poe2");
 
-    // 1. Per-IP burst limit (3/min)
+    // 1. Per-IP burst limit
     const minKey = `aimin:${new Date().toISOString().slice(0, 16)}:${ipHash}`;
     const minHits = Number((await env.STATS_KV.get(minKey)) || "0");
     if (minHits >= CLOUD_AI_PER_MIN) {
@@ -278,14 +278,14 @@ async function handleCloudAi(request, env) {
           retry_after: 30,
           message:
             lang === "ru"
-              ? "Слишком частые запросы AI (макс. 3/мин) — подождите 30 сек."
-              : "Too many AI requests (max 3/min) — wait 30s.",
+              ? `Слишком частые запросы AI (макс. ${CLOUD_AI_PER_MIN}/мин) — подождите 30 сек.`
+              : `Too many AI requests (max ${CLOUD_AI_PER_MIN}/min) — wait 30s.`,
         },
         429
       );
     }
 
-    // 2. Per-IP daily quota (15/day)
+    // 2. Per-IP daily quota
     const dayKey = `aiday:${today}:${ipHash}`;
     const dayHits = Number((await env.STATS_KV.get(dayKey)) || "0");
     if (dayHits >= CLOUD_AI_PER_DAY) {
