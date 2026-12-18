@@ -162,14 +162,30 @@ async fn run_item_evaluation(
     let settings = state.storage.load_settings();
     let item = parser::parse_item(raw_text).map_err(|e| e.to_string())?;
 
-    // Lazy sync: hits network at most once per 30 minutes
-    let meta = match state
-        .market
-        .ensure_synced(&state.storage, &settings.league, false)
-        .await
-    {
-        Ok(m) => Some(m),
-        Err(_) => state.storage.market_meta(&settings.league),
+    // Stale-while-revalidate: if SQLite already has cached prices for this league, serve them
+    // in 0ms and refresh expired (>30 min) poe.ninja tables in the background so Alt+E never stalls.
+    let cached_meta = state.storage.market_meta(&settings.league);
+    let meta = match cached_meta {
+        Some(m) if m.item_count > 0 => {
+            let age = chrono::Utc::now().timestamp() - m.updated_at;
+            if age >= 1800 {
+                let market = state.market.clone();
+                let storage = state.storage.clone();
+                let league = settings.league.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = market.ensure_synced(&storage, &league, false).await;
+                });
+            }
+            Some(m)
+        }
+        _ => match state
+            .market
+            .ensure_synced(&state.storage, &settings.league, false)
+            .await
+        {
+            Ok(m) => Some(m),
+            Err(_) => state.storage.market_meta(&settings.league),
+        },
     };
 
     let mut market_price = state
@@ -338,8 +354,8 @@ fn position_and_show_overlay(app: &AppHandle, platform: &dyn PlatformAdapter) {
             if let Ok(Some(monitor)) = win.current_monitor() {
                 let m_pos = monitor.position();
                 let m_size = monitor.size();
-                let w = 450i32;
-                let h = 610i32;
+                let w = 486i32;
+                let h = 690i32;
                 let max_x = m_pos.x + (m_size.width as i32) - w - 12;
                 let max_y = m_pos.y + (m_size.height as i32) - h - 12;
                 if target_x > max_x {

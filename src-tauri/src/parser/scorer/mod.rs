@@ -19,6 +19,16 @@ pub enum RollQuality {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierBand {
+    pub tier: u8,
+    pub start_pct: u8,
+    pub end_pct: u8,
+    pub lo: f64,
+    pub hi: f64,
+    pub ilvl: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreFactor {
     pub label: String,
     pub points: i16,
@@ -34,6 +44,12 @@ pub struct ScoreFactor {
     /// T1 ceiling value for this stat on this slot (e.g. 45.0 for elemental res), if available.
     #[serde(default)]
     pub max_value: Option<f64>,
+    /// Per-tier segments along the global roll bar from `poe2db.tw` (for notches + hover tooltip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier_bands: Vec<TierBand>,
+    /// True when `min_value` / `max_value` represent average damage bounds for a dual `Adds X to Y` mod.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_avg_bounds: bool,
 }
 
 impl ScoreFactor {
@@ -46,6 +62,8 @@ impl ScoreFactor {
             roll_pct: None,
             min_value: None,
             max_value: None,
+            tier_bands: Vec::new(),
+            is_avg_bounds: false,
         }
     }
 }
@@ -88,6 +106,7 @@ pub(crate) struct SlotContext {
     pub is_attack_weapon: bool,
     pub is_two_hand_attack: bool,
     pub has_base_es: bool,
+    pub poe2db_slot: Option<&'static str>,
 }
 
 impl SlotContext {
@@ -153,6 +172,7 @@ impl SlotContext {
             is_attack_weapon,
             is_two_hand_attack,
             has_base_es: item.defences.energy_shield.unwrap_or(0) >= 80,
+            poe2db_slot: crate::parser::poe2db::item_class_to_slot(&item.item_class),
         }
     }
 }
@@ -356,15 +376,17 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         }
         plus_skills = plus_skills.max(eval.skill_contrib);
 
-        let (roll_pct, min_value, max_value) = mods::estimate_mod_roll_bar(m, &slot);
+        let bar = mods::estimate_mod_roll_bar(m, &slot);
         breakdown.push(ScoreFactor {
             label: m.text.clone(),
             points: eval.points,
             quality: eval.quality,
             tier: m.tier,
-            roll_pct,
-            min_value,
-            max_value,
+            roll_pct: bar.roll_pct,
+            min_value: bar.min_value,
+            max_value: bar.max_value,
+            tier_bands: bar.tier_bands,
+            is_avg_bounds: bar.is_avg_bounds,
         });
     }
 
@@ -470,53 +492,53 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         if is_leveling {
             (
                 "keep",
-                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): strong leveling item — equip without spending Exalts."),
-                format!("Грейд {grade} ({final_score}/100 для ур. {ilvl}): сильный предмет на прокачку — можно надеть без траты Экзальтов."),
+                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): strong leveling item, equip without spending Exalts."),
+                format!("Ранг {grade} ({final_score}/100 для ур. {ilvl}): сильный предмет на прокачку, можно надеть без траты Экзальтов."),
             )
         } else if worth_crafting {
             (
                 "craft",
-                format!("Grade {grade} ({final_score}/100): strong foundation + open slots — Exalt/Omen craft is justified."),
-                format!("Грейд {grade} ({final_score}/100): сильная основа и свободные слоты — докрафт Экзальтом оправдан."),
+                format!("Grade {grade} ({final_score}/100): strong foundation with open slots. Exalt/Omen craft is justified."),
+                format!("Ранг {grade} ({final_score}/100): сильная основа и свободные слоты. Докрафт Экзальтом оправдан."),
             )
         } else {
             (
                 "sell",
-                format!("Grade {grade} ({final_score}/100): strong mod combination with solid rolls — worth selling."),
-                format!("Грейд {grade} ({final_score}/100): сильные моды и достойные роллы — стоит выставить на продажу."),
+                format!("Grade {grade} ({final_score}/100): strong mod combination with solid rolls, worth keeping or selling."),
+                format!("Ранг {grade} ({final_score}/100): сильные моды и достойные роллы, ценный предмет."),
             )
         }
     } else if worth_crafting {
         (
             "craft",
-            format!("Grade {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls + open slots — good Exalt candidate."),
-            format!("Грейд {grade} ({final_score}/100): чистая база ур. {ilvl} с сильными роллами и открытыми слотами — оправдан Экзальт."),
+            format!("Grade {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls and open slots, good Exalt candidate."),
+            format!("Ранг {grade} ({final_score}/100): чистая база ур. {ilvl} с сильными роллами и открытыми слотами, оправдан Экзальт."),
         )
     } else if final_score >= 48 {
         if is_leveling {
             (
                 "keep",
-                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): solid leveling upgrade — do not spend currency."),
-                format!("Грейд {grade} ({final_score}/100 для ур. {ilvl}): рабочий предмет на прокачку — тратить валюту не стоит."),
+                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): solid leveling upgrade, do not spend currency."),
+                format!("Ранг {grade} ({final_score}/100 для ур. {ilvl}): рабочий предмет на прокачку, тратить валюту не стоит."),
             )
         } else if has_open {
             (
                 "keep",
                 format!("Grade {grade} ({final_score}/100): usable temporary gear if better than equipped; not worth spending Exalts."),
-                format!("Грейд {grade} ({final_score}/100): временный вариант для себя (если лучше текущего). Тратить Экзальты невыгодно."),
+                format!("Ранг {grade} ({final_score}/100): временный вариант для себя (если лучше текущего). Тратить Экзальты невыгодно."),
             )
         } else {
             (
                 "keep",
                 format!("Grade {grade} ({final_score}/100): solid mid-tier gear for self-use or budget sale."),
-                format!("Грейд {grade} ({final_score}/100): хороший рабочий предмет для себя или бюджетной продажи."),
+                format!("Ранг {grade} ({final_score}/100): хороший рабочий предмет для себя или бюджетной продажи."),
             )
         }
     } else {
         (
             "trash",
-            format!("Grade {grade} ({final_score}/100): weak rolls or low base output — vendor / disenchant (do not craft)."),
-            format!("Грейд {grade} ({final_score}/100): слабые роллы или низкий урон базы — торговцу/распыление, крафтить невыгодно."),
+            format!("Grade {grade} ({final_score}/100): weak rolls or low base output. Vendor / disenchant, do not craft."),
+            format!("Ранг {grade} ({final_score}/100): слабые роллы или низкий урон базы. Торговцу или на распыление."),
         )
     };
 

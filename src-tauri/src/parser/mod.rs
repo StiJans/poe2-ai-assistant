@@ -1,4 +1,5 @@
 pub mod locale;
+pub mod poe2db;
 pub mod scorer;
 
 pub use locale::{GameLocale, ItemRarity};
@@ -50,6 +51,9 @@ pub struct ItemMod {
     pub roll_range: Option<String>,
     /// True if rolled value exceeds the normal `(min-max)` cap (e.g. Vaal Orb overroll `32(20-30)%`).
     pub is_overroll: bool,
+    /// True when this line is part of a multi-line hybrid affix block (e.g. `Visionary's` %AR/ES + flat Life).
+    #[serde(default)]
+    pub is_hybrid: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,6 +602,22 @@ fn parse_requirements(section: &[&str], spec: &LocaleSpec, req: &mut ItemRequire
     }
 }
 
+fn strip_unscalable_suffix(s: &str) -> String {
+    for marker in [
+        " — Unscalable Value",
+        " – Unscalable Value",
+        " - Unscalable Value",
+        " — Неизменяемое значение",
+        " – Неизменяемое значение",
+        " - Неизменяемое значение",
+    ] {
+        if let Some(prefix) = s.strip_suffix(marker) {
+            return prefix.trim_end().to_string();
+        }
+    }
+    s.to_string()
+}
+
 fn parse_mod_section(
     section: &[&str],
     spec: &LocaleSpec,
@@ -605,9 +625,11 @@ fn parse_mod_section(
     out: &mut Vec<ItemMod>,
 ) {
     let mut pending_affix: Option<AffixType> = None;
-    let mut pending_tier: Option<u8> = None;
+    let mut active_tier: Option<u8> = None;
     let mut pending_name: Option<String> = None;
-    let mut pending_kind_override: Option<ModKind> = None;
+    let mut active_kind_override: Option<ModKind> = None;
+    let mut active_is_unique_hdr = false;
+    let mut block_start_idx: Option<usize> = None;
 
     for raw_line in section {
         let line = raw_line.trim();
@@ -633,40 +655,72 @@ fn parse_mod_section(
                 pending_affix = None;
             }
             let low_hdr = line.to_lowercase();
-            pending_kind_override = if low_hdr.contains("fractured") || low_hdr.contains("расколот") {
+            active_is_unique_hdr = low_hdr.contains("unique") || low_hdr.contains("уникальн");
+            active_kind_override = if low_hdr.contains("fractured") || low_hdr.contains("расколот") {
                 Some(ModKind::Fractured)
             } else if low_hdr.contains("desecrated") || low_hdr.contains("очернён") || low_hdr.contains("очернен") {
                 Some(ModKind::Desecrated)
             } else {
                 None
             };
-            pending_tier = extract_tier(line, spec.tier_marker);
+            active_tier = extract_tier(line, spec.tier_marker);
             pending_name = extract_quoted_name(line);
+            block_start_idx = Some(out.len());
             continue;
         }
 
-        let fallback_kind = pending_kind_override
-            .take()
+        let fallback_kind = active_kind_override
             .or(default_kind)
             .unwrap_or(ModKind::Explicit);
         let (kind, tagged_cleaned) = strip_mod_tag(line, spec, fallback_kind);
+        let without_unscalable = strip_unscalable_suffix(&tagged_cleaned);
         // Compute roll perfection %, Vaal overroll flag, and range text from Ctrl+Alt+C `112(100-150)` annotations
-        let (roll_pct, is_overroll, roll_range) = compute_inline_roll_stats(&tagged_cleaned);
+        let (roll_pct, is_overroll, roll_range) = compute_inline_roll_stats(&without_unscalable);
         // Strip Ctrl+Alt+C inline roll range annotations like `29(20-30)%` -> `29%`, `45(41-47)` -> `45`
-        let cleaned = strip_inline_roll_ranges(&tagged_cleaned);
+        let cleaned = strip_inline_roll_ranges(&without_unscalable);
+
+        // Join wrapped lowercase continuation lines inside `{ Unique Modifier }` (e.g. The Searing Touch).
+        if active_is_unique_hdr
+            && block_start_idx.is_some_and(|s| out.len() > s)
+            && cleaned.chars().next().is_some_and(|c| c.is_lowercase())
+        {
+            if let Some(prev) = out.last_mut() {
+                prev.text.push(' ');
+                prev.text.push_str(&cleaned);
+                prev.values = extract_numbers(&prev.text);
+                if prev.roll_pct.is_none() && roll_pct.is_some() {
+                    prev.roll_pct = roll_pct;
+                    prev.roll_range = roll_range;
+                }
+                prev.is_overroll |= is_overroll;
+                continue;
+            }
+        }
+
         let values = extract_numbers(&cleaned);
+        let in_multi_line_affix = !active_is_unique_hdr
+            && block_start_idx.is_some_and(|s| out.len() > s);
 
         out.push(ItemMod {
             text: cleaned,
             kind,
             affix_type: pending_affix.take(),
-            tier: pending_tier.take(),
+            tier: active_tier,
             mod_name: pending_name.take(),
             values,
             roll_pct,
             roll_range,
             is_overroll,
+            is_hybrid: in_multi_line_affix,
         });
+
+        if in_multi_line_affix {
+            if let Some(start) = block_start_idx {
+                for m in &mut out[start..] {
+                    m.is_hybrid = true;
+                }
+            }
+        }
     }
 }
 

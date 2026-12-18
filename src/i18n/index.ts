@@ -17,7 +17,7 @@ export const translations = {
     modeFreeTitle: "Local + Free AI",
     modeFreeBadge: "FREE",
     modeFreeDesc:
-      "Instant local roll scoring (0 ms), live poe.ninja & Trade prices, plus 15 free on-demand AI checks/day from the overlay. No API key needed.",
+      "Instant local roll scoring (0 ms), live poe.ninja & Trade prices, plus 50 free on-demand AI checks/day from the overlay. No API key needed.",
     modeAiTitle: "Own API Key",
     modeAiBadge: "BYOK",
     modeAiDesc:
@@ -112,9 +112,9 @@ export const translations = {
     // Overlay labels
     analyzing: "Checking item...",
     verdictTrash: "TRASH",
-    verdictSell: "SELL",
+    verdictSell: "VALUABLE",
     verdictCraft: "CRAFT",
-    verdictKeep: "SELF-USE",
+    verdictKeep: "DECENT",
     livePrice: "Market",
     threshold: "Min",
     craftTip: "Craft",
@@ -154,7 +154,7 @@ export const translations = {
     modeFreeTitle: "Локально + Free AI",
     modeFreeBadge: "0 ₽",
     modeFreeDesc:
-      "Мгновенная локальная оценка (0 мс), цены poe.ninja и Trade, плюс 15 бесплатных AI-разборов в день по кнопке в оверлее. Без ключа.",
+      "Мгновенная локальная оценка (0 мс), цены poe.ninja и Trade, плюс 50 бесплатных AI-разборов в день по кнопке в оверлее. Без ключа.",
     modeAiTitle: "Свой API-ключ",
     modeAiBadge: "BYOK",
     modeAiDesc:
@@ -249,9 +249,9 @@ export const translations = {
     // Overlay labels
     analyzing: "Оценка предмета...",
     verdictTrash: "МУСОР",
-    verdictSell: "ПРОДАТЬ",
-    verdictCraft: "ДОКРАФТИТЬ",
-    verdictKeep: "СЕБЕ",
+    verdictSell: "ЦЕННОЕ",
+    verdictCraft: "ПОД КРАФТ",
+    verdictKeep: "ГОДНОЕ",
     livePrice: "Рынок",
     threshold: "Порог",
     craftTip: "Крафт",

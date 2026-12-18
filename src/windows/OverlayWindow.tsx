@@ -51,13 +51,133 @@ const VERDICT_STYLE: Record<
   },
 };
 
-const GRADE_BADGE: Record<string, string> = {
-  S: "bg-gradient-to-b from-[#e8c675] to-[#b58d3e] text-[#120f0a] shadow-[0_0_12px_rgba(212,176,106,0.35)]",
-  A: "bg-[#224732] text-[#7ae8a6] border border-[#3e855c]",
-  B: "bg-[#1d3247] text-[#8bc2f5] border border-[#3b6691]",
-  C: "bg-[#27252b] text-[#b5afa5] border border-[#45414a]",
-  D: "bg-[#421b1e] text-[#f28585] border border-[#82363c]",
+const RANK_PALETTE: Record<
+  string,
+  {
+    fillTop: string;
+    fillBot: string;
+    rim: string;
+    innerRim: string;
+    letter: string;
+    label: string;
+    glow: string;
+    accent?: boolean;
+  }
+> = {
+  S: {
+    fillTop: "#2b2110",
+    fillBot: "#120d06",
+    rim: "#ebca78",
+    innerRim: "#8a6827",
+    letter: "#fae29c",
+    label: "#caa553",
+    glow: "drop-shadow(0 0 8px rgba(235, 202, 120, 0.38))",
+    accent: true,
+  },
+  A: {
+    fillTop: "#152e20",
+    fillBot: "#0c1812",
+    rim: "#55c484",
+    innerRim: "#2b6b46",
+    letter: "#8bf5b8",
+    label: "#5eb884",
+    glow: "drop-shadow(0 0 6px rgba(85, 196, 132, 0.25))",
+  },
+  B: {
+    fillTop: "#152638",
+    fillBot: "#0d1621",
+    rim: "#5890c9",
+    innerRim: "#2d4f73",
+    letter: "#9bd0ff",
+    label: "#6b9ed1",
+    glow: "none",
+  },
+  C: {
+    fillTop: "#201e26",
+    fillBot: "#131217",
+    rim: "#5b5563",
+    innerRim: "#35313b",
+    letter: "#c9c2b8",
+    label: "#8a837a",
+    glow: "none",
+  },
+  D: {
+    fillTop: "#301418",
+    fillBot: "#170a0c",
+    rim: "#993e46",
+    innerRim: "#592227",
+    letter: "#f58e8e",
+    label: "#bf6767",
+    glow: "none",
+  },
 };
+
+function RankEmblem({ grade, ru }: { grade: string; ru: boolean }) {
+  const p = RANK_PALETTE[grade] ?? RANK_PALETTE.C;
+  const gradId = `rank-grad-${grade}`;
+  return (
+    <svg
+      width="42"
+      height="42"
+      viewBox="0 0 42 42"
+      className="shrink-0 select-none"
+      style={{ filter: p.glow }}
+      aria-label={`Rank ${grade}`}
+    >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={p.fillTop} />
+          <stop offset="100%" stopColor={p.fillBot} />
+        </linearGradient>
+      </defs>
+      {/* PoE 2 cut-corner octagonal obsidian seal */}
+      <polygon
+        points="10,2 32,2 40,10 40,32 32,40 10,40 2,32 2,10"
+        fill={`url(#${gradId})`}
+        stroke={p.rim}
+        strokeWidth="1.35"
+        strokeLinejoin="miter"
+      />
+      {/* Inner engraved bevel frame */}
+      <polygon
+        points="11.4,4.8 30.6,4.8 37.2,11.4 37.2,30.6 30.6,37.2 11.4,37.2 4.8,30.6 4.8,11.4"
+        fill="none"
+        stroke={p.innerRim}
+        strokeWidth="0.85"
+      />
+      {/* Top & bottom engraved diamond pips on S rank */}
+      {p.accent && (
+        <>
+          <polygon points="21,0.5 23,2.5 21,4.5 19,2.5" fill="#fff0bd" />
+          <polygon points="21,37.5 22.6,39.5 21,41.5 19.4,39.5" fill="#d4ab53" />
+        </>
+      )}
+      <text
+        x="21"
+        y="13.2"
+        textAnchor="middle"
+        fill={p.label}
+        fontSize="6"
+        fontWeight="700"
+        letterSpacing="1"
+        fontFamily="system-ui, -apple-system, sans-serif"
+      >
+        {ru ? "РАНГ" : "RANK"}
+      </text>
+      <text
+        x="21"
+        y="31.5"
+        textAnchor="middle"
+        fill={p.letter}
+        fontSize="21"
+        fontWeight="800"
+        fontFamily='Georgia, "Palatino Linotype", "Times New Roman", serif'
+      >
+        {grade}
+      </text>
+    </svg>
+  );
+}
 
 const ROLL_ROW: Record<
   RollQuality,
@@ -584,6 +704,30 @@ function PassiveNodeCard({
   );
 }
 
+const SESSION_CACHE_TTL_MS = 15 * 60 * 1000;
+const SESSION_CACHE_MAX = 25;
+const aiSessionCache = new Map<string, { res: AskAiResult; ts: number }>();
+const tradeSessionCache = new Map<string, { res: TradeEstimate; ts: number }>();
+
+function getSessionCache<T>(map: Map<string, { res: T; ts: number }>, key: string): T | null {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > SESSION_CACHE_TTL_MS) {
+    map.delete(key);
+    return null;
+  }
+  return hit.res;
+}
+
+function setSessionCache<T>(map: Map<string, { res: T; ts: number }>, key: string, res: T) {
+  map.delete(key);
+  map.set(key, { res, ts: Date.now() });
+  if (map.size > SESSION_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
 function ResultCard({
   result,
   minThreshold,
@@ -643,15 +787,37 @@ function ResultCard({
   ];
   const isIncludedInWeaponDps = (label: string, points: number, quality: RollQuality) =>
     item.weapon_stats !== null && points === 0 && quality === "mid" && itemModSet.has(label);
+  const isLocalWeaponFilterMod = (label: string) =>
+    item.weapon_stats !== null &&
+    /critical hit chance|шанса критического|attack speed|скорости атаки/i.test(label);
+  const isArmourItem =
+    item.defences.armour !== null ||
+    item.defences.evasion !== null ||
+    item.defences.energy_shield !== null;
+  const isLocalArmourDefenceMod = (label: string) =>
+    isArmourItem &&
+    (/(?:increased|увеличение|повышение).*(?:armour|evasion|energy shield|брон|уклонен|энергетического щита)/i.test(
+      label
+    ) ||
+      /\+\d+\s+(?:to armour|to evasion|to maximum energy shield|к броне|к уклонению|к максимуму энергетического щита)/i.test(
+        label
+      ));
 
   const [selectedMods, setSelectedMods] = useState<string[]>(() => {
     const filterable = verdict.score_breakdown.filter(
       (f) =>
         f.points > 0 &&
         itemModSet.has(f.label) &&
-        !(item.weapon_stats !== null && /critical hit chance|шанса критического/i.test(f.label))
+        !isLocalWeaponFilterMod(f.label) &&
+        !isLocalArmourDefenceMod(f.label)
     );
-    const strong = filterable.filter((f) => f.quality === "top" || f.quality === "good");
+    const isBoots = /boot|сапог|ботин/i.test(item.item_class);
+    const strong = filterable.filter(
+      (f) =>
+        f.quality === "top" ||
+        f.quality === "good" ||
+        (isBoots && /movement speed|скорости передвижения/i.test(f.label))
+    );
     const chosen = (strong.length >= 2 ? strong.slice(0, 4) : filterable.slice(0, 3)).map(
       (f) => f.label
     );
@@ -659,11 +825,15 @@ function ResultCard({
     return verdict.key_mods.filter((m) => itemModSet.has(m)).slice(0, 3);
   });
   const [tradeLoading, setTradeLoading] = useState(false);
-  const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(null);
+  const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(() =>
+    getSessionCache(tradeSessionCache, item.raw_text)
+  );
   const [tradeError, setTradeError] = useState<string | null>(null);
   const [tradeCooldown, setTradeCooldown] = useState(0);
   const [aiLoading, setAiLoading] = useState(false);
-  const [aiOverride, setAiOverride] = useState<AskAiResult | null>(null);
+  const [aiOverride, setAiOverride] = useState<AskAiResult | null>(() =>
+    getSessionCache(aiSessionCache, item.raw_text)
+  );
   const [aiError, setAiError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [flagged, setFlagged] = useState(false);
@@ -707,8 +877,17 @@ function ResultCard({
     !activeVerdict.from_ai &&
     !["quest", "normal", "currency", "gem"].includes(item.rarity) &&
     !(item.rarity === "unique" && hasKnownPrice && !hasOverroll);
+  const tradeConfirmedTrash = Boolean(
+    tradeResult &&
+      tradeResult.sample_count >= 3 &&
+      tradeResult.median_exalted < minThreshold
+  );
+  const isWaystone =
+    /waystone|путев/i.test(item.item_class) || /waystone|путев/i.test(item.base_type);
   const suggestAi =
     canAskAi &&
+    !isWaystone &&
+    !tradeConfirmedTrash &&
     (((item.rarity === "rare" || item.rarity === "magic") &&
       activeVerdict.local_score !== null &&
       activeVerdict.local_score >= 38 &&
@@ -729,6 +908,7 @@ function ResultCard({
         divine_to_exalted,
         tradeResult
       );
+      setSessionCache(aiSessionCache, item.raw_text, res);
       setAiOverride(res);
     } catch (e) {
       setAiError(String(e));
@@ -840,6 +1020,7 @@ function ResultCard({
     setTradeError(null);
     try {
       const est = await api.searchTradeSimilar(item, modsToUse);
+      setSessionCache(tradeSessionCache, item.raw_text, est);
       setTradeResult(est);
     } catch (e) {
       setTradeError(String(e));
@@ -876,11 +1057,33 @@ function ResultCard({
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[#9c958a]">
             {item.base_type !== item.name && <span className="truncate">{item.base_type}</span>}
             {item.item_level !== null && <span>ilvl {item.item_level}</span>}
-            {(item.open_prefixes !== null || item.open_suffixes !== null) && (
-              <span className="font-medium text-[#e9c983]">
-                {item.open_prefixes ?? 0}P / {item.open_suffixes ?? 0}S
-              </span>
-            )}
+            {(item.open_prefixes !== null || item.open_suffixes !== null) && (() => {
+              const op = item.open_prefixes ?? 0;
+              const os = item.open_suffixes ?? 0;
+              const totalOpen = op + os;
+              const ru = item.locale === "ru";
+              return (
+                <span className="group relative inline-flex cursor-help items-center font-medium text-[#e9c983] underline decoration-[#75623d] decoration-dotted underline-offset-2">
+                  {op}P / {os}S
+                  <span className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-max max-w-[245px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] font-normal leading-snug text-[#d4cec3] no-underline opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.92)] transition-opacity duration-150 group-hover:opacity-100">
+                    <span className="block font-semibold text-[#ece7dc]">
+                      {ru
+                        ? `Свободно: ${op} преф., ${os} суфф.`
+                        : `Open slots: ${op} Prefix, ${os} Suffix`}
+                    </span>
+                    <span className="mt-0.5 block text-[#9c958a]">
+                      {totalOpen === 0
+                        ? ru
+                          ? "Все слоты модов заняты (Экзальт не влезет)."
+                          : "All affix slots are full (no room for Exalts)."
+                        : ru
+                          ? `Можно докинуть ещё ${totalOpen} мод(а) Сферой возвышения.`
+                          : `Room to add ${totalOpen} more mod(s) with Exalted Orbs.`}
+                    </span>
+                  </span>
+                </span>
+              );
+            })()}
             {baseStatChips.map((chip, i) => (
               <span
                 key={i}
@@ -889,6 +1092,15 @@ function ResultCard({
                 {formatSyntheticLabel(chip.label, item.locale === "ru")}
               </span>
             ))}
+            {isWaystone &&
+              verdict.highlights.map((hl, i) => (
+                <span
+                  key={`ws-${i}`}
+                  className="rounded border border-[#2f2c36] bg-[#1d1c22] px-1.5 py-[1px] text-[11px] font-medium text-[#cfc9be]"
+                >
+                  {hl}
+                </span>
+              ))}
             {item.rarity === "unique" && item.avg_roll_pct !== null && (
               <span
                 className={`font-medium ${
@@ -967,13 +1179,7 @@ function ResultCard({
       >
         <div className="flex items-center gap-3">
           {verdict.score_grade && (
-            <span
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[4px] text-lg font-black ${
-                GRADE_BADGE[verdict.score_grade] ?? GRADE_BADGE.C
-              }`}
-            >
-              {verdict.score_grade}
-            </span>
+            <RankEmblem grade={verdict.score_grade} ru={item.locale === "ru"} />
           )}
           <div>
             <div className={`text-[14px] font-extrabold tracking-wide ${effStyle.text}`}>
@@ -1000,7 +1206,14 @@ function ResultCard({
                     <div className="space-y-1">
                       {verdict.score_breakdown.slice(0, 8).map((f, i) => {
                         const rowSt = ROLL_ROW[f.quality];
-                        const pStr = f.points > 0 ? `+${f.points}` : `${f.points}`;
+                        const rowInDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
+                        const pStr = rowInDps
+                          ? item.locale === "ru"
+                            ? "в DPS"
+                            : "in DPS"
+                          : f.points > 0
+                            ? `+${f.points}`
+                            : `${f.points}`;
                         return (
                           <div key={i} className="flex items-center justify-between gap-2">
                             <span className="truncate text-[#c9c3b8]">
@@ -1008,7 +1221,11 @@ function ResultCard({
                                 ? f.label
                                 : formatSyntheticLabel(f.label, item.locale === "ru")}
                             </span>
-                            <span className={`shrink-0 font-mono font-bold ${rowSt.pts}`}>
+                            <span
+                              className={`shrink-0 font-mono font-bold ${
+                                rowInDps ? "text-[#85a8cc]" : rowSt.pts
+                              }`}
+                            >
                               {pStr}
                             </span>
                           </div>
@@ -1096,14 +1313,34 @@ function ResultCard({
             </span>
             <span>{activeVerdict.summary}</span>
           </div>
+        ) : promotedToSell && tradeResult ? (
+          <p className="text-[12.5px] leading-snug text-[#c6e8d4]">
+            {item.locale === "ru"
+              ? `Живой Trade подтверждает ~${tradeResult.median_exalted.toFixed(1)} ex (${tradeResult.total_matches} лотов): выше порога продажи (${minThreshold} ex).`
+              : `Live Trade confirms ~${tradeResult.median_exalted.toFixed(1)} ex (${tradeResult.total_matches} listings), above your ${minThreshold} ex sell threshold.`}
+          </p>
         ) : (
           <p className="text-[12.5px] leading-snug text-[#d4cec3]">{activeVerdict.summary}</p>
         )}
 
         {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
-        {modListFactors.length > 0 && (
+        {modListFactors.length > 0 && (() => {
+          const visibleFactors = modListFactors.slice(0, 7);
+          const hasAnyCheckbox =
+            !isWaystone &&
+            visibleFactors.some((f) => {
+              const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
+              return (
+                itemModSet.has(f.label) &&
+                !inDps &&
+                !isLocalWeaponFilterMod(f.label) &&
+                !isLocalArmourDefenceMod(f.label)
+              );
+            });
+          const hasAnyTier = visibleFactors.some((f) => f.tier !== null);
+          return (
           <div className="space-y-1 border-t border-[#232026] pt-2">
-            {modListFactors.slice(0, 7).map((f, idx) => {
+            {visibleFactors.map((f, idx) => {
               const st = ROLL_ROW[f.quality];
               const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
               const displayLabel = itemModSet.has(f.label)
@@ -1117,9 +1354,11 @@ function ResultCard({
                   ? `+${f.points}`
                   : `${f.points}`;
               const isFilterable =
+                !isWaystone &&
                 itemModSet.has(f.label) &&
                 !inDps &&
-                !(item.weapon_stats !== null && /critical hit chance|шанса критического/i.test(f.label));
+                !isLocalWeaponFilterMod(f.label) &&
+                !isLocalArmourDefenceMod(f.label);
               const checked = selectedMods.includes(f.label);
               const rollPct = f.roll_pct ?? null;
 
@@ -1127,43 +1366,70 @@ function ResultCard({
                 <div
                   key={idx}
                   title={f.label.length > 34 ? f.label : undefined}
-                  className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${st.rowBg}`}
+                  className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12px] ${st.rowBg}`}
                 >
-                  <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${st.stripe}`} />
-                    {isFilterable && (
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleMod(f.label)}
-                        className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#d4b06a]"
-                      />
-                    )}
-                    {f.tier !== null && (
-                      <span className="shrink-0 rounded bg-[#2a241b] px-1 py-0.5 text-[10px] font-bold leading-none text-[#e9c983]">
-                        T{f.tier}
-                      </span>
+                    {f.points >= 0 && (
+                      <>
+                        {isFilterable ? (
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMod(f.label)}
+                            className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#d4b06a]"
+                          />
+                        ) : hasAnyCheckbox ? (
+                          <span className="h-3.5 w-3.5 shrink-0" />
+                        ) : null}
+                        {f.tier !== null ? (
+                          <span className="w-[24px] shrink-0 rounded bg-[#2a241b] py-0.5 text-center font-mono text-[10px] font-bold tabular-nums leading-none text-[#e9c983]">
+                            T{f.tier}
+                          </span>
+                        ) : hasAnyTier ? (
+                          <span className="w-[24px] shrink-0" />
+                        ) : null}
+                      </>
                     )}
                     <span className={`truncate ${st.text}`}>{displayLabel}</span>
                   </div>
                   <span className="shrink-0">
-                    {inDps ? (
-                      <span className="font-mono text-[11px] text-[#85a8cc]">{pts}</span>
-                    ) : f.points < 0 ? (
+                    {f.points < 0 ? (
                       <span className="font-mono text-[11px] font-bold text-[#f28d8d]">{pts}</span>
                     ) : rollPct !== null ? (
                       <RollFloatBar
                         pct={rollPct}
-                        minLabel={f.min_value != null ? fmtNum(f.min_value) : undefined}
-                        maxLabel={f.max_value != null ? fmtNum(f.max_value) : undefined}
+                        minLabel={
+                          f.min_value != null
+                            ? f.is_avg_bounds
+                              ? `~${Math.round(f.min_value)}`
+                              : fmtNum(f.min_value)
+                            : undefined
+                        }
+                        maxLabel={
+                          f.max_value != null
+                            ? f.is_avg_bounds
+                              ? `~${Math.round(f.max_value)}`
+                              : fmtNum(f.max_value)
+                            : undefined
+                        }
+                        tierBands={f.tier_bands}
+                        activeTier={f.tier}
+                        itemIlvl={item.item_level}
+                        isAvgBounds={f.is_avg_bounds}
+                        tooltipBelow={idx === 0}
+                        allowGold={f.quality !== "weak"}
                       />
+                    ) : inDps ? (
+                      <span className="font-mono text-[11px] text-[#85a8cc]">{pts}</span>
                     ) : null}
                   </span>
                 </div>
               );
             })}
           </div>
-        )}
+          );
+        })()}
 
         {/* Unique Mods & Roll Quality with Trade Filter Checkboxes */}
         {verdict.score_breakdown.length === 0 &&
@@ -1174,8 +1440,7 @@ function ResultCard({
                 .filter((m) => m.kind !== "rune")
                 .slice(0, 7)
                 .map((m, idx) => {
-                  const isFilterable =
-                    m.kind !== "implicit" && m.values.length > 0;
+                  const isFilterable = m.roll_pct !== null;
                   const checked = selectedMods.includes(m.text);
                   const stripe = m.is_overroll
                     ? "bg-[#e3b95d]"
@@ -1366,10 +1631,15 @@ function ResultCard({
           );
         })()}
 
-        {/* Craft Hints */}
-        {activeVerdict.craft_advice && (
-          <CraftAdviceBlock advice={activeVerdict.craft_advice} lang={item.locale} />
-        )}
+        {/* Craft Hints — preserve local hints when AI returns null (unless AI downgraded to trash) */}
+        {(() => {
+          const displayedCraft =
+            activeVerdict.craft_advice ??
+            (activeVerdict.action !== "trash" ? verdict.craft_advice : null);
+          return displayedCraft ? (
+            <CraftAdviceBlock advice={displayedCraft} lang={item.locale} />
+          ) : null;
+        })()}
       </div>
 
       {/* Footer */}
@@ -1391,8 +1661,8 @@ function ResultCard({
             {tradeCooldown > 0 && (
               <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[260px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
                 {item.locale === "ru"
-                  ? "Пауза лимита PoE Trade — дождитесь таймера"
-                  : "PoE Trade rate-limit pause — wait for timer"}
+                  ? "Пауза лимита PoE Trade, дождитесь таймера"
+                  : "PoE Trade rate-limit pause, wait for timer"}
               </div>
             )}
           </div>
@@ -1413,8 +1683,8 @@ function ResultCard({
               <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
                 {suggestAi
                   ? item.locale === "ru"
-                    ? "Спорный предмет — рекомендуется спросить AI"
-                    : "Borderline item — recommended to ask AI"
+                    ? "Спорный предмет: стоит спросить AI"
+                    : "Borderline item: worth asking AI"
                   : item.locale === "ru"
                     ? "Спросить второе мнение у AI"
                     : "Ask AI for a second opinion"}
@@ -1456,48 +1726,172 @@ function RollFloatBar({
   pct,
   minLabel,
   maxLabel,
+  tierBands,
+  activeTier = null,
+  itemIlvl = null,
+  isAvgBounds = false,
+  tooltipBelow = false,
   overroll = false,
+  allowGold = true,
 }: {
   pct: number;
   minLabel?: string;
   maxLabel?: string;
+  tierBands?: {
+    tier: number;
+    start_pct: number;
+    end_pct: number;
+    lo: number;
+    hi: number;
+    ilvl: number;
+  }[];
+  activeTier?: number | null;
+  itemIlvl?: number | null;
+  isAvgBounds?: boolean;
+  tooltipBelow?: boolean;
   overroll?: boolean;
+  allowGold?: boolean;
 }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const clamped = Math.max(0, Math.min(100, pct));
-  const isTop = overroll || clamped >= 88;
+  const isTop = overroll || (allowGold && clamped >= 88);
+
+  // Deduplicate visual notch positions so tight low tiers don't smear into a solid block
+  const visualCuts: number[] = [];
+  if (tierBands && tierBands.length > 1) {
+    for (let i = 1; i < tierBands.length; i++) {
+      const cut = tierBands[i].start_pct;
+      if (cut >= 5 && cut <= 95) {
+        if (visualCuts.length === 0 || cut - visualCuts[visualCuts.length - 1] >= 4) {
+          visualCuts.push(cut);
+        }
+      }
+    }
+  }
+
+  const hoveredBand =
+    hoverIdx !== null && tierBands && tierBands[hoverIdx] ? tierBands[hoverIdx] : null;
+
+  const handleBarMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!tierBands || tierBands.length === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+    let found = tierBands.findIndex((b) => relPct >= b.start_pct && relPct <= b.end_pct);
+    if (found === -1) {
+      found = relPct < tierBands[0].start_pct ? 0 : tierBands.length - 1;
+    }
+    if (found !== hoverIdx) setHoverIdx(found);
+  };
+
+  const fmtBandVal = (v: number) =>
+    isAvgBounds
+      ? String(Math.round(v))
+      : Number.isInteger(v)
+        ? String(v)
+        : String(Math.round(v * 10) / 10);
+
   return (
-    <div className="flex shrink-0 items-center gap-1 select-none">
-      <span className="w-[22px] text-right font-mono text-[10px] leading-none text-[#787168]">
+    <div className="relative flex shrink-0 items-center gap-1 select-none">
+      <span className="w-[22px] shrink-0 whitespace-nowrap text-right font-mono text-[10px] tabular-nums leading-none text-[#787168]">
         {minLabel ?? ""}
       </span>
-      <div className="relative flex h-3.5 w-12 items-center">
+      <div
+        className="relative flex h-4 w-[64px] shrink-0 cursor-default items-center"
+        onMouseMove={handleBarMove}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
         <div
-          className="h-[4px] w-full rounded-full opacity-90"
+          className="relative h-[5px] w-full overflow-hidden rounded-full opacity-95"
           style={{
             background:
-              "linear-gradient(90deg, #5d534a 0%, #5b7899 42%, #48a870 76%, #efc65e 100%)",
+              "linear-gradient(90deg, #8f363a 0%, #c46a35 26%, #c9a63e 52%, #3ca86b 77%, #32c2bd 91%, #7aeaff 100%)",
           }}
-        />
-        <span
-          className="pointer-events-none absolute top-0 -translate-x-1/2"
-          style={{ left: `${clamped}%` }}
         >
-          <span
-            className={`block h-0 w-0 border-x-[3.5px] border-t-[4.5px] border-x-transparent ${
-              isTop
-                ? "border-t-[#f7dc88] drop-shadow-[0_0_3px_rgba(242,204,108,0.85)]"
-                : "border-t-[#f2eee7]"
+          {hoveredBand && (
+            <>
+              {hoveredBand.start_pct > 0 && (
+                <span
+                  className="pointer-events-none absolute top-0 bottom-0 left-0 bg-[#0b0c10]/55"
+                  style={{ width: `${hoveredBand.start_pct}%` }}
+                />
+              )}
+              {hoveredBand.end_pct < 100 && (
+                <span
+                  className="pointer-events-none absolute top-0 bottom-0 right-0 bg-[#0b0c10]/55"
+                  style={{ width: `${100 - hoveredBand.end_pct}%` }}
+                />
+              )}
+              <span
+                className="pointer-events-none absolute top-0 bottom-0 bg-white/25 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.65)]"
+                style={{
+                  left: `${hoveredBand.start_pct}%`,
+                  width: `${Math.max(4, hoveredBand.end_pct - hoveredBand.start_pct)}%`,
+                }}
+              />
+            </>
+          )}
+          {visualCuts.map((cut, i) => (
+            <span
+              key={i}
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-[#0c0d12]/80"
+              style={{ left: `${cut}%` }}
+            />
+          ))}
+        </div>
+        <svg
+          width="6"
+          height="4"
+          viewBox="0 0 6 4"
+          className={`pointer-events-none absolute top-[0.5px] -translate-x-1/2 ${
+            overroll
+              ? "text-[#f8de8c] drop-shadow-[0_0_4px_rgba(242,204,108,0.95)]"
+              : isTop
+                ? "text-[#8cf2ff] drop-shadow-[0_0_3px_rgba(122,234,255,0.85)]"
+                : "text-[#f2eee7]"
+          }`}
+          style={{ left: `${clamped}%` }}
+          aria-hidden="true"
+        >
+          <path d="M0.5 0.5H5.5L3 3.5Z" fill="currentColor" />
+        </svg>
+
+        {hoveredBand && (
+          <div
+            className={`pointer-events-none absolute right-0 z-50 whitespace-nowrap rounded-[3px] border border-[#3c3644] bg-[#131217]/95 px-1.5 py-[2px] font-mono text-[10px] leading-tight shadow-[0_4px_12px_rgba(0,0,0,0.65)] ${
+              tooltipBelow ? "top-full mt-1" : "bottom-full mb-1"
             }`}
-          />
-          <span
-            className={`mx-auto block h-[5px] w-[1.5px] rounded-full ${
-              isTop ? "bg-[#f7dc88]" : "bg-[#f2eee7]"
-            }`}
-          />
-        </span>
+          >
+            <span
+              className={
+                activeTier !== null && hoveredBand.tier === activeTier
+                  ? "font-bold text-[#f2cc6c]"
+                  : "font-bold text-[#dcd5c9]"
+              }
+            >
+              T{hoveredBand.tier}
+            </span>
+            <span className="mx-1 text-[#5c564e]">·</span>
+            <span className="text-[#f0eae0]">
+              {isAvgBounds ? "~" : ""}
+              {hoveredBand.lo === hoveredBand.hi
+                ? fmtBandVal(hoveredBand.lo)
+                : `${fmtBandVal(hoveredBand.lo)}–${fmtBandVal(hoveredBand.hi)}`}
+            </span>
+            <span
+              className={`ml-1.5 ${
+                itemIlvl !== null && hoveredBand.ilvl > itemIlvl
+                  ? "text-[#cc7c7c]"
+                  : "text-[#8c857a]"
+              }`}
+            >
+              ilvl {hoveredBand.ilvl}
+            </span>
+          </div>
+        )}
       </div>
       <span
-        className={`w-[30px] text-left font-mono text-[10px] leading-none ${
+        className={`w-[24px] shrink-0 whitespace-nowrap text-left font-mono text-[10px] tabular-nums leading-none ${
           overroll ? "font-bold text-[#f2cc6c]" : "text-[#b5afa5]"
         }`}
       >
@@ -1533,7 +1927,7 @@ function CraftAdviceBlock({ advice, lang }: { advice: string; lang: Lang }) {
       cls: "bg-[#182330] text-[#89b9e6] border-[#355270]",
     },
     Q: {
-      label: "+20%",
+      label: ru ? "Качество" : "Quality",
       cls: "bg-[#14261c] text-[#78e0a1] border-[#2e6143]",
     },
     A: {
@@ -1552,6 +1946,9 @@ function CraftAdviceBlock({ advice, lang }: { advice: string; lang: Lang }) {
 
   return (
     <div className="rounded-[4px] border border-[#2d2720] bg-[#151311] px-2.5 py-1.5 space-y-1">
+      <div className="text-[9.5px] font-bold uppercase tracking-wider text-[#9c8760]">
+        {ru ? "Рекомендации" : "Next steps"}
+      </div>
       {lines.map((line, i) => {
         const code = line[0];
         const text = line.slice(2);

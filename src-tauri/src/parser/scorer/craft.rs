@@ -18,6 +18,11 @@ pub(crate) fn build_smart_craft_advice(
     let mut en_parts: Vec<String> = Vec::new();
     let mut ru_parts: Vec<String> = Vec::new();
 
+    // Never recommend spending Whetstones, Scraps, Exalts, or Runes on TRASH items.
+    if final_score < 48 && !worth_crafting {
+        return (None, None);
+    }
+
     let has_mod = |patterns: &[&str]| -> bool {
         item.mods.iter().any(|m| {
             let low = m.text.to_lowercase();
@@ -25,20 +30,20 @@ pub(crate) fn build_smart_craft_advice(
         })
     };
 
-    // 1. +20% Quality projection on uncorrupted physical weapons or high-defence armour
+    // 1. +20% Quality projection on uncorrupted usable/strong physical weapons or high-defence armour
     if !item.corrupted && item.quality.unwrap_or(0) < 15 {
         if let Some(ws) = &item.weapon_stats {
-            if ws.physical_dps >= 160.0 || (ws.physical_dps >= 120.0 && final_score >= 48) {
+            if ws.physical_dps >= 120.0 && final_score >= 48 {
                 let cur_q = item.quality.unwrap_or(0) as f64;
                 let mult = 1.20 / (1.0 + cur_q / 100.0);
                 let proj_total = (ws.physical_dps * mult + ws.elemental_dps).round();
                 if proj_total > ws.total_dps + 15.0 {
                     en_parts.push(format!(
-                        "Q|+20% Quality: {:.0} → {:.0} DPS",
+                        "Q|Apply Whetstones (+20% Quality) → {:.0} → {:.0} DPS",
                         ws.total_dps, proj_total
                     ));
                     ru_parts.push(format!(
-                        "Q|+20% качества: {:.0} → {:.0} DPS",
+                        "Q|Поднять качество точилками (+20%) → {:.0} → {:.0} DPS",
                         ws.total_dps, proj_total
                     ));
                 }
@@ -48,8 +53,8 @@ pub(crate) fn build_smart_craft_advice(
                 || item.defences.evasion.unwrap_or(0) >= 200
                 || item.defences.energy_shield.unwrap_or(0) >= 120;
             if has_def {
-                en_parts.push("Q|+20% base defences (Armourer's Scraps)".to_string());
-                ru_parts.push("Q|+20% защиты базы (Детали доспеха)".to_string());
+                en_parts.push("Q|Apply Armourer's Scraps (+20% Quality) → +20% base defences".to_string());
+                ru_parts.push("Q|Поднять качество деталями (+20%) → +20% защиты базы".to_string());
             }
         }
     }
@@ -72,7 +77,7 @@ pub(crate) fn build_smart_craft_advice(
     // 2. Slot-specific open Prefix / Suffix craft targets (only when crafting is economically justified)
     if slot.is_boots && move_speed < 10.0 && open_p >= 1 && !item.corrupted && final_score >= 30 {
         en_parts.push("P|Movement Speed (Exalt)".to_string());
-        ru_parts.push("P|Скорость бега (MS) — Экзальт".to_string());
+        ru_parts.push("P|Скорость бега (MS, Экзальт)".to_string());
     } else if worth_crafting {
         if open_p > 0 {
             let (p_en, p_ru) = if slot.is_attack_weapon {
@@ -175,15 +180,15 @@ pub(crate) fn build_smart_craft_advice(
         && item.open_suffixes == Some(0)
         && final_score >= 68
     {
-        en_parts.push("F|6/6 full — sell as-is or Vaal".to_string());
-        ru_parts.push("F|Все 6 аффиксов заняты — продажа или сфера Ваал".to_string());
+        en_parts.push("F|6/6 full: sell as-is or Vaal".to_string());
+        ru_parts.push("F|Все 6 аффиксов заняты: продажа или сфера Ваал".to_string());
     }
 
     // Reminder to fill empty Rune sockets on strong gear
     let rune_count = item.mods.iter().filter(|m| m.kind == ModKind::Rune).count() as u32;
     if item.sockets > rune_count && final_score >= 55 {
         let empty = item.sockets - rune_count;
-        en_parts.push(format!("R|{empty} empty socket(s) — Runes / Soul Cores"));
+        en_parts.push(format!("R|{empty} empty socket(s): Runes / Soul Cores"));
         ru_parts.push(format!("R|Пустых гнёзд: {empty} (Руны / Ядра)"));
     }
 

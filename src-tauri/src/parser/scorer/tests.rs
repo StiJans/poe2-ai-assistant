@@ -148,16 +148,34 @@ Rarity: Rare
 Sharp Song
 Dualstring Bow
 --------
-Physical Damage: 120-200
-Attacks per Second: 1.40
+Physical Damage: 200-320
+Attacks per Second: 1.50
 --------
 Item Level: 80
 --------
-110% increased Physical Damage";
+110% increased Physical Damage
+18% increased Attack Speed
++25% to Critical Damage Bonus";
     let item = parse_item(raw).expect("valid bow");
     let report = score_rare_item(&item);
-    let craft = report.craft_en.expect("should suggest +20% quality");
+    let craft = report.craft_en.expect("should suggest +20% quality on usable phys bow");
     assert!(craft.contains("+20% Quality"), "unexpected craft hint: {craft}");
+
+    let trash_raw = "\
+Item Class: Bows
+Rarity: Rare
+Dull Twig
+Shortbow
+--------
+Physical Damage: 100-150
+Attacks per Second: 1.40
+--------
+Item Level: 67
+--------
+30% increased Physical Damage";
+    let trash = parse_item(trash_raw).expect("valid trash bow");
+    let trash_report = score_rare_item(&trash);
+    assert!(trash_report.craft_en.is_none(), "TRASH weapons must not suggest Whetstones");
 }
 
 #[test]
@@ -830,4 +848,195 @@ fn jewel_uses_exact_in_tier_roll_range_not_forced_t1_top() {
     assert_eq!(light.max_value, Some(15.0));
     assert_eq!(light.roll_pct, Some(20));
     assert_ne!(light.quality, RollQuality::Top, "low roll 11(10-15)% on jewel must not be forced Top");
+}
+
+#[test]
+fn scores_quiver_projectile_speed_and_bounds_for_regen_deflection_cooldown() {
+    let quiver_raw = "\
+Item Class: Quivers
+Rarity: Rare
+Rage Spire
+Serrated Quiver
+--------
+Item Level: 67
+--------
+{ Prefix Modifier \"Tempered\" (Tier: 2) — Damage, Physical, Attack }
+Adds 13(10-15) to 26(18-26) Physical Damage to Attacks
+{ Prefix Modifier \"Quick\" (Tier: 3) — Speed }
+26(26-30)% increased Projectile Speed
+{ Prefix Modifier \"Perforating\" (Tier: 4) — Damage }
+26(26-30)% increased Damage with Bow Skills
+{ Suffix Modifier \"of the Falcon\" (Tier: 5) — Attribute }
++20(17-20) to Dexterity";
+    let q = parse_item(quiver_raw).expect("valid EN quiver");
+    let q_rep = score_rare_item(&q);
+    let ps = q_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Projectile Speed"))
+        .expect("projectile speed factor");
+    assert!(ps.points >= 12, "26% Projectile Speed on quiver should score >= 12, got {}", ps.points);
+    assert_eq!(ps.min_value, Some(10.0));
+    assert_eq!(ps.max_value, Some(40.0));
+
+    let chest_raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Rift Coat
+Heroic Armour
+--------
+Armour: 460 (augmented)
+Evasion Rating: 419 (augmented)
+--------
+Item Level: 67
+--------
+{ Suffix Modifier \"of Curvation\" (Tier: 4) — Evasion }
+Gain Deflection Rating equal to 16(15-17)% of Evasion Rating
+{ Suffix Modifier \"of Recuperation\" (Tier: 4) — Life }
+20.5(18.1-23) Life Regeneration per second";
+    let c = parse_item(chest_raw).expect("valid EN chest");
+    let c_rep = score_rare_item(&c);
+    let regen = c_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Life Regeneration"))
+        .expect("regen factor");
+    assert_eq!(regen.min_value, Some(1.0));
+    assert_eq!(regen.max_value, Some(36.0));
+    let defl = c_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Deflection Rating"))
+        .expect("deflection factor");
+    assert_eq!(defl.min_value, Some(8.0));
+    assert_eq!(defl.max_value, Some(26.0));
+}
+
+#[test]
+fn poe2db_separates_hybrid_life_from_pure_life_and_skips_local_armour_es() {
+    let raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Doom Skin
+Tideseer Mantle
+--------
+Armour: 380 (augmented)
+Energy Shield: 114 (augmented)
+--------
+Item Level: 69
+--------
+{ Prefix Modifier \"Fecund\" (Tier: 4) — Life }
++162(160-179) to maximum Life
+{ Prefix Modifier \"Visionary's\" (Tier: 2) — Life, Armour, Energy Shield }
+36(33-38)% increased Armour and Energy Shield
++39(33-41) to maximum Life
+{ Suffix Modifier \"of the Sage\" (Tier: 3) — Attribute }
++25(25-27) to Intelligence";
+    let item = parse_item(raw).expect("valid EN body armour");
+    assert_eq!(item.open_prefixes, Some(1), "hybrid prefix must count as 1 prefix");
+    let hybrid_life_mod = item
+        .mods
+        .iter()
+        .find(|m| m.text.contains("+39"))
+        .expect("hybrid life mod");
+    assert!(hybrid_life_mod.is_hybrid);
+    assert_eq!(hybrid_life_mod.tier, Some(2));
+
+    let rep = score_rare_item(&item);
+    let pure_life = rep.breakdown.iter().find(|f| f.label.contains("+162")).unwrap();
+    assert_eq!(pure_life.min_value, Some(10.0));
+    assert_eq!(pure_life.max_value, Some(250.0));
+
+    let hyb_life = rep.breakdown.iter().find(|f| f.label.contains("+39")).unwrap();
+    assert_eq!(hyb_life.min_value, Some(7.0));
+    assert_eq!(hyb_life.max_value, Some(49.0));
+
+    let local_es = rep.breakdown.iter().find(|f| f.label.contains("36% increased Armour")).unwrap();
+    assert_eq!(local_es.points, 0, "local %Armour/ES on body armour must not score as +ES");
+}
+
+#[test]
+fn joins_multiline_unique_mod_and_strips_unscalable_suffix() {
+    let raw = "\
+Item Class: Staves
+Rarity: Unique
+The Searing Touch
+Pyrophyte Staff
+--------
+Item Level: 67
+--------
+{ Unique Modifier }
+51(51-62)% more Spell Fire Damage
+{ Unique Modifier }
+Ignites you inflict spread to other Enemies that
+stay within 1.5 metres for 0.5 seconds — Unscalable Value";
+    let item = parse_item(raw).expect("valid unique staff");
+    assert_eq!(item.mods.len(), 2, "wrapped unique mod should join into 1 mod: {:?}", item.mods);
+    assert!(item.mods[1].text.contains("Ignites you inflict spread to other Enemies that stay within 1.5 metres"));
+    assert!(!item.mods[1].text.contains("Unscalable Value"));
+}
+
+#[test]
+fn poe2db_emits_tier_bands_avg_bounds_and_safe_waystone_juice() {
+    let sword_raw = "\
+Item Class: One Hand Swords
+Rarity: Rare
+Vengeance Saw
+Mortuary Sword
+--------
+Physical Damage: 50-83 (augmented)
+Cold Damage: 27-39 (cold)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.45
+--------
+Item Level: 67
+--------
+{ Prefix Modifier \"Catalysing\" (Tier: 6) — Damage, Elemental, Fire, Cold, Lightning }
+25(19-35)% increased Elemental Damage with Attacks
+{ Prefix Modifier \"Frozen\" (Tier: 5) — Damage, Elemental, Cold, Attack }
+Adds 27(22-29) to 39(34-44) Cold Damage";
+    let sword = parse_item(sword_raw).expect("valid EN sword");
+    let rep = score_rare_item(&sword);
+
+    let wed = rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Elemental Damage"))
+        .expect("wed factor");
+    assert_eq!(wed.quality, RollQuality::Weak, "T6 25% WED on weapon should not be Good");
+    assert!(wed.tier_bands.len() >= 5, "expected poe2db tier_bands on WED");
+
+    let cold = rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Cold Damage"))
+        .expect("cold factor");
+    assert!(cold.is_avg_bounds, "dual flat damage should flag is_avg_bounds");
+    assert!(cold.min_value.is_some() && cold.max_value.is_some());
+    assert!(cold.tier_bands.len() >= 5);
+
+    let ws_raw = "\
+Item Class: Waystones
+Rarity: Rare
+Arcane Control
+Waystone (Tier 1)
+--------
+Monster Level: 65
+Revives Available: 2 (augmented)
+Item Rarity: +25% (augmented)
+Pack Size: +7% (augmented)
+Waystone Drop Chance: +60% (augmented)
+--------
+Item Level: 67
+--------
+{ Prefix Modifier \"Tough\" (Tier: 1) }
+13(10-14)% more Monster Life";
+    let ws = parse_item(ws_raw).expect("valid waystone");
+    let ws_rep = score_rare_item(&ws);
+    assert!(ws_rep.highlights.iter().any(|h| h == "Rarity +25%"));
+    assert!(ws_rep.highlights.iter().any(|h| h == "Pack +7%"));
+    assert!(ws_rep.highlights.iter().any(|h| h == "Maps +60%"));
+    assert!(ws_rep.highlights.iter().any(|h| h == "Revives 2"));
+    assert!(ws_rep.breakdown.iter().all(|f| f.tier.is_none()), "waystone mods should omit T1 noise");
+    assert!(!ws_rep.summary_en.contains("0 warning"));
 }

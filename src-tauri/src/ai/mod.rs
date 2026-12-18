@@ -940,6 +940,16 @@ fn build_item_prompt_context(
             item.open_prefixes, item.open_suffixes
         ));
     }
+    if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
+        if let Some(meta) = crate::parser::poe2db::build_ai_slot_meta(
+            &item.item_class,
+            item.item_level,
+            item.open_prefixes,
+            item.open_suffixes,
+        ) {
+            lines.push(meta);
+        }
+    }
     if item.corrupted {
         lines.push("Status: Corrupted".to_string());
     }
@@ -1181,19 +1191,38 @@ fn deterministic_fallback(
     let ru = lang == "ru";
 
     if let Some(price) = market_price {
-        let valuable = price.exalted_value >= min_exalted;
+        let is_currency = item.rarity == ItemRarity::Currency;
+        let stack_count = item.stack_size.map(|(cur, _)| cur.max(1)).unwrap_or(1);
+        let total_ex = if is_currency {
+            price.exalted_value * (stack_count as f64)
+        } else {
+            price.exalted_value
+        };
+        let total_div = if is_currency {
+            price.divine_value * (stack_count as f64)
+        } else {
+            price.divine_value
+        };
+
+        let valuable = total_ex >= min_exalted;
         let has_premium_roll = item.rarity == ItemRarity::Unique
             && (item.has_overroll || item.avg_roll_pct.unwrap_or(0) >= 85);
-        let action = if valuable {
+        let action = if is_currency {
+            if total_div >= 1.0 {
+                VerdictAction::Sell
+            } else {
+                VerdictAction::Keep
+            }
+        } else if valuable {
             VerdictAction::Sell
         } else if has_premium_roll {
             VerdictAction::Keep
         } else {
             VerdictAction::Trash
         };
-        let tier = if price.divine_value >= 5.0 {
+        let tier = if total_div >= 5.0 {
             "chase"
-        } else if price.divine_value >= 1.0 {
+        } else if total_div >= 1.0 {
             "high"
         } else if valuable || has_premium_roll {
             "mid"
@@ -1204,6 +1233,8 @@ fn deterministic_fallback(
             if ru {
                 if pct >= 85 {
                     format!(" Высокий ролл ({pct}%) — стоимость может быть выше минимальной.")
+                } else if pct >= 80 {
+                    format!(" Хороший ролл ({pct}%).")
                 } else if pct <= 30 {
                     format!(" Низкий ролл ({pct}%).")
                 } else {
@@ -1211,6 +1242,8 @@ fn deterministic_fallback(
                 }
             } else if pct >= 85 {
                 format!(" High roll ({pct}%) — may sell above median.")
+            } else if pct >= 80 {
+                format!(" Good roll ({pct}%).")
             } else if pct <= 30 {
                 format!(" Low roll ({pct}%).")
             } else {
@@ -1228,11 +1261,32 @@ fn deterministic_fallback(
             ""
         };
 
-        let summary = if ru {
+        let ex_str = if price.exalted_value < 1.0 {
+            format!("{:.2}", price.exalted_value)
+        } else {
+            format!("{:.1}", price.exalted_value)
+        };
+
+        let summary = if is_currency {
+            let stack_part = if stack_count > 1 {
+                if ru {
+                    format!(" (×{stack_count} = {:.1} экз)", total_ex)
+                } else {
+                    format!(" (×{stack_count} = {:.1} ex)", total_ex)
+                }
+            } else {
+                String::new()
+            };
+            if ru {
+                format!("Рынок ~{ex_str} экз/шт{stack_part}. Торгуется на Бирже валюты.")
+            } else {
+                format!("Market ~{ex_str} ex each{stack_part}. Tradeable on the Currency Exchange.")
+            }
+        } else if ru {
             if valuable {
                 format!(
-                    "Рынок ~{:.1} экз ({:.2} див) — выше порога {:.0} экз, стоит продавать.{roll_note}{overroll_note}",
-                    price.exalted_value, price.divine_value, min_exalted
+                    "Рынок ~{ex_str} экз ({:.2} див), выше порога {:.0} экз, стоит продавать.{roll_note}{overroll_note}",
+                    price.divine_value, min_exalted
                 )
             } else if has_premium_roll {
                 let reason = if item.has_overroll {
@@ -1241,19 +1295,18 @@ fn deterministic_fallback(
                     "высокий ролл"
                 };
                 format!(
-                    "Базовый минимум ~{:.1} экз, но {reason} — проверьте реальную цену через Trade по роллам.{roll_note}",
-                    price.exalted_value
+                    "Базовый минимум ~{ex_str} экз, но {reason}. Проверьте реальную цену через Trade по роллам.{roll_note}"
                 )
             } else {
                 format!(
-                    "Рынок ~{:.1} экз — ниже порога ({:.0} экз), продавать невыгодно.{roll_note}{overroll_note}",
-                    price.exalted_value, min_exalted
+                    "Рынок ~{ex_str} экз, ниже порога ({:.0} экз), продавать невыгодно.{roll_note}{overroll_note}",
+                    min_exalted
                 )
             }
         } else if valuable {
             format!(
-                "Market ~{:.1} ex ({:.2} div) — above your {:.0} ex threshold, worth selling.{roll_note}{overroll_note}",
-                price.exalted_value, price.divine_value, min_exalted
+                "Market ~{ex_str} ex ({:.2} div), above your {:.0} ex threshold, worth selling.{roll_note}{overroll_note}",
+                price.divine_value, min_exalted
             )
         } else if has_premium_roll {
             let reason = if item.has_overroll {
@@ -1262,13 +1315,12 @@ fn deterministic_fallback(
                 "high roll detected"
             };
             format!(
-                "Base floor ~{:.1} ex, but {reason} — check Trade with roll filters before vendoring.{roll_note}",
-                price.exalted_value
+                "Base floor ~{ex_str} ex, but {reason}. Check Trade with roll filters before vendoring.{roll_note}"
             )
         } else {
             format!(
-                "Market ~{:.1} ex — below your {:.0} ex threshold, safe to vendor/disenchant.{roll_note}{overroll_note}",
-                price.exalted_value, min_exalted
+                "Market ~{ex_str} ex, below your {:.0} ex threshold, safe to vendor/disenchant.{roll_note}{overroll_note}",
+                min_exalted
             )
         };
 
@@ -1285,7 +1337,9 @@ fn deterministic_fallback(
 
         return ItemVerdict {
             action,
-            action_label: if !valuable && has_premium_roll {
+            action_label: if is_currency {
+                Some(if ru { "ВАЛЮТА" } else { "CURRENCY" }.to_string())
+            } else if !valuable && has_premium_roll {
                 Some(if ru { "ПРОВЕРИТЬ" } else { "CHECK TRADE" }.to_string())
             } else {
                 None
@@ -1416,13 +1470,34 @@ fn deterministic_fallback(
         "vendor"
     };
 
+    let cls_low = item.item_class.to_lowercase();
+    let base_low = item.base_type.to_lowercase();
+    let is_waystone = cls_low.contains("waystone")
+        || cls_low.contains("путев")
+        || base_low.contains("waystone")
+        || base_low.contains("путев");
+    let has_danger_mod = report
+        .breakdown
+        .iter()
+        .any(|f| f.quality == crate::parser::scorer::RollQuality::Penalty);
+
+    let action_label = if is_waystone {
+        Some(
+            match action {
+                VerdictAction::Trash => if ru { "ОПАСНО" } else { "DANGER" },
+                VerdictAction::Sell => if ru { "БЕЖАТЬ" } else { "RUN" },
+                VerdictAction::Keep if has_danger_mod => if ru { "ОСТОРОЖНО" } else { "CAUTION" },
+                _ => if ru { "БЕЖАТЬ" } else { "RUN" },
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
+
     ItemVerdict {
         action,
-        action_label: if action == VerdictAction::Keep {
-            Some(if ru { "СЕБЕ" } else { "SELF-USE" }.to_string())
-        } else {
-            None
-        },
+        action_label,
         summary: if ru { report.summary_ru } else { report.summary_en },
         craft_advice: if ru { report.craft_ru } else { report.craft_en },
         key_mods: report.key_mods,
@@ -1569,5 +1644,30 @@ mod tests {
         assert_eq!(verdict.action, VerdictAction::Trash);
         assert!(verdict.craft_advice.is_none());
         assert!(verdict.summary.contains("ниже порога"));
+    }
+
+    #[test]
+    fn currency_stack_gets_neutral_currency_label_never_trash() {
+        let raw = "\
+Item Class: Stackable Currency
+Rarity: Currency
+Blacksmith's Whetstone
+--------
+Stack Size: 22/20";
+        let item = parse_item(raw).expect("valid currency");
+        let price = CachedPrice {
+            item_name: "Blacksmith's Whetstone".to_string(),
+            category: "Currency".to_string(),
+            exalted_value: 1.84,
+            divine_value: 0.007,
+            chaos_value: None,
+            source: "poe.ninja".to_string(),
+            updated_at: 0,
+        };
+        let v = deterministic_fallback(&item, Some(&price), 2.0, "en");
+        assert_ne!(v.action, VerdictAction::Trash);
+        assert_eq!(v.action_label.as_deref(), Some("CURRENCY"));
+        assert!(v.summary.contains("×22"));
+        assert!(!v.summary.contains("vendor"));
     }
 }

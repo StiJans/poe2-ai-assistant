@@ -350,6 +350,10 @@ pub(crate) fn evaluate_mod_roll(
     {
         let (top_t, good_t) = if slot.is_jewel {
             (14.0, 9.0)
+        } else if slot.is_two_hand_attack {
+            (95.0, 60.0)
+        } else if slot.is_weapon {
+            (75.0, 48.0)
         } else if slot.is_caster {
             (65.0, 38.0)
         } else {
@@ -361,13 +365,45 @@ pub(crate) fn evaluate_mod_roll(
         } else if val >= good_t {
             out.points = 13;
             out.quality = RollQuality::Good;
-        } else if val >= 4.0 {
+        } else if val >= (if slot.is_weapon { 30.0 } else { 4.0 }) {
             out.points = 7;
             out.quality = RollQuality::Mid;
+        } else if slot.is_weapon {
+            out.points = 0;
+            out.quality = RollQuality::Weak;
         }
     }
-    // 11b. Block chance / Mana Regeneration / Armour applies to Elemental Damage (PoE 2 defence stat)
-    else if (lower.contains("armour") && lower.contains("elemental damage"))
+    // 11b. Block chance / Mana Regeneration / Armour applies to Elemental Damage / Deflection / Cooldown / Projectile Speed
+    else if (lower.contains("projectile speed") || lower.contains("скорости снарядов"))
+        && (slot.is_quiver || slot.is_weapon)
+    {
+        if val >= 32.0 {
+            out.points = 16;
+            out.quality = RollQuality::Top;
+        } else if val >= 22.0 {
+            out.points = 12;
+            out.quality = RollQuality::Good;
+        } else if val >= 12.0 {
+            out.points = 6;
+            out.quality = RollQuality::Mid;
+        }
+    } else if lower.contains("deflection rating") || lower.contains("рейтинг отражения") {
+        if val >= 18.0 {
+            out.points = 10;
+            out.quality = RollQuality::Good;
+        } else if val >= 10.0 {
+            out.points = 5;
+            out.quality = RollQuality::Mid;
+        }
+    } else if lower.contains("cooldown recovery") || lower.contains("восстановления перезарядки") {
+        if val >= 20.0 {
+            out.points = 12;
+            out.quality = RollQuality::Good;
+        } else if val >= 12.0 {
+            out.points = 6;
+            out.quality = RollQuality::Mid;
+        }
+    } else if (lower.contains("armour") && lower.contains("elemental damage"))
         || (lower.contains("брони") && lower.contains("урону от стихий"))
     {
         if val >= 28.0 {
@@ -409,9 +445,10 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // 12. Energy Shield (avoid double-counting local ES rolls if total ES was already scored on armour)
+    // 12. Energy Shield (on armour pieces local ES rolls are already reflected in total ES)
     else if lower.contains("energy shield") || lower.contains("энергетического щита") {
-        if base_es_scored && slot.is_armour_slot {
+        let _ = base_es_scored;
+        if slot.is_armour_slot {
             out.points = 0;
             out.quality = RollQuality::Mid;
         } else {
@@ -507,30 +544,127 @@ pub(crate) fn parse_roll_range_bounds(range: Option<&str>) -> (Option<f64>, Opti
     }
 }
 
-/// Computes `(cross_tier_roll_pct, known_min, known_t1_max)` for a single mod row.
+#[derive(Debug, Default)]
+pub(crate) struct RollBarMeta {
+    pub roll_pct: Option<u8>,
+    pub min_value: Option<f64>,
+    pub max_value: Option<f64>,
+    pub tier_bands: Vec<super::TierBand>,
+    pub is_avg_bounds: bool,
+}
+
+fn build_tier_bands(
+    raw: &[crate::parser::poe2db::Poe2DbTier],
+    eff_min: f64,
+    eff_cap: f64,
+) -> Vec<super::TierBand> {
+    if raw.len() < 2 || eff_cap <= eff_min {
+        return Vec::new();
+    }
+    let span = (eff_cap - eff_min).max(1.0);
+    let n = raw.len();
+    let mut boundaries = Vec::with_capacity(n + 1);
+    boundaries.push(0u8);
+    for i in 1..n {
+        let prev = raw[i - 1];
+        let cur = raw[i];
+        let mid = if cur.lo >= prev.hi {
+            (prev.hi + cur.lo) / 2.0
+        } else {
+            cur.lo
+        };
+        let pct = (((mid - eff_min) / span) * 100.0).round().clamp(1.0, 99.0) as u8;
+        let clamped = pct.max(*boundaries.last().unwrap_or(&0));
+        boundaries.push(clamped);
+    }
+    boundaries.push(100u8);
+
+    raw.iter()
+        .enumerate()
+        .map(|(i, t)| super::TierBand {
+            tier: (n - i).min(255) as u8,
+            start_pct: boundaries[i],
+            end_pct: boundaries[i + 1],
+            lo: t.lo,
+            hi: t.hi,
+            ilvl: t.ilvl,
+        })
+        .collect()
+}
+
+/// Computes roll-bar position, global min/max bounds, and subtle `poe2db` tier cuts for a mod row.
 /// Shows where the rolled value sits across the full game range (lowest tier -> T1 ceiling)
-/// on this slot, e.g. +32% Cold Res in `6–45` -> `(Some(67), Some(6.0), Some(45.0))`.
+/// on this slot, e.g. +32% Cold Res in `6–45` -> `roll_pct: 67, min: 6, max: 45`.
+/// For dual-value flat damage (`Adds X to Y`), computes average damage against `poe2db` average bounds.
 /// On Jewels (all mods are single-tier T1), uses the exact `(min-max)` roll range directly.
-/// For mods without a fixed table range, falls back to a smooth tier-based estimate.
-pub(crate) fn estimate_mod_roll_bar(
-    m: &ItemMod,
-    slot: &SlotContext,
-) -> (Option<u8>, Option<f64>, Option<f64>) {
+pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarMeta {
     // Jewels have single-tier mods in PoE 2: the Ctrl+Alt+C `(min-max)` range IS the full range.
     if slot.is_jewel {
         let (lo, hi) = parse_roll_range_bounds(m.roll_range.as_deref());
         if m.roll_pct.is_some() || (lo.is_some() && hi.is_some()) {
-            return (m.roll_pct, lo, hi);
+            return RollBarMeta {
+                roll_pct: m.roll_pct,
+                min_value: lo,
+                max_value: hi,
+                ..Default::default()
+            };
         }
-        return (None, None, None);
+        return RollBarMeta::default();
     }
     let lower = m.text.to_lowercase();
     let is_thorns = lower.contains("thorns") || lower.contains("шипами");
-    let val = if is_thorns && m.values.len() >= 2 {
-        m.values[1]
+    let single_val = if is_thorns && m.values.len() >= 2 {
+        (m.values[0] + m.values[1]) / 2.0
     } else {
         m.values.first().copied().unwrap_or(0.0)
     };
+
+    // Prefer embedded poe2db.tw per-slot bounds; fall back to hand-tuned ranges below.
+    if let Some(slot_key) = slot.poe2db_slot {
+        if let Some(info) = crate::parser::poe2db::lookup_mod(slot_key, &m.text, m.is_hybrid) {
+            let val = if info.is_dual && m.values.len() >= 2 {
+                (m.values[0] + m.values[1]) / 2.0
+            } else {
+                single_val
+            };
+            if let (Some(min_v), Some(cap)) = (info.min, info.max) {
+                if val > 0.0 && cap > min_v {
+                    let eff_min = min_v.min(val);
+                    let eff_cap = cap.max(val);
+                    let span = (eff_cap - eff_min).max(1.0);
+                    let mut pct =
+                        (((val - eff_min) / span) * 100.0).round().clamp(5.0, 100.0) as u8;
+                    if m.tier == Some(1) && info.tiers > 1 {
+                        let within = m.roll_pct.unwrap_or(50) as u16;
+                        let t1_floor = (88 + (within * 12) / 100).min(100) as u8;
+                        pct = pct.max(t1_floor);
+                    }
+                    return RollBarMeta {
+                        roll_pct: Some(pct),
+                        min_value: Some(eff_min),
+                        max_value: Some(eff_cap),
+                        tier_bands: build_tier_bands(info.tier_bands, eff_min, eff_cap),
+                        is_avg_bounds: info.is_dual,
+                    };
+                }
+            } else if info.tiers >= 1 && m.tier.is_some() {
+                let t = m.tier.unwrap_or(1) as u32;
+                let total = info.tiers.max(t);
+                let within = m.roll_pct.unwrap_or(50) as f64 / 100.0;
+                let band_hi = 100.0 * (total - t + 1) as f64 / total as f64;
+                let band_lo = 100.0 * (total - t) as f64 / total as f64;
+                let pct = (band_lo + (band_hi - band_lo) * within)
+                    .round()
+                    .clamp(4.0, 100.0) as u8;
+                return RollBarMeta {
+                    roll_pct: Some(pct),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    let val = single_val;
 
     let known_bounds: Option<(f64, f64)> = if (lower.contains("level of all") && lower.contains("skill"))
         || (lower.contains("уровн")
@@ -678,17 +812,28 @@ pub(crate) fn estimate_mod_roll_bar(
             (10.0, 45.0)
         })
     } else if lower.contains("accuracy") || lower.contains("меткости") {
-        Some((20.0, if slot.is_weapon { 600.0 } else { 350.0 }))
+        // Hybrid Light Radius + Accuracy rolls have low values at T1-T3; avoid comparing them against the 600 pure-suffix cap.
+        if m.tier.is_some_and(|t| t <= 3) && val < 100.0 {
+            None
+        } else {
+            Some((20.0, if slot.is_weapon { 600.0 } else { 350.0 }))
+        }
     } else if lower.contains("stun threshold") || lower.contains("порогу оглушения") {
         Some((7.0, 240.0))
     } else if lower.contains("thorns") || lower.contains("шипами") {
         Some((4.0, 92.0))
     } else if lower.contains("mana regeneration") || lower.contains("регенерации маны") {
         Some((10.0, 70.0))
-    } else if (lower.contains("regenerate") && lower.contains("life"))
+    } else if (lower.contains("regenerat") && lower.contains("life"))
         || (lower.contains("регенерация") && lower.contains("здоровья"))
     {
         Some((2.0, 45.0))
+    } else if lower.contains("projectile speed") || lower.contains("скорости снарядов") {
+        Some((10.0, 45.0))
+    } else if lower.contains("deflection rating") || lower.contains("рейтинг отражения") {
+        Some((6.0, 25.0))
+    } else if lower.contains("cooldown recovery") || lower.contains("восстановления перезарядки") {
+        Some((10.0, 35.0))
     } else if lower.contains("leeches") || lower.contains("похищается") {
         Some((3.0, 9.0))
     } else if lower.contains("life on kill")
@@ -765,7 +910,12 @@ pub(crate) fn estimate_mod_roll_bar(
                 let t1_floor = (88 + (within * 12) / 100).min(100) as u8;
                 pct = pct.max(t1_floor);
             }
-            return (Some(pct), Some(eff_min), Some(eff_cap));
+            return RollBarMeta {
+                roll_pct: Some(pct),
+                min_value: Some(eff_min),
+                max_value: Some(eff_cap),
+                ..Default::default()
+            };
         }
     }
 
@@ -784,8 +934,11 @@ pub(crate) fn estimate_mod_roll_bar(
         };
         let within = m.roll_pct.unwrap_or(50) as u16;
         let pct = (lo + ((hi - lo) * within) / 100).clamp(4, 100) as u8;
-        return (Some(pct), None, None);
+        return RollBarMeta {
+            roll_pct: Some(pct),
+            ..Default::default()
+        };
     }
 
-    (None, None, None)
+    RollBarMeta::default()
 }

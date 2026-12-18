@@ -6,9 +6,14 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const USER_AGENT: &str = "PoE2-AI-Assistant/0.1.0 (https://github.com/poe2-ai-assistant)";
+const USER_AGENT: &str = concat!(
+    "PoE2-AI-Assistant/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/StiJans/poe2-ai-assistant)"
+);
 const CACHE_TTL_SECONDS: i64 = 1800; // 30 minutes
 
 const POE_NINJA_EXCHANGE_CATEGORIES: &[&str] = &[
@@ -26,6 +31,7 @@ const POE_NINJA_EXCHANGE_CATEGORIES: &[&str] = &[
 
 pub struct MarketService {
     http: Client,
+    sync_in_flight: AtomicBool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,7 +87,10 @@ impl MarketService {
             .gzip(true)
             .build()
             .expect("failed to build reqwest client");
-        Self { http }
+        Self {
+            http,
+            sync_in_flight: AtomicBool::new(false),
+        }
     }
 
     /// Fetches active PoE 2 economy leagues from poe.ninja index-state.
@@ -131,8 +140,19 @@ impl MarketService {
             }
         }
 
-        // Sync live prices from poe.ninja PoE 2 economy endpoints
-        self.sync_poe_ninja(storage, league).await
+        if !force
+            && self
+                .sync_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            if let Some(meta) = storage.market_meta(league) {
+                return Ok(meta);
+            }
+        }
+        let res = self.sync_poe_ninja(storage, league).await;
+        self.sync_in_flight.store(false, Ordering::SeqCst);
+        res
     }
 
     async fn sync_poe_ninja(

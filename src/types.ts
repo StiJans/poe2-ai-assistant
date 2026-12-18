@@ -181,6 +181,15 @@ export interface CachedPrice {
 
 export type RollQuality = "top" | "good" | "mid" | "weak" | "penalty";
 
+export interface TierBand {
+  tier: number;
+  start_pct: number;
+  end_pct: number;
+  lo: number;
+  hi: number;
+  ilvl: number;
+}
+
 export interface ScoreFactor {
   label: string;
   points: number;
@@ -189,6 +198,8 @@ export interface ScoreFactor {
   roll_pct?: number | null;
   min_value?: number | null;
   max_value?: number | null;
+  tier_bands?: TierBand[];
+  is_avg_bounds?: boolean;
 }
 
 export interface ItemVerdict {

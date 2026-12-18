@@ -9,8 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const TRADE_USER_AGENT: &str =
-    "PoE2-AI-Assistant/0.1.1 (https://github.com/StiJans/poe2-ai-assistant)";
+const TRADE_USER_AGENT: &str = concat!(
+    "PoE2-AI-Assistant/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/StiJans/poe2-ai-assistant)"
+);
 const STATS_CACHE_TTL: i64 = 86_400; // 24 hours
 const TRADE_QUERY_CACHE_TTL: Duration = Duration::from_secs(180);
 
@@ -830,6 +833,8 @@ fn is_local_weapon_damage_mod(text: &str) -> bool {
         || low.contains("увеличение физического урона")
         || low.contains("critical hit chance")
         || low.contains("шанса критического")
+        || low.contains("attack speed")
+        || low.contains("скорости атаки")
 }
 
 /// Maps EN & RU PoE 2 item classes to official `type_filters.filters.category` option IDs.
@@ -837,6 +842,8 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
     let low = item_class.trim().to_lowercase();
     if low.contains("talisman") || low.contains("талисман") {
         Some("weapon.talisman")
+    } else if low.contains("trap") || low.contains("ловуш") {
+        Some("weapon.trap")
     } else if low.contains("crossbow") || low.contains("арбалет") {
         Some("weapon.crossbow")
     } else if low.contains("bow") || low.contains("лук") {

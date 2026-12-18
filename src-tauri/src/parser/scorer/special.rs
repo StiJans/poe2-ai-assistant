@@ -50,6 +50,8 @@ pub(crate) fn score_flask_or_charm(item: &ParsedItem) -> LocalScoreReport {
             roll_pct: m.roll_pct,
             min_value,
             max_value,
+            tier_bands: Vec::new(),
+            is_avg_bounds: false,
         });
     }
 
@@ -79,7 +81,7 @@ pub(crate) fn score_flask_or_charm(item: &ParsedItem) -> LocalScoreReport {
         (
             "trash",
             format!("Grade {grade} ({final_score}/100): weak flask/charm rolls."),
-            format!("Грейд {grade} ({final_score}/100): слабые моды — подходит для замены/переролла."),
+            format!("Ранг {grade} ({final_score}/100): слабые моды, подходит для замены или переролла."),
         )
     };
 
@@ -156,6 +158,8 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
             roll_pct: m.roll_pct,
             min_value,
             max_value,
+            tier_bands: Vec::new(),
+            is_avg_bounds: false,
         });
     }
 
@@ -167,7 +171,7 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
         (
             "sell",
             format!("Grade {grade} ({final_score}/100): high-demand Sekhema Relic (Honour/Boss/Merchant rolls)."),
-            format!("Грейд {grade} ({final_score}/100): сильная реликвия Испытания Сехем — стоит оставить или продать."),
+            format!("Ранг {grade} ({final_score}/100): сильная реликвия Испытания Сехем, стоит оставить или продать."),
         )
     } else if final_score >= 48 {
         (
@@ -178,8 +182,8 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
     } else {
         (
             "trash",
-            format!("Grade {grade} ({final_score}/100): low-impact Relic rolls — reforge 3-to-1."),
-            format!("Грейд {grade} ({final_score}/100): слабые моды реликвии — подходит для перековки 3-в-1."),
+            format!("Grade {grade} ({final_score}/100): low-impact Relic rolls, reforge 3-to-1."),
+            format!("Ранг {grade} ({final_score}/100): слабые моды реликвии, подходит для перековки 3-в-1."),
         )
     };
 
@@ -250,6 +254,8 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
             roll_pct: m.roll_pct,
             min_value,
             max_value,
+            tier_bands: Vec::new(),
+            is_avg_bounds: false,
         });
     }
 
@@ -261,7 +267,7 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
         (
             "sell",
             format!("Grade {grade} ({final_score}/100): strong Precursor Tablet (Quant/Rarity/Pack Size)."),
-            format!("Грейд {grade} ({final_score}/100): сильная скрижаль предтеч — выгодна для сочного фарма или продажи."),
+            format!("Ранг {grade} ({final_score}/100): сильная скрижаль предтеч, выгодна для фарма или продажи."),
         )
     } else if final_score >= 48 {
         (
@@ -272,8 +278,8 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
     } else {
         (
             "trash",
-            format!("Grade {grade} ({final_score}/100): low-value Tablet rolls — reforge 3-to-1."),
-            format!("Грейд {grade} ({final_score}/100): слабые моды скрижали — подходит для перековки 3-в-1."),
+            format!("Grade {grade} ({final_score}/100): low-value Tablet rolls, reforge 3-to-1."),
+            format!("Ранг {grade} ({final_score}/100): слабые моды скрижали, подходит для перековки 3-в-1."),
         )
     };
 
@@ -291,12 +297,63 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
     }
 }
 
-/// Evaluates Waystones by balancing drop bonuses against dangerous modifiers.
+/// Extracts a signed/unsigned integer from a Waystone header line like `Item Rarity: +25% (augmented)`.
+fn extract_header_number(line: &str) -> Option<i32> {
+    let after_colon = line.split(':').nth(1)?;
+    let mut digits = String::new();
+    for ch in after_colon.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    digits.parse::<i32>().ok()
+}
+
+/// Evaluates Waystones by balancing header loot bonuses (Rarity/Pack/Maps/Revives) against rippy mods.
 pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
-    let mut raw_score: i32 = 62;
+    let mut raw_score: i32 = 60;
     let mut breakdown: Vec<ScoreFactor> = Vec::new();
     let mut highlights: Vec<String> = Vec::new();
     let mut danger_count: u8 = 0;
+
+    // 1. Parse header juice metrics from raw clipboard text (PoE 2 puts Rarity/Pack/Maps/Revives above mods)
+    for line in item.raw_text.lines() {
+        let low = line.to_lowercase();
+        if low.starts_with("item rarity:") || low.starts_with("редкость предметов:") {
+            if let Some(v) = extract_header_number(line) {
+                if v > 0 {
+                    highlights.push(format!("Rarity +{v}%"));
+                    raw_score += if v >= 80 { 14 } else if v >= 35 { 8 } else { 4 };
+                }
+            }
+        } else if low.starts_with("pack size:") || low.starts_with("размер групп:") {
+            if let Some(v) = extract_header_number(line) {
+                if v > 0 {
+                    highlights.push(format!("Pack +{v}%"));
+                    raw_score += if v >= 20 { 10 } else if v >= 7 { 5 } else { 2 };
+                }
+            }
+        } else if low.starts_with("waystone drop chance:")
+            || low.starts_with("шанс выпадения путевых")
+        {
+            if let Some(v) = extract_header_number(line) {
+                if v > 0 {
+                    highlights.push(format!("Maps +{v}%"));
+                    raw_score += if v >= 150 { 12 } else if v >= 60 { 6 } else { 3 };
+                }
+            }
+        } else if low.starts_with("revives available:") || low.starts_with("доступно возрождений:")
+        {
+            if let Some(v) = extract_header_number(line) {
+                highlights.push(format!("Revives {v}"));
+                if v == 0 {
+                    raw_score -= 10;
+                }
+            }
+        }
+    }
 
     for m in &item.mods {
         let low = m.text.to_lowercase();
@@ -330,16 +387,29 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
         } else if (low.contains("critical") && (low.contains("monster") || low.contains("монстр")))
             || low.contains("temporal chains")
             || low.contains("путы времени")
+            || low.contains("burning ground")
+            || low.contains("горящая земля")
+            || low.contains("chilled ground")
+            || low.contains("охлаждённая земля")
+            || low.contains("shocked ground")
+            || low.contains("наэлектризованная земля")
         {
             danger_count += 1;
             (-14, RollQuality::Penalty)
+        } else if low.contains("reduced flask charges")
+            || low.contains("less cooldown recovery")
+            || low.contains("меньше скорости восстановления перезарядки")
+            || low.contains("уменьшение получаемых зарядов флаконов")
+            || (low.contains("extra maximum energy shield") && low.contains("monster"))
+        {
+            (-3, RollQuality::Mid)
         } else if low.contains("waystone drop") || low.contains("выпадения путевых") {
             let p = if val >= 150.0 { 18 } else { 11 };
-            highlights.push(format!("+{val:.0}% Waystones"));
+            highlights.push(format!("Maps +{val:.0}%"));
             (p, if p >= 16 { RollQuality::Top } else { RollQuality::Good })
         } else if low.contains("rarity of items") || low.contains("редкости найденных") {
             let p = if val >= 50.0 { 16 } else { 10 };
-            highlights.push(format!("+{val:.0}% Rarity"));
+            highlights.push(format!("Rarity +{val:.0}%"));
             (p, if p >= 15 { RollQuality::Top } else { RollQuality::Good })
         } else if low.contains("quantity of items")
             || low.contains("количества найденных")
@@ -354,7 +424,8 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
         };
 
         raw_score += pts as i32;
-        breakdown.push(ScoreFactor::plain(m.text.clone(), pts, quality, m.tier));
+        // Every Waystone mod is always Tier 1 in PoE 2 — omit noisy `T1` badges.
+        breakdown.push(ScoreFactor::plain(m.text.clone(), pts, quality, None));
     }
 
     breakdown.sort_by(|a, b| {
@@ -376,20 +447,26 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
     let (action, summary_en, summary_ru) = if danger_count >= 2 || final_score < 42 {
         (
             "trash",
-            format!("Rippy Waystone ({danger_count} dangerous mods) — high death risk, skip or reroll."),
-            format!("Опасный путевой камень (опасных модов: {danger_count}) — высокий риск, рекомендуется пропустить."),
+            format!("Rippy Waystone ({danger_count} dangerous mods): high death risk, skip or reforge."),
+            format!("Опасная карта (опасных модов: {danger_count}): высокий риск смерти, лучше пропустить."),
         )
-    } else if final_score >= 70 {
+    } else if danger_count == 1 {
         (
             "keep",
-            "Safe & juicy Waystone — great reward mods with manageable danger.".to_string(),
-            "Безопасный путевой камень с хорошими бонусами добычи.".to_string(),
+            "Runnable with caution (1 dangerous mod): check the red mod before entering.".to_string(),
+            "Осторожно (1 опасный мод): проверь красную строку перед запуском.".to_string(),
+        )
+    } else if final_score >= 72 {
+        (
+            "sell",
+            "Safe & juicy Waystone: no rippy mods, great loot bonuses.".to_string(),
+            "Безопасная и сочная карта: опасных модов нет, хорошие бонусы лута.".to_string(),
         )
     } else {
         (
             "keep",
-            format!("Runnable Waystone ({danger_count} warning mod) — check red lines before running."),
-            format!("Умеренный риск (опасных модов: {danger_count}) — обратите внимание на выделенные моды."),
+            "Safe Waystone: no rippy mods, good to run.".to_string(),
+            "Безопасная карта: опасных модов нет, можно спокойно бежать.".to_string(),
         )
     };
 
