@@ -188,44 +188,15 @@ async fn run_item_evaluation(
         },
     };
 
-    let mut market_price = state
+    let market_price = state
         .market
         .lookup_item(&state.storage, &settings.league, &item)
         .filter(|p| {
-            p.source == "poe.ninja" || (chrono::Utc::now().timestamp() - p.updated_at) < 1800
+            p.source == "poe.ninja"
+                || p.source.starts_with("poe2scout")
+                || (chrono::Utc::now().timestamp() - p.updated_at) < 1800
         });
     let div_rate = meta.as_ref().map(|m| m.divine_to_exalted);
-
-    // Auto live Trade API price lookup + 30-min SQLite cache for Uniques/Currencies/Trial Keys
-    // not present in poe.ninja. Skip immediately if GGG rate-limit cooldown is active so overlay never hangs!
-    if market_price.is_none()
-        && !item.unidentified
-        && matches!(item.rarity, parser::ItemRarity::Unique | parser::ItemRarity::Currency)
-        && state.trade.active_cooldown_secs().is_none()
-    {
-        let eff_div_rate = div_rate.unwrap_or(150.0).max(1.0);
-        if let Ok(est) = state
-            .trade
-            .search_similar(&state.storage, &settings.league, &item, &[], 15, eff_div_rate)
-            .await
-        {
-            if est.sample_count > 0 && est.median_exalted > 0.0 {
-                let cached = CachedPrice {
-                    item_name: item.name.clone(),
-                    category: format!("{:?}", item.rarity),
-                    exalted_value: est.median_exalted,
-                    divine_value: ((est.median_exalted / eff_div_rate) * 10000.0).round() / 10000.0,
-                    chaos_value: None,
-                    source: format!("trade ({} lots)", est.total_matches),
-                    updated_at: chrono::Utc::now().timestamp(),
-                };
-                let _ = state
-                    .storage
-                    .upsert_single_price(&settings.league, &item.name, &cached);
-                market_price = Some(cached);
-            }
-        }
-    }
 
     let api_key = load_api_key();
     let lang = resolve_response_lang(&settings, Some(item.locale));
@@ -286,9 +257,12 @@ async fn run_item_evaluation(
                 }),
             );
         }
-        // Unmapped item_class
+        // Unmapped item_class (skip Currency/Quest/Gem — currencies are priced by exact name, not category)
         if !item.item_class.is_empty()
-            && !matches!(item.rarity, parser::ItemRarity::Quest | parser::ItemRarity::Gem)
+            && !matches!(
+                item.rarity,
+                parser::ItemRarity::Quest | parser::ItemRarity::Gem | parser::ItemRarity::Currency
+            )
             && item_class_to_trade2_category(&item.item_class).is_none()
         {
             send_anomaly_async(
@@ -908,18 +882,22 @@ async fn search_trade_similar(
     if settings.send_anomaly_reports {
         if let Ok(est) = &res {
             let app_ver = env!("CARGO_PKG_VERSION").to_string();
-            // Selected mods missing from the Trade API stat index
+            // Selected mods missing from the Trade API stat index (skip local weapon mods & unique prose lines)
             let unmatched: Vec<&String> = selected_mods
                 .iter()
                 .filter(|m| {
+                    let low = m.to_lowercase();
                     !est.matched_mods.contains(*m)
+                        && !(item.rarity == parser::ItemRarity::Unique && m.len() > 80)
                         && !(item.weapon_stats.is_some()
-                            && (m.to_lowercase().contains("добавляет ")
-                                || m.to_lowercase().contains("adds ")
-                                || m.to_lowercase().contains("физического урона")
-                                || m.to_lowercase().contains("physical damage")
-                                || m.to_lowercase().contains("шанса критического")
-                                || m.to_lowercase().contains("critical hit chance")))
+                            && (low.contains("добавляет ")
+                                || low.contains("adds ")
+                                || low.contains("физического урона")
+                                || low.contains("physical damage")
+                                || low.contains("шанса критического")
+                                || low.contains("critical hit chance")
+                                || low.contains("скорости атаки")
+                                || low.contains("attack speed")))
                 })
                 .collect();
             if !unmatched.is_empty() {

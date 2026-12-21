@@ -229,9 +229,10 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
     let mut explicit_section_consumed = false;
 
     for section in sections.iter().skip(1) {
-        // Detect Unidentified flag even if grouped with other lines
+        // Detect Unidentified flag even if grouped with other lines or tiered (`Unidentified (Tier 2)`).
         if section.iter().any(|l| {
-            l.eq_ignore_ascii_case("unidentified") || l.to_lowercase().starts_with("неопознан")
+            let low = l.to_lowercase();
+            low.starts_with("unidentified") || low.starts_with("неопознан")
         }) {
             item.unidentified = true;
             if section.len() == 1 {
@@ -252,7 +253,7 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
             }
             if line.eq_ignore_ascii_case(spec.unidentified_label)
                 || line.to_lowercase().starts_with("неопознан")
-                || line.eq_ignore_ascii_case("unidentified")
+                || line.to_lowercase().starts_with("unidentified")
             {
                 item.unidentified = true;
                 continue;
@@ -1201,8 +1202,8 @@ Item Level: 82
 
         let score = scorer::score_rare_item(&item);
         assert!(
-            (35..=55).contains(&score.score),
-            "expected honest C/B score without weapon DPS double-counting, got {}",
+            score.score <= 30,
+            "expected honest D/trash score for 197 tDPS 2H Talisman at ilvl 65, got {}",
             score.score
         );
     }

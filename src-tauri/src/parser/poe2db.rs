@@ -209,7 +209,7 @@ pub fn item_class_to_slot(item_class: &str) -> Option<&'static str> {
         Some("belt")
     } else if c.contains("quiver") || c.contains("колчан") {
         Some("quiver")
-    } else if c.contains("crossbow") || c.contains("арбалет") {
+    } else if c.contains("crossbow") || c.contains("арбалет") || c.contains("самострел") {
         Some("crossbow")
     } else if c.contains("bow") || c.contains("лук") {
         Some("bow")

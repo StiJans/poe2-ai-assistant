@@ -371,8 +371,9 @@ impl AiClient {
             4. Attack weapons at ilvl 65+ with low DPS (<150 tDPS 1H / <260 tDPS 2H) and weak stats are `trash` — never `sell` or `craft`.\n\
             5. Action rules (anchor on `Local Heuristic Baseline`, `Verified Market Price`, and `Live Trade Estimate`): `sell` = strong tradeable endgame item (Grade A/S at ilvl 65+, or verified/trade price >= min threshold); `keep` = usable self-use/leveling gear (Grade B or low ilvl) not worth trading; `craft` = clean ilvl 65+ rare/magic base with strong rolls AND open slots worth an Exalt/Omen; `trash` = weak rolls/base or cheap commodity. Never mark Grade A/S (score >= 65) as `trash` without a fatal flaw. NEVER output `craft` for Unique or Corrupted items; set `craft_advice` to `null` for `trash`, Unique, Corrupted, or full 0P/0S items.\n\
             6. HARD MARKET RULE: If `Verified Market Price` or `Live Trade Estimate` is present and BELOW {:.1} Exalted (with no Vaal overroll), NEVER output `sell` — output `trash` (or `keep` only if useful for leveling). If NO market/trade price is provided, NEVER mention the sell threshold in `summary`.\n\
-            7. Write 1-2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in `summary` matching your `action`: for `trash`, state clearly what is weak or missing (never praise a trash item as 'good'); for `sell`/`keep`/`craft`, cite the 2-3 key mods/synergy. NEVER repeat item name/grade or write vague stubs. Keep `craft_advice` short and complete. {lang_instruction}\n\
-            8. Output ONLY raw JSON (no markdown fences):\n\
+            7. WAYSTONES (Maps): When Class is Waystones / Путевые камни, evaluate map danger vs loot juice (Rarity/Pack/Maps/Revives), NOT gear prefixes/suffixes or crafting. Use `keep` for runnable maps, `sell` only for high-tier juiced T15+ maps, and `trash` for rippy/dangerous maps (e.g. -max res, less recovery, pen, stacked extra damage). Set `craft_advice` to `null`.\n\
+            8. Write 1-2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in `summary` matching your `action`: for `trash`, state clearly what is weak or missing (never praise a trash item as 'good'); for `sell`/`keep`/`craft`, cite the 2-3 key mods/synergy. NEVER repeat item name/grade or write vague stubs. Keep `craft_advice` short and complete. {lang_instruction}\n\
+            9. Output ONLY raw JSON (no markdown fences):\n\
             {{\"action\":\"trash\"|\"sell\"|\"craft\"|\"keep\",\"summary\":\"...\",\"craft_advice\":null|\"...\",\"key_mods\":[\"...\"],\"estimated_tier\":\"vendor\"|\"low\"|\"mid\"|\"high\"|\"chase\"}}",
             settings.min_value_exalted
         );
@@ -874,11 +875,11 @@ fn apply_ai_guardrails(
             verdict.action = VerdictAction::Trash;
             verdict.summary = if ru {
                 format!(
-                    "Рынок ~{p:.1} экз — ниже порога ({min_exalted:.0} экз), продавать невыгодно."
+                    "Рынок ~{p:.1} экз, ниже порога ({min_exalted:.0} экз), продавать невыгодно."
                 )
             } else {
                 format!(
-                    "Market ~{p:.1} ex — below your sell threshold ({min_exalted:.0} ex), not worth listing."
+                    "Market ~{p:.1} ex, below your sell threshold ({min_exalted:.0} ex), not worth listing."
                 )
             };
         } else {
@@ -1057,11 +1058,11 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
             action_label: Some(if ru { "БАЗА" } else { "CHANCE BASE" }.to_string()),
             summary: if ru {
                 format!(
-                    "Ценная база под Сферу удачи ({target_ru}) — имеет спрос на рынке."
+                    "Ценная база под Сферу удачи ({target_ru}): имеет спрос на рынке."
                 )
             } else {
                 format!(
-                    "Valuable white Chance Orb base ({target_en}) — do NOT vendor! Sell in bulk or Chance Orb."
+                    "Valuable white Chance Orb base ({target_en}): do NOT vendor, sell in bulk or Chance Orb."
                 )
             },
             craft_advice: Some(if ru {
@@ -1087,11 +1088,11 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
             action_label: Some(if ru { "БАЗА" } else { "CRAFT BASE" }.to_string()),
             summary: if ru {
                 format!(
-                    "Высокоуровневая база (ilvl {ilvl}) — доступен пул модификаторов 1-го тира."
+                    "Высокоуровневая база (ilvl {ilvl}): доступен пул модификаторов 1-го тира."
                 )
             } else {
                 format!(
-                    "High-ilvl white crafting base (ilvl {ilvl}) — unlocks T1 mod pool for Transmute/Aug or Essence craft."
+                    "High-ilvl white crafting base (ilvl {ilvl}): unlocks T1 mod pool for Transmute/Aug or Essence craft."
                 )
             },
             craft_advice: None,
@@ -1113,12 +1114,12 @@ fn quest_item_verdict(item: &ParsedItem, lang: &str) -> ItemVerdict {
     let ru = lang == "ru";
     let summary = if ru {
         format!(
-            "Квестовый предмет ({}) — не подлежит торговле.",
+            "Квестовый предмет ({}): не подлежит торговле.",
             item.name
         )
     } else {
         format!(
-            "Quest item ({}) — untradeable. Use or turn it in for character progression.",
+            "Quest item ({}): untradeable. Use or turn it in for character progression.",
             item.name
         )
     };
@@ -1149,20 +1150,20 @@ fn unidentified_verdict(item: &ParsedItem, lang: &str) -> ItemVerdict {
     let summary = if item.rarity == ItemRarity::Unique {
         if ru {
             format!(
-                "Неопознанный уникальный предмет{ilvl_note} — требуется опознание для оценки цены."
+                "Неопознанный уникальный предмет{ilvl_note}: требуется опознание для оценки цены."
             )
         } else {
             format!(
-                "Unidentified Unique{ilvl_note} — identify it first (Scroll of Wisdom / Hooded One) to reveal its name and price."
+                "Unidentified Unique{ilvl_note}: identify it first (Scroll of Wisdom / Hooded One) to reveal its name and price."
             )
         }
     } else if ru {
         format!(
-            "Неопознанный предмет{ilvl_note} — требуется опознание для оценки модификаторов."
+            "Неопознанный предмет{ilvl_note}: требуется опознание для оценки модификаторов."
         )
     } else {
         format!(
-            "Unidentified item{ilvl_note} — identify it first to evaluate its mods and Score."
+            "Unidentified item{ilvl_note}: identify it first to evaluate its mods and Score."
         )
     };
 
@@ -1204,9 +1205,52 @@ fn deterministic_fallback(
             price.divine_value
         };
 
+        let cls_low = item.item_class.to_lowercase();
+        let is_unique = item.rarity == ItemRarity::Unique;
+        let is_unique_jewel =
+            is_unique && (cls_low.contains("jewel") || cls_low.contains("самоцвет"));
+        let is_body_or_2h = cls_low.contains("body")
+            || cls_low.contains("доспех")
+            || cls_low.contains("two hand")
+            || cls_low.contains("двуручн")
+            || cls_low.contains("bow")
+            || cls_low.contains("лук")
+            || cls_low.contains("crossbow")
+            || cls_low.contains("арбалет")
+            || cls_low.contains("самострел")
+            || cls_low.contains("quartersta")
+            || cls_low.contains("stave")
+            || cls_low.contains("staff")
+            || cls_low.contains("посох")
+            || cls_low.contains("talisman")
+            || cls_low.contains("талисман");
+        let has_extra_vaal_socket = is_unique
+            && item.corrupted
+            && ((is_body_or_2h && item.sockets >= 3) || (!is_body_or_2h && item.sockets >= 2));
+        let has_corrupted_enchant = is_unique
+            && item.corrupted
+            && item.mods.iter().any(|m| m.kind == ModKind::Enchant);
+        let has_corrupted_upside =
+            is_unique && (item.has_overroll || has_extra_vaal_socket || has_corrupted_enchant);
+
+        // Extract approximate market listing count from source like "poe2scout (6525 lots)"
+        let listing_count: Option<u64> = price
+            .source
+            .split('(')
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok());
+        let max_mod_roll = item.mods.iter().filter_map(|m| m.roll_pct).max().unwrap_or(0);
+        let has_premium_roll = is_unique
+            && (item.has_overroll
+                || item.avg_roll_pct.unwrap_or(0) >= 90
+                || (max_mod_roll == 100 && listing_count.is_none_or(|c| c < 5000)));
+        let needs_unique_check = is_unique_jewel || has_corrupted_upside || has_premium_roll;
+
         let valuable = total_ex >= min_exalted;
-        let has_premium_roll = item.rarity == ItemRarity::Unique
-            && (item.has_overroll || item.avg_roll_pct.unwrap_or(0) >= 85);
+        let is_chase_unique = is_unique && total_div >= 1.0;
+        let is_high_unique = is_unique && !is_chase_unique && total_ex >= (min_exalted * 4.0).max(20.0);
+
         let action = if is_currency {
             if total_div >= 1.0 {
                 VerdictAction::Sell
@@ -1215,47 +1259,71 @@ fn deterministic_fallback(
             }
         } else if valuable {
             VerdictAction::Sell
-        } else if has_premium_roll {
+        } else if needs_unique_check {
             VerdictAction::Keep
         } else {
             VerdictAction::Trash
         };
+
+        let unique_grade: Option<String> = if is_unique {
+            Some(
+                if is_chase_unique {
+                    "S"
+                } else if is_high_unique {
+                    "A"
+                } else if valuable {
+                    "B"
+                } else if needs_unique_check {
+                    "C"
+                } else {
+                    "D"
+                }
+                .to_string(),
+            )
+        } else {
+            None
+        };
+
         let tier = if total_div >= 5.0 {
             "chase"
         } else if total_div >= 1.0 {
             "high"
-        } else if valuable || has_premium_roll {
+        } else if valuable || needs_unique_check {
             "mid"
         } else {
             "low"
         };
-        let roll_note = item.avg_roll_pct.map(|pct| {
-            if ru {
-                if pct >= 85 {
-                    format!(" Высокий ролл ({pct}%) — стоимость может быть выше минимальной.")
+
+        let roll_note = item
+            .avg_roll_pct
+            .map(|pct| {
+                if ru {
+                    if pct >= 90 {
+                        format!(" Топ-ролл ({pct}%): может стоить дороже базы.")
+                    } else if pct >= 80 {
+                        format!(" Хороший ролл ({pct}%).")
+                    } else if pct <= 30 {
+                        format!(" Низкий ролл ({pct}%).")
+                    } else {
+                        format!(" Средний ролл ({pct}%).")
+                    }
+                } else if pct >= 90 {
+                    format!(" Top roll ({pct}%): may sell above base price.")
                 } else if pct >= 80 {
-                    format!(" Хороший ролл ({pct}%).")
+                    format!(" Good roll ({pct}%).")
                 } else if pct <= 30 {
-                    format!(" Низкий ролл ({pct}%).")
+                    format!(" Low roll ({pct}%).")
                 } else {
-                    format!(" Средний ролл ({pct}%).")
+                    format!(" Mid roll ({pct}%).")
                 }
-            } else if pct >= 85 {
-                format!(" High roll ({pct}%) — may sell above median.")
-            } else if pct >= 80 {
-                format!(" Good roll ({pct}%).")
-            } else if pct <= 30 {
-                format!(" Low roll ({pct}%).")
-            } else {
-                format!(" Mid roll ({pct}%).")
-            }
-        }).unwrap_or_default();
+            })
+            .unwrap_or_default();
 
         let overroll_note = if item.has_overroll {
             if ru {
-                " Превышение верхнего предела (осквернение) — возможна наценка."
+                " Сверх максимума (Ваал): возможна наценка."
             } else {
-                " Vaal overroll above max range — may sell above normal price."
+                " Vaal overroll above max range: may sell above normal price."
             }
         } else {
             ""
@@ -1263,13 +1331,34 @@ fn deterministic_fallback(
 
         let ex_str = if price.exalted_value < 1.0 {
             format!("{:.2}", price.exalted_value)
+        } else if price.exalted_value >= 10.0
+            || (price.exalted_value - price.exalted_value.round()).abs() < 0.05
+        {
+            format!("{:.0}", price.exalted_value)
         } else {
             format!("{:.1}", price.exalted_value)
+        };
+        let price_display = if price.divine_value >= 1.0 {
+            if ru {
+                format!("{:.2} див", price.divine_value)
+            } else {
+                format!("{:.2} div", price.divine_value)
+            }
+        } else if ru {
+            format!("{ex_str} экз")
+        } else {
+            format!("{ex_str} ex")
         };
 
         let summary = if is_currency {
             let stack_part = if stack_count > 1 {
-                if ru {
+                if total_div >= 1.0 {
+                    if ru {
+                        format!(" (×{stack_count} = {:.2} див)", total_div)
+                    } else {
+                        format!(" (×{stack_count} = {:.2} div)", total_div)
+                    }
+                } else if ru {
                     format!(" (×{stack_count} = {:.1} экз)", total_ex)
                 } else {
                     format!(" (×{stack_count} = {:.1} ex)", total_ex)
@@ -1278,54 +1367,69 @@ fn deterministic_fallback(
                 String::new()
             };
             if ru {
-                format!("Рынок ~{ex_str} экз/шт{stack_part}. Торгуется на Бирже валюты.")
+                format!("Рынок ~{price_display}/шт{stack_part}. Торгуется на Бирже валюты.")
             } else {
-                format!("Market ~{ex_str} ex each{stack_part}. Tradeable on the Currency Exchange.")
+                format!("Market ~{price_display} each{stack_part}. Tradeable on the Currency Exchange.")
             }
         } else if ru {
-            if valuable {
+            if is_chase_unique {
+                format!("Редкий дорогой уник: ~{price_display}.{roll_note}{overroll_note}")
+            } else if valuable {
                 format!(
-                    "Рынок ~{ex_str} экз ({:.2} див), выше порога {:.0} экз, стоит продавать.{roll_note}{overroll_note}",
-                    price.divine_value, min_exalted
+                    "Рынок ~{price_display}, выше порога {:.0} экз, стоит продавать.{roll_note}{overroll_note}",
+                    min_exalted
                 )
-            } else if has_premium_roll {
+            } else if is_unique_jewel {
+                format!("Уникальный самоцвет (база ~{price_display}): цена сильно зависит от конкретных модов. Проверьте через Trade.")
+            } else if has_corrupted_upside {
                 let reason = if item.has_overroll {
-                    "есть Ваал-превышение предела"
+                    "оверролл выше максимума"
+                } else if has_extra_vaal_socket {
+                    "дополнительное гнездо после Ваал"
                 } else {
-                    "высокий ролл"
+                    "осквернённое зачарование"
                 };
+                format!("База ~{price_display}, но есть {reason}. Проверьте цену через Trade.")
+            } else if has_premium_roll {
                 format!(
-                    "Базовый минимум ~{ex_str} экз, но {reason}. Проверьте реальную цену через Trade по роллам.{roll_note}"
+                    "База ~{price_display}, но максимальный ролл. Проверьте цену через Trade с фильтрами роллов.{roll_note}"
                 )
             } else {
                 format!(
-                    "Рынок ~{ex_str} экз, ниже порога ({:.0} экз), продавать невыгодно.{roll_note}{overroll_note}",
+                    "Рынок ~{price_display}, ниже порога ({:.0} экз), продавать невыгодно.{roll_note}{overroll_note}",
                     min_exalted
                 )
             }
+        } else if is_chase_unique {
+            format!("Rare chase unique: ~{price_display}.{roll_note}{overroll_note}")
         } else if valuable {
             format!(
-                "Market ~{ex_str} ex ({:.2} div), above your {:.0} ex threshold, worth selling.{roll_note}{overroll_note}",
-                price.divine_value, min_exalted
+                "Market ~{price_display}, above your {:.0} ex threshold, worth selling.{roll_note}{overroll_note}",
+                min_exalted
             )
-        } else if has_premium_roll {
+        } else if is_unique_jewel {
+            format!("Unique Jewel (floor ~{price_display}): price depends heavily on exact rolled mods. Check Trade.")
+        } else if has_corrupted_upside {
             let reason = if item.has_overroll {
-                "Vaal overroll detected"
+                "Vaal overroll"
+            } else if has_extra_vaal_socket {
+                "extra corrupted socket"
             } else {
-                "high roll detected"
+                "corrupted enchant"
             };
+            format!("Base floor ~{price_display}, but has {reason}. Check Trade before vendoring.")
+        } else if has_premium_roll {
             format!(
-                "Base floor ~{ex_str} ex, but {reason}. Check Trade with roll filters before vendoring.{roll_note}"
+                "Base floor ~{price_display}, but max roll detected. Check Trade with roll filters before vendoring.{roll_note}"
             )
         } else {
             format!(
-                "Market ~{ex_str} ex, below your {:.0} ex threshold, safe to vendor/disenchant.{roll_note}{overroll_note}",
+                "Market ~{price_display}, below your {:.0} ex threshold, safe to vendor/disenchant.{roll_note}{overroll_note}",
                 min_exalted
             )
         };
 
-        let overrolled_mods: Vec<String> = if item.rarity == ItemRarity::Unique && item.has_overroll
-        {
+        let overrolled_mods: Vec<String> = if is_unique && item.has_overroll {
             item.mods
                 .iter()
                 .filter(|m| m.is_overroll)
@@ -1339,7 +1443,9 @@ fn deterministic_fallback(
             action,
             action_label: if is_currency {
                 Some(if ru { "ВАЛЮТА" } else { "CURRENCY" }.to_string())
-            } else if !valuable && has_premium_roll {
+            } else if is_chase_unique {
+                Some(if ru { "ДЖЕКПОТ" } else { "CHASE" }.to_string())
+            } else if !valuable && needs_unique_check {
                 Some(if ru { "ПРОВЕРИТЬ" } else { "CHECK TRADE" }.to_string())
             } else {
                 None
@@ -1349,7 +1455,7 @@ fn deterministic_fallback(
             key_mods: overrolled_mods,
             highlights: vec![],
             local_score: None,
-            score_grade: None,
+            score_grade: unique_grade,
             score_breakdown: vec![],
             estimated_tier: tier.to_string(),
             model_used: "instant-market".to_string(),
@@ -1379,9 +1485,9 @@ fn deterministic_fallback(
             let salvageable = item.quality.unwrap_or(0) >= 5 || item.sockets > 0;
             if salvageable {
                 let summary = if ru {
-                    format!("Обычная база с качеством/гнёздами{ilvl_str} — разберите на верстаке ради деталей или осколков.")
+                    format!("Обычная база с качеством/гнёздами{ilvl_str}: разберите на верстаке ради деталей или осколков.")
                 } else {
-                    format!("Normal item with quality/sockets{ilvl_str} — salvage at the Salvage Bench for scraps or shards.")
+                    format!("Normal item with quality/sockets{ilvl_str}: salvage at the Salvage Bench for scraps or shards.")
                 };
                 return ItemVerdict {
                     action: VerdictAction::Keep,
@@ -1399,9 +1505,9 @@ fn deterministic_fallback(
                 };
             }
             let summary = if ru {
-                format!("Обычная белая база{ilvl_str} — не представляет ценности для продажи или крафта.")
+                format!("Обычная белая база{ilvl_str}: не представляет ценности для продажи или крафта.")
             } else {
-                format!("Ordinary white base{ilvl_str} — no trade or crafting value, safe to skip.")
+                format!("Ordinary white base{ilvl_str}: no trade or crafting value, safe to skip.")
             };
             return ItemVerdict {
                 action: VerdictAction::Trash,
@@ -1429,11 +1535,11 @@ fn deterministic_fallback(
             .unwrap_or_default();
         let summary = if ru {
             format!(
-                "Нет фиксированной цены в кэше{ilvl_str} — используйте кнопку Trade для проверки лотов."
+                "Нет фиксированной цены в кэше{ilvl_str}. Нажмите Trade для проверки лотов."
             )
         } else {
             format!(
-                "No fixed price in local cache{ilvl_str} — click Trade below to check live listings."
+                "No fixed price in local cache{ilvl_str}. Click Trade below to check live listings."
             )
         };
         return ItemVerdict {
@@ -1669,5 +1775,82 @@ Stack Size: 22/20";
         assert_eq!(v.action_label.as_deref(), Some("CURRENCY"));
         assert!(v.summary.contains("×22"));
         assert!(!v.summary.contains("vendor"));
+    }
+
+    #[test]
+    fn unique_ranks_assign_chase_s_trash_d_and_guard_jewels_and_corrupted_sockets() {
+        // 1. Chase Unique (>= 1 div) -> Rank S + CHASE / ДЖЕКПОТ
+        let chase_raw = "\
+Item Class: Charms
+Rarity: Unique
+The Fall of the Axe
+Silver Charm
+--------
+Item Level: 74";
+        let chase = parse_item(chase_raw).unwrap();
+        let chase_price = CachedPrice {
+            item_name: "The Fall of the Axe".to_string(),
+            category: "unique:flask".to_string(),
+            exalted_value: 1356.0,
+            divine_value: 4.3,
+            chaos_value: None,
+            source: "poe2scout (444 lots)".to_string(),
+            updated_at: 0,
+        };
+        let v_chase = deterministic_fallback(&chase, Some(&chase_price), 2.0, "ru");
+        assert_eq!(v_chase.score_grade.as_deref(), Some("S"));
+        assert_eq!(v_chase.action_label.as_deref(), Some("ДЖЕКПОТ"));
+        assert!(v_chase.summary.contains("4.30 див"));
+
+        // 2. Cheap Unique Jewel -> Rank C (CHECK TRADE), NEVER Trash D
+        let jewel_raw = "\
+Item Class: Jewels
+Rarity: Unique
+Against the Darkness
+Time-Lost Diamond
+--------
+Item Level: 80";
+        let jewel = parse_item(jewel_raw).unwrap();
+        let cheap_price = CachedPrice {
+            item_name: "Against the Darkness".to_string(),
+            category: "unique:jewel".to_string(),
+            exalted_value: 1.0,
+            divine_value: 0.003,
+            chaos_value: None,
+            source: "poe2scout (1200 lots)".to_string(),
+            updated_at: 0,
+        };
+        let v_jewel = deterministic_fallback(&jewel, Some(&cheap_price), 2.0, "en");
+        assert_eq!(v_jewel.score_grade.as_deref(), Some("C"));
+        assert_eq!(v_jewel.action, VerdictAction::Keep);
+        assert_eq!(v_jewel.action_label.as_deref(), Some("CHECK TRADE"));
+
+        // 3. Corrupted cheap helmet with extra 2nd socket -> Rank C (CHECK TRADE), NEVER Trash D
+        let helm_raw = "\
+Item Class: Helmets
+Rarity: Unique
+Erian's Cobble
+Guarded Helm
+--------
+Sockets: S S
+--------
+Item Level: 70
+--------
+Corrupted";
+        let helm = parse_item(helm_raw).unwrap();
+        let v_helm = deterministic_fallback(&helm, Some(&cheap_price), 2.0, "ru");
+        assert_eq!(v_helm.score_grade.as_deref(), Some("C"));
+        assert_eq!(v_helm.action, VerdictAction::Keep);
+
+        // 4. RU Unique resolves via embedded ru_uniques.json
+        let ru_ring_raw = "\
+Класс предмета: Кольца
+Редкость: Уникальный
+Шёпот братства
+Кольцо с сапфиром
+--------
+Уровень предмета: 69";
+        let ru_ring = parse_item(ru_ring_raw).unwrap();
+        assert_eq!(ru_ring.canonical_lookup_name, "Whisper of the Brotherhood");
     }
 }

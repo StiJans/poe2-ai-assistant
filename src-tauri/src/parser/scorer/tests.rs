@@ -515,12 +515,208 @@ fn scores_minion_spirit_sceptre_high() {
     let item = parse_item(raw).expect("valid RU minion sceptre");
     let report = score_rare_item(&item);
     assert!(
-        report.score >= 85,
-        "expected S-tier score for minion spirit sceptre, got {} ({:?})",
+        report.score >= 70,
+        "expected A/S-tier score for 3-mod minion spirit sceptre without double-counting spirit, got {} ({:?})",
         report.score,
         report.breakdown
     );
-    assert_eq!(report.grade, "S");
+    assert!(matches!(report.grade.as_str(), "A" | "S"));
+}
+
+#[test]
+fn does_not_overprice_low_spirit_aura_sceptre_without_minion_skills() {
+    // Real user anomaly (Dusk Star): 125 Spirit, no +Minion Skills, Trade median 1 ex (3343 lots)
+    let raw = "\
+Item Class: Sceptres
+Rarity: Rare
+Dusk Star
+Stoic Sceptre
+--------
+Quality: +6% (augmented)
+Spirit: 125 (augmented)
+--------
+Item Level: 77
+--------
+Allies in your Presence deal 40% increased Damage (rune)
+--------
+Grants Skill: Level 17 Discipline
+--------
+{ Prefix Modifier \"Provocative\" (Tier: 5) — Damage }
+Allies in your Presence deal 62(55-64)% increased Damage
+{ Prefix Modifier \"Lord's\" (Tier: 8) }
+25(20-26)% increased Spirit
+{ Suffix Modifier \"of Direction\" (Tier: 4) — Aura }
+37(36-45)% increased Presence Area of Effect
+{ Suffix Modifier \"of Expertise\" (Tier: 2) — Caster, Speed }
+Allies in your Presence have 14(13-16)% increased Cast Speed
+{ Suffix Modifier \"of Evolution\" (Tier: 3) — Elemental, Fire, Cold, Lightning, Resistance }
+Allies in your Presence have +13(12-14)% to all Elemental Resistances";
+    let item = parse_item(raw).expect("valid EN sceptre");
+    let report = score_rare_item(&item);
+    assert!(
+        report.score <= 45,
+        "1-exalt 125-spirit sceptre without +Minion Skills must not score high, got {} ({:?})",
+        report.score,
+        report.breakdown
+    );
+}
+
+#[test]
+fn parses_tiered_unidentified_item_and_maps_ru_crossbows_targes_tablets() {
+    let unid_raw = "\
+Item Class: One Hand Swords
+Rarity: Rare
+Falchion
+--------
+Physical Damage: 40-67
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.40
+--------
+Item Level: 65
+--------
+Unidentified (Tier 2)";
+    let unid = parse_item(unid_raw).expect("valid tiered unidentified sword");
+    assert!(unid.unidentified, "Unidentified (Tier 2) must set unidentified=true");
+    assert!(unid.mods.is_empty(), "Unidentified (Tier 2) must not be parsed as an explicit mod");
+
+    assert_eq!(
+        crate::market::trade_api::item_class_to_trade2_category("Самострелы"),
+        Some("weapon.crossbow")
+    );
+    assert_eq!(
+        crate::parser::poe2db::item_class_to_slot("Самострелы"),
+        Some("crossbow")
+    );
+    assert_eq!(
+        crate::market::trade_api::item_class_to_trade2_category("Тарджеты"),
+        Some("armour.targe")
+    );
+    assert_eq!(
+        crate::market::trade_api::item_class_to_trade2_category("Плитки"),
+        Some("map.tablet")
+    );
+    assert_eq!(
+        crate::market::trade_api::item_class_to_trade2_category("Валюта"),
+        Some("currency")
+    );
+    assert_eq!(
+        crate::market::trade_api::item_class_to_trade2_category("Augment"),
+        Some("currency.socketable")
+    );
+}
+
+#[test]
+fn scores_ru_wed_bow_extra_arrow_hybrid_armour_and_low_tier_waystone() {
+    // 1. RU Bow with extra arrow suffix and crafted/desecrated headers
+    let bow_raw = "\
+Класс предмета: Луки
+Редкость: Редкий
+Чумной гром
+Племенной лук
+--------
+Физический урон: 37-55
+Урон от холода: 43-63 (cold)
+Шанс крит. попадания: 5.00%
+Атак в секунду: 1.31 (augmented)
+--------
+Уровень предмета: 66
+--------
+{ Суффикс \"охотника\" (Уровень: 3) }
++2 к уровню всех камней умений снарядов
+{ Суффикс \"осколков\" (Уровень: 2) — Атака }
+Атаки луком с +149(125-150)% превосходящим шансом могут выпустить дополнительный снаряд";
+    let bow = parse_item(bow_raw).expect("valid RU bow");
+    let bow_rep = score_rare_item(&bow);
+    let arrow = bow_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("дополнительный снаряд"))
+        .expect("extra arrow factor present");
+    assert!(arrow.points >= 18, "extra arrow must score Top, got {}", arrow.points);
+
+    // 2. RU WED ("увеличение урона от стихий от умений атак")
+    let wed_raw = "\
+Класс предмета: Двуручные мечи
+Редкость: Редкий
+Громадный укол
+Жуткий длинный меч
+--------
+Физический урон: 54-112
+Шанс крит. попадания: 5.00%
+Атак в секунду: 1.20
+--------
+Уровень предмета: 67
+--------
+{ Префикс \"Неистовствующий\" (Уровень: 2) — Урон, Стихийный, Огонь, Холод, Молния }
+111(100-119)% увеличение урона от стихий от умений атак";
+    let wed_item = parse_item(wed_raw).expect("valid RU 2H sword");
+    let wed_rep = score_rare_item(&wed_item);
+    let wed = wed_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("урона от стихий от умений атак"))
+        .expect("RU WED factor present");
+    assert!(wed.points >= 15, "T2 111% RU WED must score Top, got {}", wed.points);
+
+    // 3. Hybrid Armour + Evasion Body Armour (895 AR + 817 EV = 1712 combined)
+    let chest_raw = "\
+Класс предмета: Нательные доспехи
+Редкость: Редкий
+Болезненная крепкая шкура
+Доспех лиходея
+--------
+Броня: 895 (augmented)
+Уклонение: 817 (augmented)
+--------
+Уровень предмета: 71
+--------
+{ Суффикс \"йети\" (Уровень: 5) — Стихийный, Холод, Сопротивление }
++25(21-25)% к сопротивлению холоду";
+    let chest = parse_item(chest_raw).expect("valid hybrid chest");
+    let chest_rep = score_rare_item(&chest);
+    let hybrid_def = chest_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("AR 895") && f.label.contains("EV 817"))
+        .expect("hybrid AR/EV combined factor present");
+    assert_eq!(hybrid_def.points, 15, "combined 1712 AR+EV body must score Top (+15)");
+
+    // 4. Low-tier RU Waystone with tiny 5%/6% extra ele damage + RU Pack/Maps headers
+    let ws_raw = "\
+Класс предмета: Путевые камни
+Редкость: Редкий
+Хаотический прогресс
+Путевой камень (Ур. 3)
+--------
+Уровень монстров: 67
+Доступно возрождений: 2 (augmented)
+Размер групп монстров: +15% (augmented)
+Редкость монстров: +18% (augmented)
+Шанс выпадения путевого камня: +60% (augmented)
+--------
+Уровень предмета: 69
+--------
+{ Префикс \"Адский\" (Уровень: 1) }
+Монстры наносят 5(5-9)% от их урона в виде дополнительного урона от огня
+{ Префикс \"Громовой\" (Уровень: 1) }
+Монстры наносят 6(5-9)% от их урона в виде дополнительного урона от молнии";
+    let ws = parse_item(ws_raw).expect("valid RU waystone");
+    let ws_rep = score_rare_item(&ws);
+    assert!(
+        ws_rep.highlights.iter().any(|h| h.contains("Pack +15%")),
+        "RU Pack Size header must be parsed: {:?}",
+        ws_rep.highlights
+    );
+    assert!(
+        ws_rep.highlights.iter().any(|h| h.contains("Waystones +60%")),
+        "RU Waystone Drop Chance header must be parsed: {:?}",
+        ws_rep.highlights
+    );
+    assert_ne!(
+        ws_rep.suggested_action, "trash",
+        "Tier 3 map with tiny 5%+6% extra ele damage must not be flagged lethal DANGER, got score {}",
+        ws_rep.score
+    );
 }
 
 #[test]
@@ -1035,7 +1231,7 @@ Item Level: 67
     let ws_rep = score_rare_item(&ws);
     assert!(ws_rep.highlights.iter().any(|h| h == "Rarity +25%"));
     assert!(ws_rep.highlights.iter().any(|h| h == "Pack +7%"));
-    assert!(ws_rep.highlights.iter().any(|h| h == "Maps +60%"));
+    assert!(ws_rep.highlights.iter().any(|h| h == "Waystones +60%"));
     assert!(ws_rep.highlights.iter().any(|h| h == "Revives 2"));
     assert!(ws_rep.breakdown.iter().all(|f| f.tier.is_none()), "waystone mods should omit T1 noise");
     assert!(!ws_rep.summary_en.contains("0 warning"));

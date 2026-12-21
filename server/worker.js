@@ -419,8 +419,8 @@ async function handleCloudAi(request, env) {
           retry_after: 30,
           message:
             lang === "ru"
-              ? `Слишком частые запросы AI (макс. ${CLOUD_AI_PER_MIN}/мин) — подождите 30 сек.`
-              : `Too many AI requests (max ${CLOUD_AI_PER_MIN}/min) — wait 30s.`,
+              ? `Слишком частые запросы AI (макс. ${CLOUD_AI_PER_MIN}/мин): подождите 30 сек.`
+              : `Too many AI requests (max ${CLOUD_AI_PER_MIN}/min): wait 30s.`,
         },
         429
       );
@@ -434,8 +434,8 @@ async function handleCloudAi(request, env) {
           daily_limit: CLOUD_AI_PER_DAY,
           message:
             lang === "ru"
-              ? `Дневной лимит бесплатного AI (${CLOUD_AI_PER_DAY}/день) исчерпан — подключите свой ключ в Настройках или приходите завтра.`
-              : `Free daily AI quota (${CLOUD_AI_PER_DAY}/day) reached — add your own API key in Settings or try tomorrow.`,
+              ? `Дневной лимит бесплатного AI (${CLOUD_AI_PER_DAY}/день) исчерпан. Подключите свой ключ в Настройках или приходите завтра.`
+              : `Free daily AI quota (${CLOUD_AI_PER_DAY}/day) reached. Add your own API key in Settings or try tomorrow.`,
         },
         429
       );
@@ -447,8 +447,8 @@ async function handleCloudAi(request, env) {
           error: "global_cap",
           message:
             lang === "ru"
-              ? "Дневной лимит бесплатного Cloud AI временно исчерпан — подключите свой ключ в Настройках."
-              : "Free Cloud AI daily pool is temporarily exhausted — add your own API key in Settings.",
+              ? "Дневной лимит бесплатного Cloud AI временно исчерпан. Подключите свой ключ в Настройках."
+              : "Free Cloud AI daily pool is temporarily exhausted. Add your own API key in Settings.",
         },
         503
       );
@@ -480,8 +480,9 @@ async function handleCloudAi(request, env) {
     "4. Attack weapons at ilvl 65+ with low DPS (<150 tDPS 1H / <260 tDPS 2H) and weak stats are `trash` — never `sell` or `craft`.\n" +
     "5. Action rules (anchor on `Local Heuristic Baseline`, `Verified Market Price`, and `Live Trade Estimate`): `sell` = strong tradeable endgame item (Grade A/S at ilvl 65+, or verified/trade price >= min threshold); `keep` = usable self-use/leveling gear (Grade B or low ilvl) not worth trading; `craft` = clean ilvl 65+ rare/magic base with strong rolls AND open slots worth an Exalt/Omen; `trash` = weak rolls/base or cheap commodity. Never mark Grade A/S (score >= 65) as `trash` without a fatal flaw. NEVER output `craft` for Unique or Corrupted items; set `craft_advice` to `null` for `trash`, Unique, Corrupted, or full 0P/0S items.\n" +
     `6. HARD MARKET RULE: If \`Verified Market Price\` or \`Live Trade Estimate\` is present and BELOW ${minExalted.toFixed(1)} Exalted (with no Vaal overroll), NEVER output \`sell\` — output \`trash\` (or \`keep\` only if useful for leveling). If NO market/trade price is provided, NEVER mention the ${minExalted.toFixed(1)} ex threshold in \`summary\`.\n` +
-    `7. Write 1–2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in \`summary\` matching your \`action\`: for \`trash\`, state clearly what is weak or missing (never praise a trash item as "good"); for \`sell\`/\`keep\`/\`craft\`, cite the 2–3 key mods/synergy. NEVER repeat item name/grade or write vague stubs. Keep \`craft_advice\` short and complete. ${langInstruction}\n` +
-    '8. Output ONLY raw JSON (no markdown fences):\n{"action":"trash"|"sell"|"craft"|"keep","summary":"...","craft_advice":null|"...","key_mods":["..."],"estimated_tier":"vendor"|"low"|"mid"|"high"|"chase"}';
+    "7. WAYSTONES (Maps): When Class is Waystones / Путевые камни, evaluate map danger vs loot juice (Rarity/Pack/Maps/Revives), NOT gear prefixes/suffixes or crafting. Use `keep` for runnable maps, `sell` only for high-tier juiced T15+ maps, and `trash` for rippy/dangerous maps (e.g. -max res, less recovery, pen, stacked extra damage). Set `craft_advice` to `null`.\n" +
+    `8. Write 1-2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in \`summary\` matching your \`action\`: for \`trash\`, state clearly what is weak or missing (never praise a trash item as "good"); for \`sell\`/\`keep\`/\`craft\`, cite the 2-3 key mods/synergy. NEVER repeat item name/grade or write vague stubs. Keep \`craft_advice\` short and complete. ${langInstruction}\n` +
+    '9. Output ONLY raw JSON (no markdown fences):\n{"action":"trash"|"sell"|"craft"|"keep","summary":"...","craft_advice":null|"...","key_mods":["..."],"estimated_tier":"vendor"|"low"|"mid"|"high"|"chase"}';
 
   const userContent = itemContext.slice(0, 3500);
   let lastStatus = 502;
@@ -591,8 +592,8 @@ async function handleCloudAi(request, env) {
         error: `cloud_ai_${lastStatus}`,
         message:
           lang === "ru"
-            ? "Бесплатный Cloud AI временно недоступен — подключите свой API-ключ в Настройках."
-            : "Free Cloud AI is temporarily unavailable — add your own API key in Settings.",
+            ? "Бесплатный Cloud AI временно недоступен. Подключите свой API-ключ в Настройках."
+            : "Free Cloud AI is temporarily unavailable. Add your own API key in Settings.",
       },
       503
     );

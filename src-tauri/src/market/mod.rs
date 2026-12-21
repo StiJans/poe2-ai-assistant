@@ -29,6 +29,40 @@ const POE_NINJA_EXCHANGE_CATEGORIES: &[&str] = &[
     "Breach",
 ];
 
+const POE2SCOUT_UNIQUE_CATEGORIES: &[&str] = &[
+    "accessory",
+    "armour",
+    "flask",
+    "jewel",
+    "map",
+    "weapon",
+    "sanctum",
+];
+
+#[derive(Debug, Deserialize)]
+struct ScoutUniquePage {
+    #[serde(rename = "Items", default)]
+    items: Vec<ScoutUniqueItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoutUniqueItem {
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "CategoryApiId", default)]
+    category_api_id: String,
+    #[serde(rename = "CurrentPrice", default)]
+    current_price: Option<f64>,
+    #[serde(rename = "PriceLogs", default)]
+    price_logs: Vec<Option<ScoutPriceLog>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoutPriceLog {
+    #[serde(rename = "Quantity", default)]
+    quantity: Option<u64>,
+}
+
 pub struct MarketService {
     http: Client,
     sync_in_flight: AtomicBool,
@@ -266,13 +300,70 @@ impl MarketService {
             });
         }
 
+        // Fetch PoE 2 Unique baseline prices from open-source poe2scout API (7 lightweight requests).
+        // Best-effort: if poe2scout is unavailable, poe.ninja currency sync still succeeds.
+        for &cat in POE2SCOUT_UNIQUE_CATEGORIES {
+            let scout_url = format!(
+                "https://api.poe2scout.com/poe2/Leagues/{encoded_league}/Uniques/ByCategory?category={cat}&perPage=250&page=1"
+            );
+            let resp = match self.http.get(&scout_url).send().await {
+                Ok(r) if r.status().is_success() => r,
+                _ => continue,
+            };
+            let page: ScoutUniquePage = match resp.json().await {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            for it in page.items {
+                let name = it.name.trim();
+                let Some(ex_val) = it.current_price else {
+                    continue;
+                };
+                if name.is_empty() || !ex_val.is_finite() || ex_val <= 0.0 || name.eq_ignore_ascii_case("INCOMPLETE") {
+                    continue;
+                }
+                let div_val = ex_val / divine_to_exalted.max(1.0);
+                let chaos_val = divine_to_chaos.map(|c| round2(div_val * c));
+                let qty = it
+                    .price_logs
+                    .iter()
+                    .rev()
+                    .flatten()
+                    .find_map(|l| l.quantity)
+                    .filter(|&q| q > 0);
+                let source = match qty {
+                    Some(q) => format!("poe2scout ({q} lots)"),
+                    None => "poe2scout".to_string(),
+                };
+                let cat_label = if it.category_api_id.is_empty() {
+                    format!("unique:{cat}")
+                } else {
+                    format!("unique:{}", it.category_api_id)
+                };
+                all_prices.push(CachedPrice {
+                    item_name: name.to_string(),
+                    category: cat_label,
+                    exalted_value: round2(ex_val),
+                    divine_value: round4(div_val),
+                    chaos_value: chaos_val,
+                    source,
+                    updated_at: now,
+                });
+            }
+        }
+
         if all_prices.len() <= 3 {
             return Err(format!(
                 "No market data returned for league '{league}'. Check league name or internet connection."
             ));
         }
 
-        storage.upsert_market_snapshot(league, "poe.ninja", divine_to_exalted, &all_prices)
+        storage.upsert_market_snapshot(
+            league,
+            "poe.ninja + poe2scout",
+            divine_to_exalted,
+            &all_prices,
+        )
     }
 
     pub fn lookup_item(

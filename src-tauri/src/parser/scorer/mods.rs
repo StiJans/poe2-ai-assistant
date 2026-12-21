@@ -83,7 +83,11 @@ pub(crate) fn evaluate_mod_roll(
     } else if (lower.contains("increased spirit") || lower.contains("увеличение духа"))
         && val >= 15.0
     {
-        if val >= 45.0 {
+        // On Sceptres, local `% increased Spirit` is already reflected in total `item.spirit`.
+        if slot.is_sceptre {
+            out.points = 0;
+            out.quality = RollQuality::Mid;
+        } else if val >= 45.0 {
             out.points = 22;
             out.quality = RollQuality::Top;
         } else if val >= 28.0 {
@@ -92,6 +96,71 @@ pub(crate) fn evaluate_mod_roll(
         } else {
             out.points = 8;
             out.quality = RollQuality::Mid;
+        }
+    }
+    // 3b. Sceptre / Presence Ally Aura mods (evaluated as secondary minion/party buffs, NOT player-tier resists/cast speed)
+    else if lower.contains("allies in your presence")
+        || lower.contains("союзники в вашем присутствии")
+        || lower.contains("союзников в вашем присутствии")
+    {
+        if lower.contains("damage") || lower.contains("урон") {
+            if lower.contains("critical") || lower.contains("критическ") {
+                if val >= 25.0 {
+                    out.points = 12;
+                    out.quality = RollQuality::Good;
+                } else if val >= 15.0 {
+                    out.points = 7;
+                    out.quality = RollQuality::Mid;
+                }
+            } else if val >= 65.0 {
+                out.points = 14;
+                out.quality = RollQuality::Good;
+            } else if val >= 40.0 {
+                out.points = 10;
+                out.quality = RollQuality::Good;
+            } else if val >= 20.0 {
+                out.points = 5;
+                out.quality = RollQuality::Mid;
+            }
+        } else if lower.contains("attack speed")
+            || lower.contains("cast speed")
+            || lower.contains("скорости атаки")
+            || lower.contains("скорости сотворения")
+        {
+            if val >= 18.0 {
+                out.points = 13;
+                out.quality = RollQuality::Good;
+            } else if val >= 12.0 {
+                out.points = 9;
+                out.quality = RollQuality::Good;
+            } else if val >= 6.0 {
+                out.points = 5;
+                out.quality = RollQuality::Mid;
+            }
+        } else if lower.contains("all elemental resistances")
+            || lower.contains("сопротивлению всем стихиям")
+            || lower.contains("resistance")
+            || lower.contains("сопротивлен")
+        {
+            if val >= 14.0 {
+                out.points = 10;
+                out.quality = RollQuality::Good;
+            } else if val >= 9.0 {
+                out.points = 6;
+                out.quality = RollQuality::Mid;
+            }
+        } else if lower.contains("regenerate")
+            || lower.contains("регенерируют")
+            || lower.contains("life")
+            || lower.contains("здоров")
+        {
+            if val >= 22.0 {
+                out.points = 9;
+                out.quality = RollQuality::Good;
+            } else if val >= 10.0 {
+                out.points = 5;
+                out.quality = RollQuality::Mid;
+            }
         }
     }
     // 4. All Elemental Resistances
@@ -272,7 +341,26 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // 10b. Gain #% of Damage as Extra Fire/Cold/Lightning/Chaos (premier PoE 2 caster & weapon stat)
+    // 10b. Bow Additional Arrow / Extra Projectile (high-value Bow suffix)
+    else if lower.contains("additional arrow")
+        || lower.contains("дополнительный снаряд")
+        || lower.contains("дополнительную стрелу")
+    {
+        if val >= 100.0
+            || lower.contains("fire an additional")
+            || lower.contains("выпускают дополнительную")
+        {
+            out.points = 20;
+            out.quality = RollQuality::Top;
+        } else if val >= 50.0 {
+            out.points = 12;
+            out.quality = RollQuality::Good;
+        } else {
+            out.points = 6;
+            out.quality = RollQuality::Mid;
+        }
+    }
+    // 10c. Gain #% of Damage as Extra Fire/Cold/Lightning/Chaos (premier PoE 2 caster & weapon stat)
     else if (lower.contains("gain") && lower.contains("as extra"))
         || lower.contains("в виде дополнительного урона")
     {
@@ -338,8 +426,9 @@ pub(crate) fn evaluate_mod_roll(
         || lower.contains("урона умениями лука")
         || lower.contains("projectile damage")
         || lower.contains("урона от снарядов")
-        || lower.contains("elemental damage with attacks")
+        || lower.contains("elemental damage with attack")
         || lower.contains("урона от стихий от атак")
+        || lower.contains("урона от стихий от умений атак")
         || (!slot.is_weapon
             && (lower.contains("increased")
                 || lower.contains("увеличение")
@@ -801,8 +890,9 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
         || lower.contains("урона умениями лука")
         || lower.contains("projectile damage")
         || lower.contains("урона от снарядов")
-        || lower.contains("elemental damage with attacks")
+        || lower.contains("elemental damage with attack")
         || lower.contains("урона от стихий от атак")
+        || lower.contains("урона от стихий от умений атак")
     {
         Some(if slot.is_jewel {
             (5.0, 20.0)

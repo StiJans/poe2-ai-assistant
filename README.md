@@ -79,6 +79,8 @@ npm run build
 cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-## License
+## License & Notice
 
 MIT ([LICENSE](LICENSE)).
+
+This product isn't affiliated with or endorsed by Grinding Gear Games in any way.

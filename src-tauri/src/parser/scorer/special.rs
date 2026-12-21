@@ -68,19 +68,19 @@ pub(crate) fn score_flask_or_charm(item: &ParsedItem) -> LocalScoreReport {
     let (action, summary_en, summary_ru) = if final_score >= 65 {
         (
             "keep",
-            format!("Grade {grade} ({final_score}/100): strong flask/charm utility rolls."),
-            format!("Грейд {grade} ({final_score}/100): сильные утилити-моды флакона/оберега."),
+            format!("Rank {grade} ({final_score}/100): strong flask/charm utility rolls."),
+            format!("Ранг {grade} ({final_score}/100): сильные свойства флакона/оберега."),
         )
     } else if final_score >= 45 {
         (
             "keep",
-            format!("Grade {grade} ({final_score}/100): usable utility flask/charm."),
-            format!("Грейд {grade} ({final_score}/100): рабочий флакон/оберег."),
+            format!("Rank {grade} ({final_score}/100): usable utility flask/charm."),
+            format!("Ранг {grade} ({final_score}/100): рабочий флакон/оберег."),
         )
     } else {
         (
             "trash",
-            format!("Grade {grade} ({final_score}/100): weak flask/charm rolls."),
+            format!("Rank {grade} ({final_score}/100): weak flask/charm rolls."),
             format!("Ранг {grade} ({final_score}/100): слабые моды, подходит для замены или переролла."),
         )
     };
@@ -170,19 +170,19 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
     let (action, summary_en, summary_ru) = if final_score >= 68 {
         (
             "sell",
-            format!("Grade {grade} ({final_score}/100): high-demand Sekhema Relic (Honour/Boss/Merchant rolls)."),
+            format!("Rank {grade} ({final_score}/100): high-demand Sekhema Relic (Honour/Boss/Merchant rolls)."),
             format!("Ранг {grade} ({final_score}/100): сильная реликвия Испытания Сехем, стоит оставить или продать."),
         )
     } else if final_score >= 48 {
         (
             "keep",
-            format!("Grade {grade} ({final_score}/100): useful Trial of the Sekhemas Relic."),
-            format!("Грейд {grade} ({final_score}/100): рабочая реликвия для прохождения Испытания Сехем."),
+            format!("Rank {grade} ({final_score}/100): useful Trial of the Sekhemas Relic."),
+            format!("Ранг {grade} ({final_score}/100): рабочая реликвия для прохождения Испытания Сехем."),
         )
     } else {
         (
             "trash",
-            format!("Grade {grade} ({final_score}/100): low-impact Relic rolls, reforge 3-to-1."),
+            format!("Rank {grade} ({final_score}/100): low-impact Relic rolls, reforge 3-to-1."),
             format!("Ранг {grade} ({final_score}/100): слабые моды реликвии, подходит для перековки 3-в-1."),
         )
     };
@@ -266,19 +266,19 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
     let (action, summary_en, summary_ru) = if final_score >= 68 {
         (
             "sell",
-            format!("Grade {grade} ({final_score}/100): strong Precursor Tablet (Quant/Rarity/Pack Size)."),
+            format!("Rank {grade} ({final_score}/100): strong Precursor Tablet (Quant/Rarity/Pack Size)."),
             format!("Ранг {grade} ({final_score}/100): сильная скрижаль предтеч, выгодна для фарма или продажи."),
         )
     } else if final_score >= 48 {
         (
             "keep",
-            format!("Grade {grade} ({final_score}/100): usable Precursor Tablet for Tower juicing."),
-            format!("Грейд {grade} ({final_score}/100): рабочая скрижаль для усиления башен Атласа."),
+            format!("Rank {grade} ({final_score}/100): usable Precursor Tablet for Tower juicing."),
+            format!("Ранг {grade} ({final_score}/100): рабочая скрижаль для усиления башен Атласа."),
         )
     } else {
         (
             "trash",
-            format!("Grade {grade} ({final_score}/100): low-value Tablet rolls, reforge 3-to-1."),
+            format!("Rank {grade} ({final_score}/100): low-value Tablet rolls, reforge 3-to-1."),
             format!("Ранг {grade} ({final_score}/100): слабые моды скрижали, подходит для перековки 3-в-1."),
         )
     };
@@ -328,7 +328,10 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
                     raw_score += if v >= 80 { 14 } else if v >= 35 { 8 } else { 4 };
                 }
             }
-        } else if low.starts_with("pack size:") || low.starts_with("размер групп:") {
+        } else if low.starts_with("pack size:")
+            || low.starts_with("monster pack size:")
+            || low.starts_with("размер групп")
+        {
             if let Some(v) = extract_header_number(line) {
                 if v > 0 {
                     highlights.push(format!("Pack +{v}%"));
@@ -336,12 +339,18 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
                 }
             }
         } else if low.starts_with("waystone drop chance:")
-            || low.starts_with("шанс выпадения путевых")
+            || low.starts_with("шанс выпадения путев")
         {
             if let Some(v) = extract_header_number(line) {
                 if v > 0 {
-                    highlights.push(format!("Maps +{v}%"));
+                    highlights.push(format!("Waystones +{v}%"));
                     raw_score += if v >= 150 { 12 } else if v >= 60 { 6 } else { 3 };
+                }
+            }
+        } else if low.starts_with("monster rarity:") || low.starts_with("редкость монстров:") {
+            if let Some(v) = extract_header_number(line) {
+                if v >= 15 {
+                    raw_score += if v >= 40 { 6 } else { 3 };
                 }
             }
         } else if low.starts_with("revives available:") || low.starts_with("доступно возрождений:")
@@ -359,11 +368,20 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
         let low = m.text.to_lowercase();
         let val = m.values.first().copied().unwrap_or(0.0);
 
+        let abs_val = val.abs();
         let (pts, quality) = if (low.contains("maximum") && low.contains("resistance"))
             || (low.contains("максим") && low.contains("сопротивлен"))
         {
-            danger_count += 1;
-            (-26, RollQuality::Penalty)
+            if abs_val >= 8.0 {
+                danger_count += 1;
+                (-24, RollQuality::Penalty)
+            } else if abs_val >= 5.0 {
+                danger_count += 1;
+                (-18, RollQuality::Penalty)
+            } else {
+                // Mild -3%..-4% max res on low-tier maps is caution, not instant-skip danger
+                (-12, RollQuality::Mid)
+            }
         } else if low.contains("penetrate")
             || low.contains("пробивают")
             || low.contains("elemental weakness")
@@ -378,12 +396,32 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
             || low.contains("не могут похищать")
         {
             danger_count += 1;
-            (-20, RollQuality::Penalty)
+            if abs_val >= 40.0 || abs_val == 0.0 {
+                (-20, RollQuality::Penalty)
+            } else {
+                (-14, RollQuality::Penalty)
+            }
+        } else if low.contains("reduced extra damage from critical")
+            || low.contains("уменьшение дополнительного критического урона")
+        {
+            // Defensive monster mod (annoying for crit builds, not lethal)
+            (-6, RollQuality::Mid)
         } else if (low.contains("extra") && (low.contains("damage") || low.contains("chaos")))
             || (low.contains("дополнительного") && low.contains("урон"))
         {
-            danger_count += 1;
-            (-16, RollQuality::Penalty)
+            let is_chaos = low.contains("chaos") || low.contains("хаос");
+            if abs_val >= 25.0 || (is_chaos && abs_val >= 15.0) {
+                danger_count += 1;
+                (-16, RollQuality::Penalty)
+            } else if abs_val >= 15.0 || is_chaos {
+                if abs_val >= 20.0 || is_chaos {
+                    danger_count += 1;
+                }
+                (-10, RollQuality::Penalty)
+            } else {
+                // Small 5-14% extra elemental damage on low/mid tier Waystones
+                (-5, RollQuality::Mid)
+            }
         } else if (low.contains("critical") && (low.contains("monster") || low.contains("монстр")))
             || low.contains("temporal chains")
             || low.contains("путы времени")
@@ -393,6 +431,7 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
             || low.contains("охлаждённая земля")
             || low.contains("shocked ground")
             || low.contains("наэлектризованная земля")
+            || low.contains("заряженной земли")
         {
             danger_count += 1;
             (-14, RollQuality::Penalty)
@@ -405,7 +444,7 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
             (-3, RollQuality::Mid)
         } else if low.contains("waystone drop") || low.contains("выпадения путевых") {
             let p = if val >= 150.0 { 18 } else { 11 };
-            highlights.push(format!("Maps +{val:.0}%"));
+            highlights.push(format!("Waystones +{val:.0}%"));
             (p, if p >= 16 { RollQuality::Top } else { RollQuality::Good })
         } else if low.contains("rarity of items") || low.contains("редкости найденных") {
             let p = if val >= 50.0 { 16 } else { 10 };

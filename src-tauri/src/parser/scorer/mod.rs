@@ -102,6 +102,7 @@ pub(crate) struct SlotContext {
     pub is_quiver: bool,
     pub is_jewel: bool,
     pub is_caster: bool,
+    pub is_sceptre: bool,
     pub is_weapon: bool,
     pub is_attack_weapon: bool,
     pub is_two_hand_attack: bool,
@@ -136,6 +137,7 @@ impl SlotContext {
         let is_quarterstaff = cls.contains("quartersta")
             || cls.contains("боевой посох")
             || cls.contains("боевые посох");
+        let is_sceptre = cls.contains("sceptre") || cls.contains("скипетр");
         let is_caster = !is_quarterstaff
             && (cls.contains("wand")
                 || cls.contains("жезл")
@@ -145,8 +147,7 @@ impl SlotContext {
                 || cls.contains("foci")
                 || cls.contains("focus")
                 || cls.contains("фокус")
-                || cls.contains("sceptre")
-                || cls.contains("скипетр"));
+                || is_sceptre);
         let is_weapon = item.weapon_stats.is_some();
         let is_attack_weapon = is_weapon && !is_caster;
         let is_two_hand_attack = is_quarterstaff
@@ -154,6 +155,9 @@ impl SlotContext {
             || cls.contains("лук")
             || cls.contains("crossbow")
             || cls.contains("арбалет")
+            || cls.contains("самострел")
+            || cls.contains("talisman")
+            || cls.contains("талисман")
             || cls.contains("two hand")
             || cls.contains("двуручн");
 
@@ -168,6 +172,7 @@ impl SlotContext {
             is_quiver,
             is_jewel,
             is_caster,
+            is_sceptre,
             is_weapon,
             is_attack_weapon,
             is_two_hand_attack,
@@ -200,7 +205,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     if cls.contains("relic") || cls.contains("реликв") {
         return special::score_relic(item);
     }
-    if cls.contains("tablet") || cls.contains("скрижал") {
+    if cls.contains("tablet") || cls.contains("скрижал") || cls.contains("плитк") {
         return special::score_tablet(item);
     }
 
@@ -233,7 +238,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // Local weapon damage rolls are reflected in tDPS rather than scored separately.
     if let Some(ws) = &item.weapon_stats {
         let (base_top, base_good, base_mid) = if slot.is_two_hand_attack {
-            (560.0, 360.0, 235.0)
+            (580.0, 390.0, 275.0)
         } else {
             (460.0, 290.0, 185.0)
         };
@@ -261,66 +266,113 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         ));
     }
 
-    // 3. Base Spirit (Sceptres / Body Armour / Amulets)
+    // 3. Base Spirit (Sceptres have 100 base Spirit natively; score only meaningful upgrades above baseline)
     if let Some(sp) = item.spirit {
-        let (pts, q) = if sp >= 45 {
-            (20, RollQuality::Top)
-        } else if sp >= 30 {
-            (13, RollQuality::Good)
-        } else {
-            (5, RollQuality::Mid)
-        };
-        raw_score += pts as i32;
-        highlights.push(format!("Spirit {sp}"));
-        breakdown.push(ScoreFactor::plain(format!("Spirit +{sp}"), pts, q, None));
-    }
-
-    // 3b. Total Armour / Evasion / Energy Shield on armour pieces
-    let mut base_es_scored = false;
-    if slot.is_armour_slot {
-        let mut best_def: Option<(String, i16, RollQuality, bool)> = None;
-        let eval_def = |val: u32,
-                        top_t: f64,
-                        good_t: f64,
-                        mid_t: f64,
-                        name: &str,
-                        is_es: bool|
-         -> Option<(String, i16, RollQuality, bool)> {
-            let v = val as f64;
-            if v >= top_t * scale {
-                Some((format!("{name} {val}"), 15, RollQuality::Top, is_es))
-            } else if v >= good_t * scale {
-                Some((format!("{name} {val}"), 10, RollQuality::Good, is_es))
-            } else if v >= mid_t * scale {
-                Some((format!("{name} {val}"), 5, RollQuality::Mid, is_es))
+        let spirit_eval = if slot.is_sceptre {
+            if sp >= 175 {
+                Some((24, RollQuality::Top))
+            } else if sp >= 155 {
+                Some((20, RollQuality::Top))
+            } else if sp >= 140 {
+                Some((15, RollQuality::Good))
+            } else if sp >= 130 {
+                Some((8, RollQuality::Mid))
             } else {
                 None
             }
-        };
-        let (ar_t, ev_t, es_t) = if slot.is_body {
-            ((1300.0, 850.0, 500.0), (1300.0, 850.0, 500.0), (550.0, 350.0, 200.0))
+        } else if sp >= 45 {
+            Some((20, RollQuality::Top))
+        } else if sp >= 30 {
+            Some((13, RollQuality::Good))
         } else {
-            ((600.0, 400.0, 240.0), (600.0, 400.0, 240.0), (280.0, 170.0, 100.0))
+            Some((5, RollQuality::Mid))
         };
-        for cand in [
-            item.defences
-                .energy_shield
-                .and_then(|v| eval_def(v, es_t.0, es_t.1, es_t.2, "ES", true)),
-            item.defences
-                .evasion
-                .and_then(|v| eval_def(v, ev_t.0, ev_t.1, ev_t.2, "Evasion", false)),
-            item.defences
-                .armour
-                .and_then(|v| eval_def(v, ar_t.0, ar_t.1, ar_t.2, "Armour", false)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if best_def.as_ref().map(|b| cand.1 > b.1).unwrap_or(true) {
-                best_def = Some(cand);
-            }
+        if let Some((pts, q)) = spirit_eval {
+            raw_score += pts as i32;
+            highlights.push(format!("Spirit {sp}"));
+            breakdown.push(ScoreFactor::plain(format!("Spirit +{sp}"), pts, q, None));
         }
-        if let Some((lbl, pts, q, is_es)) = best_def {
+    }
+
+    // 3b. Total Armour / Evasion / Energy Shield on armour pieces (supports single & hybrid bases)
+    let mut base_es_scored = false;
+    if slot.is_armour_slot {
+        let ar = item.defences.armour.unwrap_or(0);
+        let ev = item.defences.evasion.unwrap_or(0);
+        let es = item.defences.energy_shield.unwrap_or(0);
+        let non_zero_count = usize::from(ar > 0) + usize::from(ev > 0) + usize::from(es > 0);
+        let (top_t, good_t, mid_t) = if slot.is_body {
+            (1300.0, 850.0, 500.0)
+        } else {
+            (600.0, 400.0, 240.0)
+        };
+        let (es_top, es_good, es_mid) = if slot.is_body {
+            (550.0, 350.0, 200.0)
+        } else {
+            (280.0, 170.0, 100.0)
+        };
+
+        let def_result: Option<(String, i16, RollQuality, bool)> = if non_zero_count >= 2 {
+            // Hybrid defence (e.g. AR 895 / EV 817 or EV 387 / ES 120): weight ES at ~2.4x AR/EV
+            let combined = (ar as f64) + (ev as f64) + (es as f64) * 2.4;
+            let mut parts: Vec<String> = Vec::with_capacity(3);
+            if ar > 0 {
+                parts.push(format!("AR {ar}"));
+            }
+            if ev > 0 {
+                parts.push(format!("EV {ev}"));
+            }
+            if es > 0 {
+                parts.push(format!("ES {es}"));
+            }
+            let lbl = parts.join(" / ");
+            if combined >= top_t * scale {
+                Some((lbl, 15, RollQuality::Top, es > 0))
+            } else if combined >= good_t * scale {
+                Some((lbl, 10, RollQuality::Good, es > 0))
+            } else if combined >= mid_t * scale {
+                Some((lbl, 5, RollQuality::Mid, es > 0))
+            } else {
+                None
+            }
+        } else if es > 0 {
+            let v = es as f64;
+            if v >= es_top * scale {
+                Some((format!("ES {es}"), 15, RollQuality::Top, true))
+            } else if v >= es_good * scale {
+                Some((format!("ES {es}"), 10, RollQuality::Good, true))
+            } else if v >= es_mid * scale {
+                Some((format!("ES {es}"), 5, RollQuality::Mid, true))
+            } else {
+                None
+            }
+        } else if ev > 0 {
+            let v = ev as f64;
+            if v >= top_t * scale {
+                Some((format!("Evasion {ev}"), 15, RollQuality::Top, false))
+            } else if v >= good_t * scale {
+                Some((format!("Evasion {ev}"), 10, RollQuality::Good, false))
+            } else if v >= mid_t * scale {
+                Some((format!("Evasion {ev}"), 5, RollQuality::Mid, false))
+            } else {
+                None
+            }
+        } else if ar > 0 {
+            let v = ar as f64;
+            if v >= top_t * scale {
+                Some((format!("Armour {ar}"), 15, RollQuality::Top, false))
+            } else if v >= good_t * scale {
+                Some((format!("Armour {ar}"), 10, RollQuality::Good, false))
+            } else if v >= mid_t * scale {
+                Some((format!("Armour {ar}"), 5, RollQuality::Mid, false))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((lbl, pts, q, is_es)) = def_result {
             base_es_scored = is_es;
             raw_score += pts as i32;
             highlights.push(lbl.clone());
@@ -535,11 +587,18 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             )
         }
     } else {
-        (
-            "trash",
-            format!("Grade {grade} ({final_score}/100): weak rolls or low base output. Vendor / disenchant, do not craft."),
-            format!("Ранг {grade} ({final_score}/100): слабые роллы или низкий урон базы. Торговцу или на распыление."),
-        )
+        let (en_msg, ru_msg) = if slot.is_weapon {
+            (
+                format!("Rank {grade} ({final_score}/100): weak mods or low weapon DPS. Vendor or disenchant."),
+                format!("Ранг {grade} ({final_score}/100): слабые моды или низкий DPS. Торговцу или на распыление."),
+            )
+        } else {
+            (
+                format!("Rank {grade} ({final_score}/100): weak stats for this item level. Vendor or disenchant."),
+                format!("Ранг {grade} ({final_score}/100): слабые статы для этого уровня. Торговцу или на распыление."),
+            )
+        };
+        ("trash", en_msg, ru_msg)
     };
 
     let (craft_en, craft_ru) = craft::build_smart_craft_advice(

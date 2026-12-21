@@ -37,14 +37,16 @@ pub struct TradeEstimate {
     pub median_exalted: f64,
     pub max_exalted: f64,
     pub matched_mods: Vec<String>,
+    #[serde(default)]
+    pub base_filters: Vec<String>,
     pub listings: Vec<TradeListingSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StatCacheBlob {
     updated_at: i64,
-    /// Normalized template -> (trade stat id, original text)
-    entries: HashMap<String, String>,
+    /// Normalized template -> list of matching PoE 2 trade stat IDs (handles duplicate & local/global IDs)
+    entries: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +56,8 @@ struct TradeStatsResponse {
 
 #[derive(Debug, Deserialize)]
 struct TradeStatGroup {
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     entries: Vec<TradeStatEntry>,
 }
@@ -74,12 +78,6 @@ struct TradeSearchResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct TradeFetchResponse {
-    #[serde(default)]
-    result: Vec<TradeFetchItem>,
-}
-
-#[derive(Debug, Deserialize)]
 struct TradeFetchItem {
     listing: Option<TradeFetchListing>,
 }
@@ -87,7 +85,7 @@ struct TradeFetchItem {
 #[derive(Debug, Deserialize)]
 struct TradeFetchListing {
     #[serde(default)]
-    indexed: String,
+    indexed: Option<String>,
     price: Option<TradePrice>,
     account: Option<TradeAccount>,
     #[serde(default)]
@@ -102,13 +100,8 @@ struct TradePrice {
 
 #[derive(Debug, Deserialize)]
 struct TradeAccount {
-    online: Option<TradeOnline>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TradeOnline {
     #[serde(default)]
-    status: Option<String>,
+    online: Option<Value>,
 }
 
 struct RateLimiter {
@@ -311,32 +304,47 @@ impl TradeApiClient {
             penalty_secs = 30;
         }
 
-        if let (Some(rules_raw), Some(state_raw)) = (
-            headers.get("x-rate-limit-ip").and_then(|v| v.to_str().ok()),
-            headers
-                .get("x-rate-limit-ip-state")
-                .and_then(|v| v.to_str().ok()),
-        ) {
-            // Format: "5:10:60,15:60:120" -> hits:period:penalty
-            for (rule, state) in rules_raw.split(',').zip(state_raw.split(',')) {
-                let r_parts: Vec<u64> = rule.split(':').filter_map(|p| p.parse().ok()).collect();
-                let s_parts: Vec<u64> = state.split(':').filter_map(|p| p.parse().ok()).collect();
-                if s_parts.len() >= 3 && s_parts[2] > 0 {
-                    penalty_secs = penalty_secs.max(s_parts[2].min(600) + 2);
-                }
-                if r_parts.len() >= 2 && r_parts[0] > 0 && r_parts[1] > 0 {
-                    parsed_rules.push((r_parts[0] as usize, r_parts[1]));
-                }
-                if r_parts.len() >= 2 && !s_parts.is_empty() {
-                    let max_hits = r_parts[0];
-                    let period_secs = r_parts[1];
-                    let cur_hits = s_parts[0];
-                    if cur_hits >= max_hits {
-                        let pause = (period_secs / max_hits.max(1)).clamp(8, 30);
-                        penalty_secs = penalty_secs.max(pause);
-                    } else if cur_hits + 1 >= max_hits {
-                        let gap = (period_secs / max_hits.max(1)).clamp(3, 10);
-                        pacing_delay = pacing_delay.max(Duration::from_secs(gap));
+        // Follow GGG Developer Docs: read dynamic rule names from `X-Rate-Limit-Rules` (defaulting to "ip").
+        let rule_names: Vec<String> = headers
+            .get("x-rate-limit-rules")
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["ip".to_string()]);
+
+        for rule_name in rule_names {
+            let lim_hdr = format!("x-rate-limit-{rule_name}");
+            let state_hdr = format!("x-rate-limit-{rule_name}-state");
+            if let (Some(rules_raw), Some(state_raw)) = (
+                headers.get(&lim_hdr).and_then(|v| v.to_str().ok()),
+                headers.get(&state_hdr).and_then(|v| v.to_str().ok()),
+            ) {
+                // Format: "5:10:60,15:60:120" -> hits:period:penalty
+                for (rule, state) in rules_raw.split(',').zip(state_raw.split(',')) {
+                    let r_parts: Vec<u64> = rule.split(':').filter_map(|p| p.parse().ok()).collect();
+                    let s_parts: Vec<u64> = state.split(':').filter_map(|p| p.parse().ok()).collect();
+                    if s_parts.len() >= 3 && s_parts[2] > 0 {
+                        penalty_secs = penalty_secs.max(s_parts[2].min(600) + 2);
+                    }
+                    if r_parts.len() >= 2 && r_parts[0] > 0 && r_parts[1] > 0 && rule_name == "ip" {
+                        parsed_rules.push((r_parts[0] as usize, r_parts[1]));
+                    }
+                    if r_parts.len() >= 2 && !s_parts.is_empty() {
+                        let max_hits = r_parts[0];
+                        let period_secs = r_parts[1];
+                        let cur_hits = s_parts[0];
+                        if cur_hits >= max_hits {
+                            let pause = (period_secs / max_hits.max(1)).clamp(8, 30);
+                            penalty_secs = penalty_secs.max(pause);
+                        } else if cur_hits + 1 >= max_hits {
+                            let gap = (period_secs / max_hits.max(1)).clamp(3, 10);
+                            pacing_delay = pacing_delay.max(Duration::from_secs(gap));
+                        }
                     }
                 }
             }
@@ -361,10 +369,10 @@ impl TradeApiClient {
         &self,
         storage: &Storage,
         locale: GameLocale,
-    ) -> Result<HashMap<String, String>, String> {
+    ) -> Result<HashMap<String, Vec<String>>, String> {
         let cache_key = match locale {
-            GameLocale::En => "trade2_stats_en",
-            GameLocale::Ru => "trade2_stats_ru",
+            GameLocale::En => "trade2_stats_v2_en",
+            GameLocale::Ru => "trade2_stats_v2_ru",
         };
 
         if let Some(raw) = storage.get_kv(cache_key) {
@@ -402,14 +410,77 @@ impl TradeApiClient {
             .await
             .map_err(|e| format!("Invalid trade2 stats JSON: {e}"))?;
 
-        let mut entries = HashMap::with_capacity(6000);
-        for group in parsed.result {
-            for entry in group.entries {
+        let mut entries: HashMap<String, Vec<String>> = HashMap::with_capacity(8000);
+        let push_id = |map: &mut HashMap<String, Vec<String>>, key: String, id: &str| {
+            if key.is_empty() {
+                return;
+            }
+            let list = map.entry(key).or_default();
+            if list.len() < 4 && !list.iter().any(|existing| existing == id) {
+                list.push(id.to_string());
+            }
+        };
+
+        // Pass 1: Explicit stats (collect all duplicate IDs and stripped `(local)` / `(локальное)` variants)
+        for group in &parsed.result {
+            if group.id != "explicit" {
+                continue;
+            }
+            for entry in &group.entries {
                 let norm = normalize_mod_template(&entry.text);
                 let alt = strip_leading_plus(&norm);
-                entries.entry(norm).or_insert_with(|| entry.id.clone());
-                if !alt.is_empty() {
-                    entries.entry(alt).or_insert(entry.id);
+                push_id(&mut entries, norm.clone(), &entry.id);
+                if alt != norm {
+                    push_id(&mut entries, alt, &entry.id);
+                }
+                if let Some(stripped) = strip_local_suffix(&norm) {
+                    let stripped_alt = strip_leading_plus(stripped);
+                    push_id(&mut entries, stripped.to_string(), &entry.id);
+                    if stripped_alt != stripped {
+                        push_id(&mut entries, stripped_alt, &entry.id);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Implicit stats stored under `imp:` prefix, plus fallback into main map if absent
+        for group in &parsed.result {
+            if group.id != "implicit" {
+                continue;
+            }
+            for entry in &group.entries {
+                let norm = normalize_mod_template(&entry.text);
+                let alt = strip_leading_plus(&norm);
+                push_id(&mut entries, format!("imp:{norm}"), &entry.id);
+                if alt != norm {
+                    push_id(&mut entries, format!("imp:{alt}"), &entry.id);
+                }
+                entries
+                    .entry(norm.clone())
+                    .or_insert_with(|| vec![entry.id.clone()]);
+                if alt != norm {
+                    entries
+                        .entry(alt)
+                        .or_insert_with(|| vec![entry.id.clone()]);
+                }
+            }
+        }
+
+        // Pass 3: Remaining groups (pseudo, fractured, enchant, rune, desecrated, etc.) only if unmapped
+        for group in &parsed.result {
+            if group.id == "explicit" || group.id == "implicit" {
+                continue;
+            }
+            for entry in &group.entries {
+                let norm = normalize_mod_template(&entry.text);
+                let alt = strip_leading_plus(&norm);
+                entries
+                    .entry(norm.clone())
+                    .or_insert_with(|| vec![entry.id.clone()]);
+                if alt != norm {
+                    entries
+                        .entry(alt)
+                        .or_insert_with(|| vec![entry.id.clone()]);
                 }
             }
         }
@@ -458,17 +529,47 @@ impl TradeApiClient {
         let is_rare_weapon = item.weapon_stats.is_some()
             && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic);
 
-        let mut filters: Vec<Value> = Vec::new();
+        let mut and_filters: Vec<Value> = Vec::new();
+        let mut or_groups: Vec<Value> = Vec::new();
         let mut matched_mods: Vec<String> = Vec::new();
-        let mut seen_stat_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_stat_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let is_non_unique_gear = matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic);
+
+        // On Rare/Magic items, aggregate selected elemental resistances into official
+        // `pseudo.pseudo_total_elemental_resistance` so Fire+Cold also matches Lightning+Fire,
+        // and use `pseudo.pseudo_total_life` for flat Life so hybrid + Strength life matches too.
+        let mut pseudo_ele_res_total: f64 = 0.0;
+        let mut pseudo_ele_res_mods: Vec<String> = Vec::new();
+        let mut pseudo_life_selected = false;
+        let mut pseudo_life_mods: Vec<String> = Vec::new();
 
         for mod_text in selected_mods {
             // Local weapon damage rolls are already represented by `equipment_filters.dps`.
             if is_rare_weapon && is_local_weapon_damage_mod(mod_text) {
                 continue;
             }
-            if let Some(stat_id) = lookup_stat_id(&stat_map, mod_text) {
-                if !seen_stat_ids.insert(stat_id.clone()) {
+            if is_non_unique_gear {
+                if let Some(res_eq) = elemental_resist_equivalent(mod_text) {
+                    pseudo_ele_res_total += res_eq;
+                    pseudo_ele_res_mods.push(mod_text.clone());
+                    continue;
+                }
+                if is_flat_max_life_mod(mod_text) {
+                    pseudo_life_selected = true;
+                    pseudo_life_mods.push(mod_text.clone());
+                    continue;
+                }
+            }
+
+            let is_implicit_mod = item
+                .mods
+                .iter()
+                .any(|m| m.kind == crate::parser::ModKind::Implicit && m.text == *mod_text);
+            if let Some(stat_ids) = lookup_stat_ids(&stat_map, mod_text, is_implicit_mod) {
+                let dedup_key = stat_ids.join("|");
+                if !seen_stat_keys.insert(dedup_key) {
+                    // Already summed into the combined filter for this stat ID; mark as matched.
+                    matched_mods.push(mod_text.clone());
                     continue;
                 }
                 // On an overrolled Unique mod (e.g. 32% on 20-30%), keep the exact rolled value
@@ -480,10 +581,10 @@ impl TradeApiClient {
                         .any(|m| m.is_overroll && m.text == *mod_text);
                 let eff_mult = if is_exact_overroll { 1.0 } else { tol_mult };
 
-                // Sum duplicate explicit/hybrid mods that map to the same Trade stat ID (e.g. flat + hybrid Life).
+                // Sum duplicate explicit/hybrid mods that map to the same Trade stat ID (e.g. flat + hybrid Mana).
                 let mut combined_single: f64 = 0.0;
                 let mut single_hits: usize = 0;
-                if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
+                if is_non_unique_gear && !is_implicit_mod {
                     for m in &item.mods {
                         if matches!(
                             m.kind,
@@ -492,7 +593,7 @@ impl TradeApiClient {
                                 | crate::parser::ModKind::Desecrated
                         )
                             && m.values.len() == 1
-                            && lookup_stat_id(&stat_map, &m.text) == Some(stat_id)
+                            && lookup_stat_ids(&stat_map, &m.text, false) == Some(stat_ids)
                         {
                             combined_single += m.values[0];
                             single_hits += 1;
@@ -501,30 +602,86 @@ impl TradeApiClient {
                 }
 
                 let nums = extract_mod_numbers(mod_text);
+                let is_small_discrete = nums.len() == 1
+                    && nums[0] > 0.0
+                    && nums[0] <= 5.0
+                    && (nums[0] - nums[0].round()).abs() < 0.001;
                 let min_val = if single_hits >= 2 && combined_single > 0.0 {
                     Some((combined_single * eff_mult).floor().max(1.0))
                 } else if nums.len() >= 2 {
                     Some(((nums[0] + nums[1]) / 2.0 * eff_mult).floor())
+                } else if is_small_discrete {
+                    // Preserve exact small integer breakpoints (+2 Skills, 3 Charm Slots, +1 Arrow).
+                    Some(nums[0].round())
                 } else if nums.len() == 1 && nums[0] > 0.0 {
                     Some((nums[0] * eff_mult).floor().max(1.0))
                 } else {
                     None
                 };
 
-                let mut f_obj = json!({ "id": stat_id });
-                if let Some(min) = min_val {
-                    f_obj["value"] = json!({ "min": min });
+                if stat_ids.len() == 1 {
+                    let mut f_obj = json!({ "id": stat_ids[0] });
+                    if let Some(min) = min_val {
+                        f_obj["value"] = json!({ "min": min });
+                    }
+                    and_filters.push(f_obj);
+                } else {
+                    let group_filters: Vec<Value> = stat_ids
+                        .iter()
+                        .map(|sid| {
+                            let mut f_obj = json!({ "id": sid });
+                            if let Some(min) = min_val {
+                                f_obj["value"] = json!({ "min": min });
+                            }
+                            f_obj
+                        })
+                        .collect();
+                    or_groups.push(json!({
+                        "type": "count",
+                        "value": { "min": 1 },
+                        "filters": group_filters
+                    }));
                 }
-                filters.push(f_obj);
                 matched_mods.push(mod_text.clone());
+            }
+        }
+
+        if pseudo_ele_res_total > 0.0 {
+            let min_res = (pseudo_ele_res_total * tol_mult).floor().max(1.0);
+            and_filters.push(json!({
+                "id": "pseudo.pseudo_total_elemental_resistance",
+                "value": { "min": min_res }
+            }));
+            matched_mods.extend(pseudo_ele_res_mods);
+        }
+
+        if pseudo_life_selected {
+            let total_item_life: f64 = item
+                .mods
+                .iter()
+                .filter(|m| m.kind != crate::parser::ModKind::Rune && is_flat_max_life_mod(&m.text))
+                .filter_map(|m| m.values.first().copied())
+                .sum();
+            let fallback_life: f64 = pseudo_life_mods
+                .iter()
+                .filter_map(|t| extract_mod_numbers(t).into_iter().next())
+                .sum();
+            let eff_life = total_item_life.max(fallback_life);
+            if eff_life > 0.0 {
+                and_filters.push(json!({
+                    "id": "pseudo.pseudo_total_life",
+                    "value": { "min": (eff_life * tol_mult).floor().max(1.0) }
+                }));
+                matched_mods.extend(pseudo_life_mods);
             }
         }
 
         // Abort if no selected mods matched the Trade stat index to avoid an unfiltered category query.
         if !selected_mods.is_empty()
             && !is_rare_weapon
-            && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic)
-            && filters.is_empty()
+            && is_non_unique_gear
+            && and_filters.is_empty()
+            && or_groups.is_empty()
             && item.spirit.unwrap_or(0) < 30
         {
             return Err(match item.locale {
@@ -534,7 +691,8 @@ impl TradeApiClient {
         }
 
         // Build official PoE 2 Trade query body using verified `type_filters` & `equipment_filters`
-        let query = build_trade2_query(item, filters, tol_mult);
+        let (query, base_filters) =
+            build_trade2_query_with_meta(item, and_filters, or_groups, tol_mult);
 
         let host = match item.locale {
             GameLocale::En => "https://www.pathofexile.com",
@@ -589,11 +747,12 @@ impl TradeApiClient {
                 median_exalted: 0.0,
                 max_exalted: 0.0,
                 matched_mods,
+                base_filters,
                 listings: vec![],
             });
         }
 
-        // Fetch the first 10 listings in a single request.
+        // Fetch the first 10 listings in a single request (retry once on transient body decode error).
         let ids: Vec<&str> = search.result.iter().take(10).map(String::as_str).collect();
         let fetch_url = format!(
             "{host}/api/trade2/fetch/{}?query={}&realm=poe2",
@@ -601,43 +760,67 @@ impl TradeApiClient {
             search.id
         );
 
-        self.wait_rate_limit(item.locale).await?;
-        let fetch_resp = self
-            .http
-            .get(&fetch_url)
-            .send()
-            .await
-            .map_err(|e| format!("PoE 2 Trade fetch failed: {e}"))?;
-        let fetch_429 = fetch_resp.status().as_u16() == 429;
-        self.record_rate_limit_headers(fetch_resp.headers(), fetch_429, false);
+        let mut fetch_body_opt: Option<String> = None;
+        let mut last_body_err = String::new();
+        for attempt in 0..2 {
+            self.wait_rate_limit(item.locale).await?;
+            let fetch_resp = self
+                .http
+                .get(&fetch_url)
+                .send()
+                .await
+                .map_err(|e| format!("PoE 2 Trade fetch failed: {e}"))?;
+            let fetch_429 = fetch_resp.status().as_u16() == 429;
+            self.record_rate_limit_headers(fetch_resp.headers(), fetch_429, false);
 
-        if !fetch_resp.status().is_success() {
-            if fetch_429 {
-                let rem = self.active_cooldown_secs().unwrap_or(20);
-                return Err(match item.locale {
-                    GameLocale::Ru => format!("Лимит запросов PoE Trade (429): подождите {rem} сек."),
-                    GameLocale::En => format!("PoE Trade rate limit (429): wait {rem}s."),
-                });
+            if !fetch_resp.status().is_success() {
+                if fetch_429 {
+                    let rem = self.active_cooldown_secs().unwrap_or(20);
+                    return Err(match item.locale {
+                        GameLocale::Ru => format!("Лимит запросов PoE Trade (429): подождите {rem} сек."),
+                        GameLocale::En => format!("PoE Trade rate limit (429): wait {rem}s."),
+                    });
+                }
+                return Err(format!("PoE 2 Trade fetch HTTP {}", fetch_resp.status()));
             }
-            return Err(format!("PoE 2 Trade fetch HTTP {}", fetch_resp.status()));
+
+            match fetch_resp.text().await {
+                Ok(text) => {
+                    fetch_body_opt = Some(text);
+                    break;
+                }
+                Err(e) => {
+                    last_body_err = format!("PoE 2 Trade fetch body read error: {e}");
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                }
+            }
         }
+        let fetch_body = fetch_body_opt.ok_or(last_body_err)?;
 
-        let fetched: TradeFetchResponse = fetch_resp
-            .json()
-            .await
+        // Parse leniently: GGG occasionally returns `null` entries for just-sold listings
+        // or unusual account/online shapes; skip malformed entries instead of aborting.
+        let raw_fetch: Value = serde_json::from_str(&fetch_body)
             .map_err(|e| format!("Invalid trade fetch JSON: {e}"))?;
+        let fetched_items: Vec<TradeFetchItem> = raw_fetch
+            .get("result")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|v| !v.is_null())
+                    .filter_map(|v| serde_json::from_value::<TradeFetchItem>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        let div_rate = if divine_to_exalted > 1.0 {
-            divine_to_exalted
-        } else {
-            150.0
-        };
+        let rates = CurrencyRates::from_storage(storage, league, divine_to_exalted);
 
         let mut listings: Vec<TradeListingSummary> = Vec::new();
-        for entry in fetched.result {
+        for entry in fetched_items {
             let Some(l) = entry.listing else { continue };
             let Some(p) = l.price else { continue };
-            let ex_eq = convert_to_exalted(p.amount, &p.currency, div_rate);
+            let ex_eq = convert_to_exalted(p.amount, &p.currency, &rates);
             if ex_eq <= 0.0 {
                 continue;
             }
@@ -646,7 +829,7 @@ impl TradeApiClient {
             } else if l
                 .account
                 .and_then(|a| a.online)
-                .and_then(|o| o.status)
+                .and_then(|o| o.get("status").and_then(Value::as_str).map(String::from))
                 .as_deref()
                 == Some("afk")
             {
@@ -659,7 +842,7 @@ impl TradeApiClient {
                 price_amount: p.amount,
                 price_currency: p.currency,
                 exalted_equivalent: round2(ex_eq),
-                indexed: l.indexed,
+                indexed: l.indexed.unwrap_or_default(),
                 status,
             });
         }
@@ -692,6 +875,7 @@ impl TradeApiClient {
             median_exalted: med_ex,
             max_exalted: max_ex,
             matched_mods,
+            base_filters,
             listings,
         };
         self.cache_put(cache_key, estimate.clone());
@@ -708,20 +892,45 @@ impl Default for TradeApiClient {
 /// Builds a verified PoE 2 Trade2 query with `type_filters` (category, rarity, ilvl)
 /// and `equipment_filters` (weapon DPS, crit, base Spirit) for both EN and RU clients.
 pub fn build_trade2_query(item: &ParsedItem, stat_filters: Vec<Value>, tol_mult: f64) -> Value {
+    build_trade2_query_with_groups(item, stat_filters, Vec::new(), tol_mult)
+}
+
+pub fn build_trade2_query_with_groups(
+    item: &ParsedItem,
+    stat_filters: Vec<Value>,
+    or_groups: Vec<Value>,
+    tol_mult: f64,
+) -> Value {
+    build_trade2_query_with_meta(item, stat_filters, or_groups, tol_mult).0
+}
+
+pub fn build_trade2_query_with_meta(
+    item: &ParsedItem,
+    stat_filters: Vec<Value>,
+    or_groups: Vec<Value>,
+    tol_mult: f64,
+) -> (Value, Vec<String>) {
+    let mut stats = vec![json!({
+        "type": "and",
+        "filters": stat_filters
+    })];
+    stats.extend(or_groups);
+
     let mut query = json!({
         "status": { "option": "available" },
-        "stats": [{
-            "type": "and",
-            "filters": stat_filters
-        }]
+        "stats": stats
     });
 
     let mut type_filters = serde_json::Map::new();
     let mut equip_filters = serde_json::Map::new();
+    let mut base_filters: Vec<String> = Vec::new();
 
-    // Category filter (shared across EN and RU hosts).
-    if let Some(cat_id) = item_class_to_trade2_category(&item.item_class) {
-        type_filters.insert("category".to_string(), json!({ "option": cat_id }));
+    // Category filter (shared across EN and RU hosts). Skip for Currency since `query.type`
+    // already uniquely identifies currencies/omens/essences/uncut gems.
+    if item.rarity != ItemRarity::Currency {
+        if let Some(cat_id) = item_class_to_trade2_category(&item.item_class) {
+            type_filters.insert("category".to_string(), json!({ "option": cat_id }));
+        }
     }
 
     // 2. Rarity filter + exact Name/Type where appropriate
@@ -739,9 +948,13 @@ pub fn build_trade2_query(item: &ParsedItem, stat_filters: Vec<Value>, tol_mult:
         }
         ItemRarity::Rare | ItemRarity::Magic => {
             type_filters.insert("rarity".to_string(), json!({ "option": "nonunique" }));
+            // Only constrain ilvl for true T1 crafting bases (ilvl 82+ with open affix slots).
+            let has_open_slot =
+                item.open_prefixes.unwrap_or(0) > 0 || item.open_suffixes.unwrap_or(0) > 0;
             if let Some(ilvl) = item.item_level {
-                if ilvl >= 78 {
-                    type_filters.insert("ilvl".to_string(), json!({ "min": ilvl.saturating_sub(2) }));
+                if ilvl >= 82 && has_open_slot {
+                    type_filters.insert("ilvl".to_string(), json!({ "min": 82 }));
+                    base_filters.push("ilvl ≥ 82".to_string());
                 }
             }
         }
@@ -753,6 +966,7 @@ pub fn build_trade2_query(item: &ParsedItem, stat_filters: Vec<Value>, tol_mult:
             if let Some(ilvl) = item.item_level {
                 if ilvl >= 80 {
                     type_filters.insert("ilvl".to_string(), json!({ "min": ilvl }));
+                    base_filters.push(format!("ilvl ≥ {ilvl}"));
                 }
             }
         }
@@ -762,45 +976,64 @@ pub fn build_trade2_query(item: &ParsedItem, stat_filters: Vec<Value>, tol_mult:
         _ => {}
     }
 
-    // 3. Equipment filters: Weapon tDPS & base Spirit (for Rare/Magic gear)
+    // 3. Equipment filters: Weapon tDPS, rolled Crit, high Spirit, and top-end Defences
     if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
         if let Some(ws) = &item.weapon_stats {
             if ws.total_dps >= 40.0 {
                 let min_dps = (ws.total_dps * tol_mult).floor().max(1.0);
                 equip_filters.insert("dps".to_string(), json!({ "min": min_dps }));
+                base_filters.push(format!("DPS ≥ {:.0}", min_dps));
             }
-            // Include local weapon crit chance in equipment_filters when above baseline (>= 8.5%)
-            if let Some(crit) = ws.crit_chance {
-                if crit >= 8.5 {
-                    let min_crit = ((crit * tol_mult) * 10.0).floor() / 10.0;
-                    equip_filters.insert("crit".to_string(), json!({ "min": min_crit }));
+            // Only filter weapon crit if a crit-chance mod actually rolled on this weapon
+            // (avoids choking Daggers/Quarterstaves that natively have 10-17% base crit).
+            let has_rolled_crit_mod = item.mods.iter().any(|m| {
+                let low = m.text.to_lowercase();
+                low.contains("critical hit chance") || low.contains("шанса критического")
+            });
+            if has_rolled_crit_mod {
+                if let Some(crit) = ws.crit_chance {
+                    if crit >= 8.5 {
+                        let min_crit = ((crit * tol_mult) * 10.0).floor() / 10.0;
+                        equip_filters.insert("crit".to_string(), json!({ "min": min_crit }));
+                        base_filters.push(format!("Crit ≥ {min_crit:.1}%"));
+                    }
                 }
             }
         }
         if let Some(sp) = item.spirit {
-            if sp >= 30 {
+            let cls_low = item.item_class.to_lowercase();
+            let is_sceptre = cls_low.contains("sceptre") || cls_low.contains("скипетр");
+            let sp_threshold = if is_sceptre { 130 } else { 30 };
+            if sp >= sp_threshold {
                 let min_sp = ((sp as f64) * tol_mult).floor().max(1.0);
                 equip_filters.insert("spirit".to_string(), json!({ "min": min_sp }));
+                base_filters.push(format!("Spirit ≥ {:.0}", min_sp));
             }
         }
-        // Include high base Armour / Evasion / Energy Shield so 600+ EV helms or 500+ ES chests
-        // aren't compared against 10,000 low-defence 1-exalt items.
+        // Only apply automatic AR/EV/ES equipment filters on genuinely high-defence pieces
+        // so mid-defence Life+Res gear is never choked out of search results.
         let cls_low = item.item_class.to_lowercase();
         let is_body = cls_low.contains("body") || cls_low.contains("доспех");
-        let (ar_ev_min, es_min) = if is_body { (800, 300) } else { (350, 150) };
+        let (ar_ev_min, es_min) = if is_body { (1100, 450) } else { (550, 220) };
         if let Some(ev) = item.defences.evasion {
             if ev >= ar_ev_min {
-                equip_filters.insert("ev".to_string(), json!({ "min": ((ev as f64) * tol_mult).floor() }));
+                let min_ev = ((ev as f64) * tol_mult).floor();
+                equip_filters.insert("ev".to_string(), json!({ "min": min_ev }));
+                base_filters.push(format!("EV ≥ {:.0}", min_ev));
             }
         }
         if let Some(ar) = item.defences.armour {
             if ar >= ar_ev_min {
-                equip_filters.insert("ar".to_string(), json!({ "min": ((ar as f64) * tol_mult).floor() }));
+                let min_ar = ((ar as f64) * tol_mult).floor();
+                equip_filters.insert("ar".to_string(), json!({ "min": min_ar }));
+                base_filters.push(format!("AR ≥ {:.0}", min_ar));
             }
         }
         if let Some(es) = item.defences.energy_shield {
             if es >= es_min {
-                equip_filters.insert("es".to_string(), json!({ "min": ((es as f64) * tol_mult).floor() }));
+                let min_es = ((es as f64) * tol_mult).floor();
+                equip_filters.insert("es".to_string(), json!({ "min": min_es }));
+                base_filters.push(format!("ES ≥ {:.0}", min_es));
             }
         }
     }
@@ -822,7 +1055,55 @@ pub fn build_trade2_query(item: &ParsedItem, stat_filters: Vec<Value>, tol_mult:
         query["filters"] = Value::Object(top_filters);
     }
 
-    query
+    (query, base_filters)
+}
+
+fn elemental_resist_equivalent(text: &str) -> Option<f64> {
+    let low = text.to_lowercase();
+    if low.contains("chaos")
+        || low.contains("хаос")
+        || low.contains("maximum")
+        || low.contains("максим")
+        || low.contains("allies")
+        || low.contains("союзник")
+        || low.contains("minion")
+        || low.contains("приспешник")
+        || low.contains("penetr")
+        || low.contains("пробива")
+    {
+        return None;
+    }
+    let val = extract_mod_numbers(text).into_iter().next()?;
+    if val <= 0.0 {
+        return None;
+    }
+    if low.contains("all elemental resistances") || low.contains("сопротивлению всем стихиям") {
+        return Some(val * 3.0);
+    }
+    let is_single_ele = (low.contains("fire resistance")
+        || low.contains("cold resistance")
+        || low.contains("lightning resistance")
+        || low.contains("сопротивлению огню")
+        || low.contains("сопротивлению холоду")
+        || low.contains("сопротивлению молнии"))
+        && !low.contains("and ");
+    if is_single_ele {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn is_flat_max_life_mod(text: &str) -> bool {
+    let low = text.to_lowercase();
+    (low.contains("to maximum life") || low.contains("к максимуму здоровья"))
+        && !low.contains('%')
+        && !low.contains("per ")
+        && !low.contains("за ")
+        && !low.contains("minion")
+        && !low.contains("приспешник")
+        && !low.contains("totem")
+        && !low.contains("тотем")
 }
 
 fn is_local_weapon_damage_mod(text: &str) -> bool {
@@ -844,7 +1125,7 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("weapon.talisman")
     } else if low.contains("trap") || low.contains("ловуш") {
         Some("weapon.trap")
-    } else if low.contains("crossbow") || low.contains("арбалет") {
+    } else if low.contains("crossbow") || low.contains("арбалет") || low.contains("самострел") {
         Some("weapon.crossbow")
     } else if low.contains("bow") || low.contains("лук") {
         Some("weapon.bow")
@@ -876,8 +1157,6 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("weapon.claw")
     } else if low.contains("dagger") || low.contains("кинжал") {
         Some("weapon.dagger")
-    } else if low.contains("trap") || low.contains("ловушк") {
-        Some("weapon.trap")
     } else if low.contains("quiver") || low.contains("колчан") {
         Some("armour.quiver")
     } else if low.contains("helmet") || low.contains("шлем") {
@@ -892,6 +1171,8 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("armour.focus")
     } else if low.contains("buckler") || low.contains("баклер") {
         Some("armour.buckler")
+    } else if low.contains("targe") || low.contains("тарджет") {
+        Some("armour.targe")
     } else if low.contains("shield") || low.contains("щит") {
         Some("armour.shield")
     } else if low.contains("amulet") || low.contains("амулет") {
@@ -916,22 +1197,22 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("map.ultimatum")
     } else if low.contains("barya") || low.contains("бари") || low.contains("барь") {
         Some("map.barya")
-    } else if low.contains("tablet") || low.contains("скрижал") {
+    } else if low.contains("tablet") || low.contains("скрижал") || low.contains("плитк") {
         Some("map.tablet")
     } else if low.contains("relic") || low.contains("реликв") {
         Some("sanctum.relic")
     } else if low.contains("omen") || low.contains("предзнамен") {
         Some("currency.omen")
-    } else if low.contains("rune")
-        || low.contains("рун")
-        || low.contains("socketable")
-        || low.contains("усилител")
-    {
-        Some("currency.rune")
     } else if low.contains("soul core") || low.contains("ядр") && low.contains("душ") {
         Some("currency.soulcore")
-    } else if low.contains("essence") || low.contains("сущност") {
-        Some("currency.essence")
+    } else if low.contains("rune") || low.contains("рун") {
+        Some("currency.rune")
+    } else if low.contains("augment") || low.contains("socketable") || low.contains("усилител") {
+        Some("currency.socketable")
+    } else if low.contains("uncut") || low.contains("неогранённ") || low.contains("неограненн") {
+        Some("gem")
+    } else if low.contains("currency") || low.contains("валют") || low.contains("essence") || low.contains("сущност") {
+        Some("currency")
     } else {
         None
     }
@@ -981,28 +1262,67 @@ pub fn build_poe2db_url(item: &ParsedItem, ui_lang: &str) -> String {
     format!("https://poe2db.tw/{lang_path}/Items")
 }
 
-pub fn lookup_stat_id<'a>(stat_map: &'a HashMap<String, String>, mod_text: &str) -> Option<&'a String> {
+fn strip_local_suffix(s: &str) -> Option<&str> {
+    s.strip_suffix(" (local)")
+        .or_else(|| s.strip_suffix(" (локальное)"))
+}
+
+pub fn lookup_stat_ids<'a>(
+    stat_map: &'a HashMap<String, Vec<String>>,
+    mod_text: &str,
+    prefer_implicit: bool,
+) -> Option<&'a Vec<String>> {
     let norm = normalize_mod_template(mod_text);
-    if let Some(id) = stat_map.get(&norm) {
-        return Some(id);
-    }
+    let mut candidates: Vec<String> = Vec::with_capacity(6);
+    candidates.push(norm.clone());
     let no_plus = strip_leading_plus(&norm);
-    if let Some(id) = stat_map.get(&no_plus) {
-        return Some(id);
+    if no_plus != norm {
+        candidates.push(no_plus);
     }
     // Russian PoE 2 stat templates occasionally swap "повышение" <-> "увеличение"
     if norm.contains("повышение") {
         let swapped = norm.replace("повышение", "увеличение");
-        if let Some(id) = stat_map.get(&swapped).or_else(|| stat_map.get(&strip_leading_plus(&swapped))) {
-            return Some(id);
-        }
+        let swapped_no_plus = strip_leading_plus(&swapped);
+        candidates.push(swapped);
+        candidates.push(swapped_no_plus);
     } else if norm.contains("увеличение") {
         let swapped = norm.replace("увеличение", "повышение");
-        if let Some(id) = stat_map.get(&swapped).or_else(|| stat_map.get(&strip_leading_plus(&swapped))) {
-            return Some(id);
+        let swapped_no_plus = strip_leading_plus(&swapped);
+        candidates.push(swapped);
+        candidates.push(swapped_no_plus);
+    }
+    // Russian plural declension on Belt charm slots ("Имеет 2 ячейки для оберегов" -> "имеет # ячейку для оберегов")
+    if norm.contains("ячейки для оберегов") || norm.contains("ячеек для оберегов") {
+        candidates.push(
+            norm.replace("ячейки для оберегов", "ячейку для оберегов")
+                .replace("ячеек для оберегов", "ячейку для оберегов"),
+        );
+    }
+
+    if prefer_implicit {
+        for cand in &candidates {
+            if let Some(ids) = stat_map.get(&format!("imp:{cand}")) {
+                if !ids.is_empty() {
+                    return Some(ids);
+                }
+            }
+        }
+    }
+    for cand in &candidates {
+        if let Some(ids) = stat_map.get(cand) {
+            if !ids.is_empty() {
+                return Some(ids);
+            }
         }
     }
     None
+}
+
+pub fn lookup_stat_id<'a>(
+    stat_map: &'a HashMap<String, Vec<String>>,
+    mod_text: &str,
+) -> Option<&'a String> {
+    lookup_stat_ids(stat_map, mod_text, false).and_then(|v| v.first())
 }
 
 fn strip_leading_plus(s: &str) -> String {
@@ -1051,16 +1371,55 @@ fn extract_mod_numbers(s: &str) -> Vec<f64> {
     nums
 }
 
-fn convert_to_exalted(amount: f64, currency: &str, div_to_ex: f64) -> f64 {
+struct CurrencyRates {
+    divine: f64,
+    chaos: f64,
+    annul: f64,
+    chance: f64,
+    vaal: f64,
+    regal: f64,
+    alchemy: f64,
+    mirror: f64,
+}
+
+impl CurrencyRates {
+    fn from_storage(storage: &Storage, league: &str, divine_to_exalted: f64) -> Self {
+        let div = if divine_to_exalted > 1.0 {
+            divine_to_exalted
+        } else {
+            150.0
+        };
+        let lookup = |name: &str, fallback: f64| -> f64 {
+            storage
+                .lookup_price(league, name)
+                .map(|p| p.exalted_value)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(fallback)
+        };
+        Self {
+            divine: div,
+            chaos: lookup("Chaos Orb", div / 30.0),
+            annul: lookup("Orb of Annulment", div / 8.0),
+            chance: lookup("Orb of Chance", 1.5),
+            vaal: lookup("Vaal Orb", 0.5),
+            regal: lookup("Regal Orb", 0.35),
+            alchemy: lookup("Orb of Alchemy", 0.25),
+            mirror: lookup("Mirror of Kalandra", div * 500.0),
+        }
+    }
+}
+
+fn convert_to_exalted(amount: f64, currency: &str, rates: &CurrencyRates) -> f64 {
     match currency.trim().to_lowercase().as_str() {
         "exalted" | "ex" => amount,
-        "divine" | "div" => amount * div_to_ex,
-        "chaos" => amount * (div_to_ex / 30.0),
-        "annul" => amount * (div_to_ex / 8.0),
-        "chance" => amount * 1.5,
-        "vaal" => amount * 0.5,
-        "regal" => amount * 0.35,
-        "alchemy" | "alch" => amount * 0.25,
+        "divine" | "div" => amount * rates.divine,
+        "chaos" => amount * rates.chaos,
+        "annul" => amount * rates.annul,
+        "chance" => amount * rates.chance,
+        "vaal" => amount * rates.vaal,
+        "regal" => amount * rates.regal,
+        "alchemy" | "alch" => amount * rates.alchemy,
+        "mirror" => amount * rates.mirror,
         "transmute" | "aug" | "augment" | "alt" | "wisdom" => amount * 0.04,
         _ => amount,
     }
@@ -1158,14 +1517,18 @@ mod tests {
 
     #[test]
     fn matches_ru_stat_with_synonym_and_plus_fallback() {
-        let mut map = HashMap::new();
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
         map.insert(
             "#% увеличение скорости атаки".to_string(),
-            "explicit.stat_210067635".to_string(),
+            vec!["explicit.stat_210067635".to_string()],
         );
         map.insert(
             "#% к сопротивлению молнии".to_string(),
-            "explicit.stat_1671376347".to_string(),
+            vec!["explicit.stat_1671376347".to_string()],
+        );
+        map.insert(
+            "imp:имеет # ячейку для оберегов".to_string(),
+            vec!["implicit.stat_1416292992".to_string()],
         );
         assert_eq!(
             lookup_stat_id(&map, "14% повышение скорости атаки").map(String::as_str),
@@ -1175,5 +1538,114 @@ mod tests {
             lookup_stat_id(&map, "+34% к сопротивлению молнии").map(String::as_str),
             Some("explicit.stat_1671376347")
         );
+        assert_eq!(
+            lookup_stat_ids(&map, "Имеет 2 ячейки для оберегов", true)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("implicit.stat_1416292992")
+        );
+    }
+
+    #[test]
+    fn parses_fetch_json_leniently_with_null_entries_and_online_variants() {
+        let body = r#"{
+            "result": [
+                null,
+                {
+                    "id": "abc",
+                    "listing": {
+                        "indexed": null,
+                        "price": { "amount": 2, "currency": "exalted" },
+                        "account": { "online": null },
+                        "fee": 4200
+                    }
+                },
+                {
+                    "id": "def",
+                    "listing": {
+                        "indexed": "2026-12-21T10:00:00Z",
+                        "price": { "amount": 1, "currency": "regal" },
+                        "account": { "online": { "league": "Standard", "status": "afk" } }
+                    }
+                }
+            ]
+        }"#;
+        let raw: Value = serde_json::from_str(body).expect("valid json");
+        let parsed: Vec<TradeFetchItem> = raw
+            .get("result")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter(|v| !v.is_null())
+            .filter_map(|v| serde_json::from_value::<TradeFetchItem>(v.clone()).ok())
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].listing.as_ref().unwrap().indexed, None);
+        assert!(parsed[0].listing.as_ref().unwrap().fee.is_some());
+        assert_eq!(
+            parsed[1]
+                .listing
+                .as_ref()
+                .unwrap()
+                .account
+                .as_ref()
+                .unwrap()
+                .online
+                .as_ref()
+                .unwrap()
+                .get("status")
+                .and_then(Value::as_str),
+            Some("afk")
+        );
+    }
+
+    #[test]
+    fn builds_count_or_group_for_duplicate_or_local_stat_ids() {
+        let item = crate::parser::parse_item(
+            "Item Class: Boots\nRarity: Unique\nTorchoak Step\nReefsteel Greaves\n--------\nItem Level: 73",
+        )
+        .unwrap();
+        let q = build_trade2_query_with_groups(
+            &item,
+            vec![json!({ "id": "explicit.stat_2250533757", "value": { "min": 13.0 } })],
+            vec![json!({
+                "type": "count",
+                "value": { "min": 1 },
+                "filters": [
+                    { "id": "explicit.stat_2866361420", "value": { "min": 67.0 } },
+                    { "id": "explicit.stat_1062208444", "value": { "min": 67.0 } }
+                ]
+            })],
+            0.85,
+        );
+        let stats = q["stats"].as_array().unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[1]["type"], "count");
+        assert_eq!(stats[1]["value"]["min"], 1);
+    }
+
+    #[test]
+    fn recognizes_pseudo_resists_life_and_omits_hidden_ilvl_and_base_crit_walls() {
+        assert_eq!(elemental_resist_equivalent("+34% to Fire Resistance"), Some(34.0));
+        assert_eq!(elemental_resist_equivalent("+12% to all Elemental Resistances"), Some(36.0));
+        assert_eq!(elemental_resist_equivalent("+33% к сопротивлению холоду"), Some(33.0));
+        assert_eq!(elemental_resist_equivalent("+20% to Chaos Resistance"), None);
+        assert_eq!(
+            elemental_resist_equivalent("Allies in your Presence have +13% to all Elemental Resistances"),
+            None
+        );
+        assert!(is_flat_max_life_mod("+130 to maximum Life"));
+        assert!(is_flat_max_life_mod("+130 к максимуму здоровья"));
+        assert!(!is_flat_max_life_mod("Lose 2% of maximum Life on Kill"));
+
+        // Rare dagger with 15% base crit (no rolled crit mod) and ilvl 79 must NOT emit hidden crit or ilvl filters
+        let dagger = crate::parser::parse_item(
+            "Item Class: Daggers\nRarity: Rare\nSorrow Hunger\nHoned Dagger\n--------\nPhysical Damage: 53-122\nCritical Hit Chance: 15.00%\nAttacks per Second: 1.90\n--------\nItem Level: 79\n--------\nAdds 14 to 27 Fire Damage",
+        )
+        .unwrap();
+        let (q, base_filters) = build_trade2_query_with_meta(&dagger, vec![], vec![], 0.85);
+        assert!(q["filters"]["type_filters"]["filters"].get("ilvl").is_none());
+        assert!(q["filters"]["equipment_filters"]["filters"].get("crit").is_none());
+        assert!(base_filters.iter().any(|f| f.starts_with("DPS")));
     }
 }

@@ -235,6 +235,7 @@ export interface TradeEstimate {
   median_exalted: number;
   max_exalted: number;
   matched_mods: string[];
+  base_filters?: string[];
   listings: TradeListingSummary[];
 }
 

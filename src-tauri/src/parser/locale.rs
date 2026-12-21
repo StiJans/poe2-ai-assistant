@@ -1,4 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+const RU_UNIQUES_JSON: &str = include_str!("../../data/ru_uniques.json");
+
+fn ru_uniques_map() -> &'static HashMap<String, String> {
+    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| serde_json::from_str(RU_UNIQUES_JSON).unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -232,6 +241,7 @@ pub fn ru_to_en_market_name(ru_name: &str) -> Option<&'static str> {
         "Охотник за головами" => Some("Headhunter"),
         "Фрагменты сновидений" => Some("Dream Fragments"),
         "Временной разлом" => Some("Temporalis"),
+        "Шёпот братства" | "Шепот братства" => Some("Whisper of the Brotherhood"),
         "Звёздный амулет" | "Звездный амулет" => Some("Stellar Amulet"),
         "Янтарный амулет" => Some("Amber Amulet"),
         "Нефритовый амулет" => Some("Jade Amulet"),
@@ -247,12 +257,22 @@ pub fn ru_to_en_market_name(ru_name: &str) -> Option<&'static str> {
     }
 }
 
-/// Maps Russian PoE 2 Rune names (Lesser / base / Greater / Perfect) to poe.ninja English names.
+/// Maps Russian PoE 2 Unique and Rune names to canonical English names
+/// used by poe.ninja / poe2scout market feeds.
 pub fn ru_to_en_dynamic_market_name(ru_name: &str) -> Option<String> {
     if let Some(exact) = ru_to_en_market_name(ru_name) {
         return Some(exact.to_string());
     }
     let low = ru_name.trim().to_lowercase();
+    if let Some(en_unique) = ru_uniques_map().get(&low) {
+        return Some(en_unique.clone());
+    }
+    let no_yo = low.replace('ё', "е");
+    if no_yo != low {
+        if let Some(en_unique) = ru_uniques_map().get(&no_yo) {
+            return Some(en_unique.clone());
+        }
+    }
     let (tier_prefix, rest) = if let Some(r) = low.strip_prefix("малая руна ") {
         ("Lesser ", r)
     } else if let Some(r) = low.strip_prefix("большая руна ") {
@@ -294,7 +314,7 @@ pub fn item_class_to_poe2db_slug(item_class: &str) -> Option<&'static str> {
         Some("Rings")
     } else if low.contains("belt") || low.contains("пояс") {
         Some("Belts")
-    } else if low.contains("crossbow") || low.contains("арбалет") {
+    } else if low.contains("crossbow") || low.contains("арбалет") || low.contains("самострел") {
         Some("Crossbows")
     } else if low.contains("bow") || low.contains("лук") {
         Some("Bows")
@@ -312,8 +332,16 @@ pub fn item_class_to_poe2db_slug(item_class: &str) -> Option<&'static str> {
         Some("Two_Hand_Maces")
     } else if low.contains("mace") || low.contains("булав") {
         Some("One_Hand_Maces")
+    } else if low.contains("two hand") && (low.contains("sword") || low.contains("меч"))
+        || low.contains("двуручн") && low.contains("меч")
+    {
+        Some("Two_Hand_Swords")
     } else if low.contains("sword") || low.contains("меч") {
         Some("One_Hand_Swords")
+    } else if low.contains("two hand") && (low.contains("axe") || low.contains("топор"))
+        || low.contains("двуручн") && low.contains("топор")
+    {
+        Some("Two_Hand_Axes")
     } else if low.contains("axe") || low.contains("топор") {
         Some("One_Hand_Axes")
     } else if low.contains("claw") || low.contains("когт") {
@@ -322,7 +350,7 @@ pub fn item_class_to_poe2db_slug(item_class: &str) -> Option<&'static str> {
         Some("Daggers")
     } else if low.contains("trap") || low.contains("ловушк") {
         Some("Traps")
-    } else if low.contains("buckler") || low.contains("баклер") {
+    } else if low.contains("buckler") || low.contains("баклер") || low.contains("targe") || low.contains("тарджет") {
         Some("Bucklers")
     } else if low.contains("relic") || low.contains("реликв") {
         Some("Relics")
@@ -362,7 +390,7 @@ pub fn item_class_to_poe2db_slug(item_class: &str) -> Option<&'static str> {
         Some("Charms")
     } else if low.contains("flask") || low.contains("флакон") {
         Some("Flasks")
-    } else if low.contains("tablet") || low.contains("скрижал") {
+    } else if low.contains("tablet") || low.contains("скрижал") || low.contains("плитк") {
         Some("Precursor_Tablet")
     } else if low.contains("currency") || low.contains("валют") {
         Some("Currency")

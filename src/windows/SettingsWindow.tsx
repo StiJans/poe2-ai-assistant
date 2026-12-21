@@ -13,6 +13,7 @@ import type {
 } from "../types";
 
 const ENABLE_BUILD_FEATURES = false;
+const ENABLE_GGG_OAUTH = false;
 const ENABLE_TEST_TAB = import.meta.env.DEV;
 
 const PROVIDER_PRESETS: Record<
@@ -1129,7 +1130,8 @@ export function SettingsWindow() {
               </button>
             </section>
 
-            {/* Official GGG OAuth 2.1 PKCE */}
+            {/* Official GGG OAuth 2.1 PKCE — hidden while GGG new app registrations remain closed */}
+            {ENABLE_GGG_OAUTH && settings && (
             <section className="rounded-[5px] border border-[#2a2730] bg-[#151419] p-4 space-y-3">
               <details className="group" open={hasGggToken}>
                 <summary className="flex cursor-pointer items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#a7a095] hover:text-[#ece7dc]">
@@ -1217,6 +1219,7 @@ export function SettingsWindow() {
                 </div>
               </details>
             </section>
+            )}
           </>
         )}
 
@@ -1391,8 +1394,13 @@ export function SettingsWindow() {
         )}
       </main>
 
-      <footer className="flex items-center justify-between gap-3 border-t border-[#232028] bg-[#0b0b0e] px-6 py-2 text-xs text-[#756f66]">
-        <span>{t.trayTip}</span>
+      <footer className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[#232028] bg-[#0b0b0e] px-6 py-2 text-[11px] text-[#756f66]">
+        <div className="min-w-0 leading-tight">
+          <span>{t.trayTip}</span>
+          <div className="text-[10px] text-[#5e5952]">
+            This product isn&apos;t affiliated with or endorsed by Grinding Gear Games in any way.
+          </div>
+        </div>
         <button
           onClick={() => void handleCheckUpdate()}
           disabled={checkingUpdate || installingUpdate}

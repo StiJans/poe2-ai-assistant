@@ -215,6 +215,124 @@ const ROLL_ROW: Record<
   },
 };
 
+function stripeTooltipForQuality(q: RollQuality, ru: boolean): string {
+  switch (q) {
+    case "top":
+      return ru ? "Топовый мод для этого слота" : "Top-value mod for this slot";
+    case "good":
+      return ru ? "Хороший полезный мод" : "Good useful mod";
+    case "mid":
+      return ru ? "Средний / проходной мод" : "Average / filler mod";
+    case "weak":
+      return ru ? "Слабый мод (почти не влияет на цену)" : "Weak mod (minimal value impact)";
+    case "penalty":
+      return ru ? "Штраф или опасный мод" : "Penalty or dangerous mod";
+  }
+}
+
+function formatWaystoneChip(hl: string, ru: boolean): { label: string; tip: string } {
+  const mRarity = hl.match(/^Rarity\s+(\+\d+%)$/i);
+  if (mRarity) {
+    return {
+      label: ru ? `Редкость ${mRarity[1]}` : `Rarity ${mRarity[1]}`,
+      tip: ru
+        ? "Бонус к редкости выпадающего лута на этой карте"
+        : "Increased rarity of items dropped on this Waystone",
+    };
+  }
+  const mWs = hl.match(/^(?:Maps|Waystones)\s+(\+\d+%)$/i);
+  if (mWs) {
+    return {
+      label: ru ? `Путевые ${mWs[1]}` : `Waystones ${mWs[1]}`,
+      tip: ru
+        ? "Шанс выпадения новых путевых камней на этой карте"
+        : "Increased chance to drop more Waystones",
+    };
+  }
+  const mPack = hl.match(/^Pack\s+(\+\d+%)$/i);
+  if (mPack) {
+    return {
+      label: ru ? `Паки ${mPack[1]}` : `Pack ${mPack[1]}`,
+      tip: ru
+        ? "Увеличение размера групп монстров на карте"
+        : "Increased monster pack size on this Waystone",
+    };
+  }
+  const mRev = hl.match(/^Revives\s+(\d+)$/i);
+  if (mRev) {
+    return {
+      label: ru ? `Возрождений: ${mRev[1]}` : `Revives: ${mRev[1]}`,
+      tip: ru
+        ? "Сколько раз можно возродиться на этой карте"
+        : "Available revives for this Waystone",
+    };
+  }
+  return { label: hl, tip: "" };
+}
+
+function ModStripe({
+  colorClass,
+  tooltip,
+  below,
+}: {
+  colorClass: string;
+  tooltip: string;
+  below?: boolean;
+}) {
+  return (
+    <span className="group/stripe relative -ml-1 flex shrink-0 cursor-help items-center px-1 py-0.5">
+      <span className={`h-3.5 w-[3px] rounded-full ${colorClass}`} />
+      <span
+        className={`pointer-events-none absolute left-0 z-50 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2 py-1 text-[11px] font-normal leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.92)] transition-opacity duration-150 group-hover/stripe:opacity-100 ${
+          below ? "top-full mt-1" : "bottom-full mb-1"
+        }`}
+      >
+        {tooltip}
+      </span>
+    </span>
+  );
+}
+
+function TradeCheckbox({
+  checked,
+  onChange,
+  title,
+}: {
+  checked: boolean;
+  onChange: () => void;
+  title?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      title={title}
+      onClick={(e) => {
+        e.stopPropagation();
+        onChange();
+      }}
+      className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border transition ${
+        checked
+          ? "border-[#d4b06a] bg-[#d4b06a] text-[#14110c]"
+          : "border-[#46414f] bg-[#18171e] text-transparent hover:border-[#8f794b]"
+      }`}
+    >
+      {checked && (
+        <svg viewBox="0 0 12 12" className="h-2.5 w-2.5" fill="none">
+          <path
+            d="M2.2 6.3L4.8 8.8L9.8 3.2"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      )}
+    </button>
+  );
+}
+
 const startOverlayDrag = (e: React.MouseEvent) => {
   if (e.button !== 0) return;
   if ((e.target as HTMLElement).closest("button, input, a")) return;
@@ -401,7 +519,7 @@ export function OverlayWindow() {
             <div className="h-[3px] w-full bg-[#d4b06a]" />
             <div className="flex items-center justify-between gap-2 px-4 py-3">
               <span className="truncate text-sm font-medium text-[#e9c983]">
-                {event.item_name ? `${event.item_name} — ${t.analyzing}` : t.analyzing}
+                {event.item_name ? `${event.item_name}: ${t.analyzing}` : t.analyzing}
               </span>
               <button
                 onClick={() => dismissWithFade(true)}
@@ -772,6 +890,9 @@ function ResultCard({
       .replace(/^Evasion\b/, "Уклонение")
       .replace(/^Armour\b/, "Броня")
       .replace(/^ES\b/, "ЭЩ")
+      .replace(/\bAR\b/g, "Броня")
+      .replace(/\bEV\b/g, "Укл")
+      .replace(/\bES\b/g, "ЭЩ")
       .replace(/^Spirit\b/, "Дух")
       .replace(/^Weapon\s+/, "")
       .replace(/\btDPS\b/, "DPS")
@@ -818,7 +939,7 @@ function ResultCard({
         f.quality === "good" ||
         (isBoots && /movement speed|скорости передвижения/i.test(f.label))
     );
-    const chosen = (strong.length >= 2 ? strong.slice(0, 4) : filterable.slice(0, 3)).map(
+    const chosen = (strong.length >= 2 ? strong.slice(0, 3) : filterable.slice(0, 3)).map(
       (f) => f.label
     );
     if (chosen.length > 0) return chosen;
@@ -853,16 +974,81 @@ function ResultCard({
     return () => window.clearInterval(id);
   }, [tradeCooldown > 0]);
 
-  // Sync verdict and header price when live Trade results arrive.
+  const approxDivRate =
+    divine_to_exalted && divine_to_exalted > 0
+      ? divine_to_exalted
+      : market_price && market_price.divine_value > 0.0001
+        ? market_price.exalted_value / market_price.divine_value
+        : null;
+
+  const fmtExNum = (v: number) =>
+    v >= 10
+      ? `${Math.round(v)}`
+      : v < 1
+        ? v.toFixed(2)
+        : Number.isInteger(Math.round(v * 10) / 10)
+          ? `${Math.round(v)}`
+          : v.toFixed(1);
+
+  const fmtAdaptivePrice = (ex: number) => {
+    if (approxDivRate && approxDivRate > 1 && ex >= approxDivRate) {
+      const d = ex / approxDivRate;
+      return `~${d >= 10 ? d.toFixed(1) : d.toFixed(2)} div`;
+    }
+    return `~${fmtExNum(ex)} ex`;
+  };
+
+  const fmtSourceLabel = (src: string, ru: boolean) => {
+    const m = /^([^(]+?)\s*\((\d+)\s+lots?\)$/i.exec(src.trim());
+    if (m) {
+      const name = m[1].trim();
+      const count = m[2];
+      return `${name} · ${count} ${ru ? "лотов" : "listings"}`;
+    }
+    return src;
+  };
+
+  // Sync verdict, rank emblem, and header price when live Trade results arrive.
   const promotedToSell = Boolean(
     !item.unidentified &&
       tradeResult &&
       tradeResult.sample_count >= 1 &&
       tradeResult.median_exalted >= minThreshold
   );
+  const isUiRu = t.verdictTrash === "МУСОР";
   const effectiveAction = promotedToSell ? "sell" : activeVerdict.action;
+  const gradeRank: Record<string, number> = { D: 0, C: 1, B: 2, A: 3, S: 4 };
+  const tradeImpliedGrade =
+    tradeResult && tradeResult.sample_count >= 3 && tradeResult.total_matches >= 5
+      ? approxDivRate && tradeResult.median_exalted >= approxDivRate
+        ? "S"
+        : tradeResult.median_exalted >= Math.max(20, minThreshold * 4)
+          ? "A"
+          : tradeResult.median_exalted >= minThreshold
+            ? "B"
+            : null
+      : null;
+  const baseGrade = activeVerdict.score_grade ?? verdict.score_grade;
+  const effectiveGrade =
+    tradeImpliedGrade &&
+    (!baseGrade ||
+      item.rarity === "unique" ||
+      (gradeRank[tradeImpliedGrade] ?? 0) > (gradeRank[baseGrade] ?? 0))
+      ? tradeImpliedGrade
+      : baseGrade;
+  const liveTradePromotedSummary =
+    !activeVerdict.from_ai && promotedToSell && tradeResult
+      ? isUiRu
+        ? `Живой Trade подтверждает ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): выше порога продажи (${minThreshold} ex).`
+        : `Live Trade confirms ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} listings), above your ${minThreshold} ex sell threshold.`
+      : null;
+  const displayedSummary = liveTradePromotedSummary ?? activeVerdict.summary;
   const effectiveLabel = promotedToSell
-    ? t.verdictSell
+    ? tradeImpliedGrade === "S" && item.rarity === "unique"
+      ? isUiRu
+        ? "ДЖЕКПОТ"
+        : "CHASE"
+      : t.verdictSell
     : item.unidentified
       ? t.verdictIdentify
       : activeVerdict.action_label || actionLabel[effectiveAction];
@@ -917,12 +1103,6 @@ function ResultCard({
       onTradeBusyChange(false);
     }
   };
-  const approxDivRate =
-    divine_to_exalted && divine_to_exalted > 0
-      ? divine_to_exalted
-      : market_price && market_price.divine_value > 0.0001
-        ? market_price.exalted_value / market_price.divine_value
-        : null;
 
   const handleFlag = () => {
     if (flagged) return;
@@ -957,7 +1137,7 @@ function ResultCard({
       locale: item.locale,
       verdict_action: effectiveAction,
       score: activeVerdict.local_score,
-      summary: activeVerdict.summary,
+      summary: displayedSummary,
       engine: activeVerdict.from_ai ? `AI: ${activeVerdict.model_used}` : "Local",
       price_info: priceParts.length > 0 ? priceParts.join(" · ") : null,
       trade_url: tradeResult?.trade_url ?? null,
@@ -978,8 +1158,8 @@ function ResultCard({
     }
     lines.push(
       activeVerdict.from_ai
-        ? `${item.locale === "ru" ? "AI вердикт" : "AI verdict"}: ${activeVerdict.summary}`
-        : activeVerdict.summary
+        ? `${isUiRu ? "AI вердикт" : "AI verdict"}: ${activeVerdict.summary}`
+        : displayedSummary
     );
     if (activeVerdict.score_breakdown.length > 0) {
       for (const f of activeVerdict.score_breakdown) {
@@ -1061,7 +1241,7 @@ function ResultCard({
               const op = item.open_prefixes ?? 0;
               const os = item.open_suffixes ?? 0;
               const totalOpen = op + os;
-              const ru = item.locale === "ru";
+              const ru = isUiRu;
               return (
                 <span className="group relative inline-flex cursor-help items-center font-medium text-[#e9c983] underline decoration-[#75623d] decoration-dotted underline-offset-2">
                   {op}P / {os}S
@@ -1089,34 +1269,52 @@ function ResultCard({
                 key={i}
                 className="rounded border border-[#2f2c36] bg-[#1d1c22] px-1.5 py-[1px] text-[11px] font-medium text-[#cfc9be]"
               >
-                {formatSyntheticLabel(chip.label, item.locale === "ru")}
+                {formatSyntheticLabel(chip.label, isUiRu)}
               </span>
             ))}
             {isWaystone &&
-              verdict.highlights.map((hl, i) => (
-                <span
-                  key={`ws-${i}`}
-                  className="rounded border border-[#2f2c36] bg-[#1d1c22] px-1.5 py-[1px] text-[11px] font-medium text-[#cfc9be]"
-                >
-                  {hl}
-                </span>
-              ))}
+              verdict.highlights.map((hl, i) => {
+                const chip = formatWaystoneChip(hl, isUiRu);
+                return (
+                  <span
+                    key={`ws-${i}`}
+                    title={chip.tip || undefined}
+                    className={`rounded border border-[#2f2c36] bg-[#1d1c22] px-1.5 py-[1px] text-[11px] font-medium text-[#cfc9be] ${
+                      chip.tip ? "cursor-help" : ""
+                    }`}
+                  >
+                    {chip.label}
+                  </span>
+                );
+              })}
             {item.rarity === "unique" && item.avg_roll_pct !== null && (
               <span
-                className={`font-medium ${
-                  item.avg_roll_pct >= 80
+                title={
+                  isUiRu
+                    ? "Среднее качество роллов уника внутри его диапазонов (min–max)"
+                    : "Average roll perfection within this unique's (min–max) ranges"
+                }
+                className={`cursor-help font-medium ${
+                  item.avg_roll_pct >= 85
                     ? "text-[#78e0a1]"
                     : item.avg_roll_pct <= 30
                       ? "text-[#a7a095]"
                       : "text-[#e9c983]"
                 }`}
               >
-                Roll {item.avg_roll_pct}%
+                {isUiRu ? `Ролл ${item.avg_roll_pct}%` : `Roll ${item.avg_roll_pct}%`}
               </span>
             )}
             {item.has_overroll && (
-              <span className="rounded bg-[#2b2213] border border-[#b58d3e] px-1 text-[10px] font-bold text-[#f0d084]">
-                Overroll
+              <span
+                title={
+                  isUiRu
+                    ? "Значение выше обычного максимума (после сферы Ваал)"
+                    : "Rolled above normal maximum via Vaal Orb corruption"
+                }
+                className="cursor-help rounded bg-[#2b2213] border border-[#b58d3e] px-1 text-[10px] font-bold text-[#f0d084]"
+              >
+                {isUiRu ? "Сверх макс." : "Overroll"}
               </span>
             )}
             {item.corrupted && <span className="font-medium text-[#f06e6e]">{t.corrupted}</span>}
@@ -1178,9 +1376,7 @@ function ResultCard({
         className={`flex items-center justify-between gap-3 border-b border-[#242128] px-3.5 py-2.5 ${effStyle.stripBg}`}
       >
         <div className="flex items-center gap-3">
-          {verdict.score_grade && (
-            <RankEmblem grade={verdict.score_grade} ru={item.locale === "ru"} />
-          )}
+          {effectiveGrade && <RankEmblem grade={effectiveGrade} ru={isUiRu} />}
           <div>
             <div className={`text-[14px] font-extrabold tracking-wide ${effStyle.text}`}>
               {effectiveLabel}
@@ -1200,7 +1396,7 @@ function ResultCard({
                 {verdict.score_breakdown.length > 0 && (
                   <div className="pointer-events-none absolute left-0 top-full z-50 mt-2 w-[310px] rounded-[4px] border border-[#3d3745] bg-[#141319] p-2.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_12px_32px_rgba(0,0,0,0.95)] transition-opacity duration-150 group-hover:opacity-100">
                     <div className="mb-1.5 flex items-center justify-between border-b border-[#272430] pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#9c958a]">
-                      <span>{item.locale === "ru" ? "Расчёт оценки" : "Score breakdown"}</span>
+                      <span>{isUiRu ? "Расчёт оценки" : "Score breakdown"}</span>
                       <span className="font-mono text-[#ece7dc]">{verdict.local_score}/100</span>
                     </div>
                     <div className="space-y-1">
@@ -1208,7 +1404,7 @@ function ResultCard({
                         const rowSt = ROLL_ROW[f.quality];
                         const rowInDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
                         const pStr = rowInDps
-                          ? item.locale === "ru"
+                          ? isUiRu
                             ? "в DPS"
                             : "in DPS"
                           : f.points > 0
@@ -1219,7 +1415,7 @@ function ResultCard({
                             <span className="truncate text-[#c9c3b8]">
                               {itemModSet.has(f.label)
                                 ? f.label
-                                : formatSyntheticLabel(f.label, item.locale === "ru")}
+                                : formatSyntheticLabel(f.label, isUiRu)}
                             </span>
                             <span
                               className={`shrink-0 font-mono font-bold ${
@@ -1242,38 +1438,39 @@ function ResultCard({
         {tradeResult && tradeResult.sample_count > 0 ? (
           <div className="text-right">
             <div className="text-base font-bold text-[#f0d084]">
-              ~{tradeResult.median_exalted.toFixed(1)} ex
+              {fmtAdaptivePrice(tradeResult.median_exalted)}
             </div>
             <div className="text-[11px] text-[#948c80]">
-              {approxDivRate && tradeResult.median_exalted >= approxDivRate * 0.5
-                ? `~${(tradeResult.median_exalted / approxDivRate).toFixed(2)} div · `
-                : ""}
-              trade ({tradeResult.total_matches} lots)
+              {approxDivRate && tradeResult.median_exalted >= approxDivRate
+                ? `~${Math.round(tradeResult.median_exalted)} ex · `
+                : approxDivRate && tradeResult.median_exalted >= approxDivRate * 0.5
+                  ? `~${(tradeResult.median_exalted / approxDivRate).toFixed(2)} div · `
+                  : ""}
+              Trade · {tradeResult.total_matches} {isUiRu ? "лотов" : "listings"}
             </div>
           </div>
         ) : (
           market_price && (
             <div className="text-right">
               <div className="text-base font-bold text-[#f0d084]">
-                {market_price.exalted_value >= 1
-                  ? `${market_price.exalted_value.toFixed(1)} ex`
-                  : `${market_price.exalted_value.toFixed(2)} ex`}
+                {market_price.divine_value >= 1
+                  ? `~${market_price.divine_value >= 10 ? market_price.divine_value.toFixed(1) : market_price.divine_value.toFixed(2)} div`
+                  : `${fmtExNum(market_price.exalted_value)} ex`}
               </div>
               {item.stack_size && item.stack_size[0] > 1 && (
                 <div className="text-[11px] font-semibold text-[#78e0a1]">
                   ×{item.stack_size[0]} ={" "}
-                  {(market_price.exalted_value * item.stack_size[0]).toFixed(1)} ex
-                  {market_price.divine_value * item.stack_size[0] >= 0.1 && (
-                    <span className="ml-1 font-normal text-[#b5afa5]">
-                      ({(market_price.divine_value * item.stack_size[0]).toFixed(2)} div)
-                    </span>
-                  )}
+                  {market_price.divine_value * item.stack_size[0] >= 1
+                    ? `${(market_price.divine_value * item.stack_size[0]).toFixed(2)} div`
+                    : `${(market_price.exalted_value * item.stack_size[0]).toFixed(1)} ex`}
                 </div>
               )}
               <div className="text-[11px] text-[#948c80]">
-                {market_price.divine_value >= 0.05
-                  ? `${market_price.divine_value.toFixed(2)} div · ${market_price.source}`
-                  : market_price.source}
+                {market_price.divine_value >= 1
+                  ? `~${Math.round(market_price.exalted_value)} ex · ${fmtSourceLabel(market_price.source, isUiRu)}`
+                  : market_price.divine_value >= 0.1
+                    ? `${market_price.divine_value.toFixed(2)} div · ${fmtSourceLabel(market_price.source, isUiRu)}`
+                    : fmtSourceLabel(market_price.source, isUiRu)}
               </div>
             </div>
           )
@@ -1309,15 +1506,13 @@ function ResultCard({
           <div className="rounded-r-[3px] border-l-2 border-[#d4b06a]/80 bg-[#191611] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#e2dcd1]">
             <span className="mr-1.5 inline-flex items-center gap-1 font-semibold text-[#e9c983]">
               <Sparkles className="h-3 w-3 shrink-0" />
-              {item.locale === "ru" ? "AI вердикт:" : "AI verdict:"}
+              {isUiRu ? "AI вердикт:" : "AI verdict:"}
             </span>
             <span>{activeVerdict.summary}</span>
           </div>
-        ) : promotedToSell && tradeResult ? (
+        ) : liveTradePromotedSummary ? (
           <p className="text-[12.5px] leading-snug text-[#c6e8d4]">
-            {item.locale === "ru"
-              ? `Живой Trade подтверждает ~${tradeResult.median_exalted.toFixed(1)} ex (${tradeResult.total_matches} лотов): выше порога продажи (${minThreshold} ex).`
-              : `Live Trade confirms ~${tradeResult.median_exalted.toFixed(1)} ex (${tradeResult.total_matches} listings), above your ${minThreshold} ex sell threshold.`}
+            {liveTradePromotedSummary}
           </p>
         ) : (
           <p className="text-[12.5px] leading-snug text-[#d4cec3]">{activeVerdict.summary}</p>
@@ -1345,9 +1540,9 @@ function ResultCard({
               const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
               const displayLabel = itemModSet.has(f.label)
                 ? f.label
-                : formatSyntheticLabel(f.label, item.locale === "ru");
+                : formatSyntheticLabel(f.label, isUiRu);
               const pts = inDps
-                ? item.locale === "ru"
+                ? isUiRu
                   ? "в DPS"
                   : "in DPS"
                 : f.points > 0
@@ -1369,15 +1564,22 @@ function ResultCard({
                   className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12px] ${st.rowBg}`}
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${st.stripe}`} />
+                    <ModStripe
+                      colorClass={st.stripe}
+                      tooltip={stripeTooltipForQuality(f.quality, isUiRu)}
+                      below={idx === 0}
+                    />
                     {f.points >= 0 && (
                       <>
                         {isFilterable ? (
-                          <input
-                            type="checkbox"
+                          <TradeCheckbox
                             checked={checked}
                             onChange={() => toggleMod(f.label)}
-                            className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#d4b06a]"
+                            title={
+                              isUiRu
+                                ? "Включить этот мод в фильтр PoE Trade"
+                                : "Include this mod in PoE Trade filter"
+                            }
                           />
                         ) : hasAnyCheckbox ? (
                           <span className="h-3.5 w-3.5 shrink-0" />
@@ -1434,12 +1636,14 @@ function ResultCard({
         {/* Unique Mods & Roll Quality with Trade Filter Checkboxes */}
         {verdict.score_breakdown.length === 0 &&
           item.rarity === "unique" &&
-          item.mods.length > 0 && (
+          item.mods.length > 0 && (() => {
+            const visibleUniqueMods = item.mods
+              .filter((m) => m.kind !== "rune")
+              .slice(0, 7);
+            const hasAnyUniqueCheckbox = visibleUniqueMods.some((m) => m.roll_pct !== null);
+            return (
             <div className="space-y-1 border-t border-[#232026] pt-2">
-              {item.mods
-                .filter((m) => m.kind !== "rune")
-                .slice(0, 7)
-                .map((m, idx) => {
+              {visibleUniqueMods.map((m, idx) => {
                   const isFilterable = m.roll_pct !== null;
                   const checked = selectedMods.includes(m.text);
                   const stripe = m.is_overroll
@@ -1449,6 +1653,25 @@ function ResultCard({
                       : m.roll_pct !== null && m.roll_pct <= 25
                         ? "bg-[#4f4b44]"
                         : "bg-[#6d85a3]";
+                  const stripeTip = m.is_overroll
+                    ? isUiRu
+                      ? "Сверх максимума (сфера Ваал)"
+                      : "Vaal overroll above max range"
+                    : m.roll_pct !== null && m.roll_pct >= 80
+                      ? isUiRu
+                        ? `Высокий ролл (${m.roll_pct}% от максимума)`
+                        : `High roll (${m.roll_pct}% of max range)`
+                      : m.roll_pct !== null && m.roll_pct <= 25
+                        ? isUiRu
+                          ? `Низкий ролл (${m.roll_pct}% от диапазона)`
+                          : `Low roll (${m.roll_pct}% of range)`
+                        : m.roll_pct !== null
+                          ? isUiRu
+                            ? `Средний ролл (${m.roll_pct}% от диапазона)`
+                            : `Mid roll (${m.roll_pct}% of range)`
+                          : isUiRu
+                            ? "Фиксированный мод уника (не роллится)"
+                            : "Fixed unique mod (no roll range)";
                   const rowBg = m.is_overroll
                     ? "bg-[#261f12]/90"
                     : m.roll_pct !== null && m.roll_pct >= 80
@@ -1474,18 +1697,33 @@ function ResultCard({
                         ? "text-[#7a746a]"
                         : "text-[#9fb3cc]";
 
-                  const ru = item.locale === "ru";
+                  const ru = isUiRu;
                   const uniqBounds = (() => {
-                    if (!m.roll_range) return { lo: undefined, hi: undefined };
+                    if (!m.roll_range) {
+                      return { lo: undefined, hi: undefined, fullRange: undefined };
+                    }
                     if (m.roll_range.includes("/")) {
                       const parts = m.roll_range.split("/").map((s) => s.trim());
+                      const parsed = parts
+                        .map((p) => p.split("-").map((n) => Number.parseFloat(n.trim())))
+                        .filter((pair) => pair.length === 2 && !Number.isNaN(pair[0]) && !Number.isNaN(pair[1]));
+                      if (parsed.length === 2) {
+                        const avgMin = Math.round((parsed[0][0] + parsed[1][0]) / 2);
+                        const avgMax = Math.round((parsed[0][1] + parsed[1][1]) / 2);
+                        return {
+                          lo: `~${avgMin}`,
+                          hi: `~${avgMax}`,
+                          fullRange: parts.map((p) => p.replace("-", "–")).join(" / "),
+                        };
+                      }
                       return {
                         lo: parts[0]?.split("-")[0]?.trim(),
                         hi: parts[parts.length - 1]?.split("-").pop()?.trim(),
+                        fullRange: parts.map((p) => p.replace("-", "–")).join(" / "),
                       };
                     }
                     const [lo, hi] = m.roll_range.split("-").map((s) => s.trim());
-                    return { lo, hi };
+                    return { lo, hi, fullRange: lo && hi ? `${lo}–${hi}` : undefined };
                   })();
 
                   return (
@@ -1494,16 +1732,25 @@ function ResultCard({
                       title={m.text.length > 34 ? m.text : undefined}
                       className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12.5px] ${rowBg}`}
                     >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className={`h-3.5 w-[3px] shrink-0 rounded-full ${stripe}`} />
-                        {isFilterable && (
-                          <input
-                            type="checkbox"
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <ModStripe
+                          colorClass={stripe}
+                          tooltip={stripeTip}
+                          below={idx === 0}
+                        />
+                        {isFilterable ? (
+                          <TradeCheckbox
                             checked={checked}
                             onChange={() => toggleMod(m.text)}
-                            className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#d4b06a]"
+                            title={
+                              ru
+                                ? "Включить этот мод в фильтр PoE Trade"
+                                : "Include this mod in PoE Trade filter"
+                            }
                           />
-                        )}
+                        ) : hasAnyUniqueCheckbox ? (
+                          <span className="h-3.5 w-3.5 shrink-0" />
+                        ) : null}
                         {m.kind === "implicit" && (
                           <span className="shrink-0 rounded bg-[#222028] px-1 py-0.5 text-[10px] font-medium leading-none text-[#9c958a]">
                             {ru ? "собств." : "impl."}
@@ -1516,7 +1763,19 @@ function ResultCard({
                           pct={m.is_overroll ? 100 : m.roll_pct}
                           minLabel={uniqBounds.lo}
                           maxLabel={m.is_overroll ? "MAX+" : uniqBounds.hi}
+                          tooltipBelow={idx === 0}
                           overroll={m.is_overroll}
+                          customTooltip={
+                            uniqBounds.fullRange
+                              ? m.is_overroll
+                                ? isUiRu
+                                  ? `Сверх макс. (Ваал): норма ${uniqBounds.fullRange}`
+                                  : `Vaal overroll: normal ${uniqBounds.fullRange}`
+                                : isUiRu
+                                  ? `Ролл: ${m.roll_pct}% (диапазон ${uniqBounds.fullRange})`
+                                  : `Roll: ${m.roll_pct}% (range ${uniqBounds.fullRange})`
+                              : undefined
+                          }
                         />
                       ) : badgeText ? (
                         <span className={`shrink-0 font-mono text-xs font-bold ${badgeCls}`}>
@@ -1527,7 +1786,8 @@ function ResultCard({
                   );
                 })}
             </div>
-          )}
+            );
+          })()}
 
         {/* Live Trade API Result Strip */}
         {(tradeError || aiError) && (
@@ -1536,47 +1796,83 @@ function ResultCard({
           </div>
         )}
         {tradeResult && (() => {
-          const fmtEx = (v: number) =>
-            v >= 10 ? `${Math.round(v)}` : Number.isInteger(Math.round(v * 10) / 10) ? `${Math.round(v)}` : v.toFixed(1);
           const reliable =
             tradeResult.sample_count >= 3 &&
             tradeResult.total_matches >= 10 &&
             tradeResult.min_exalted > 0 &&
             tradeResult.max_exalted <= tradeResult.min_exalted * 4.0;
-          const fastEx = tradeResult.min_exalted;
-          const fairEx = Math.max(fastEx, tradeResult.median_exalted * 0.92);
-          const ru = item.locale === "ru";
+          const minPriceStr = fmtAdaptivePrice(tradeResult.min_exalted);
+          const medPriceStr = fmtAdaptivePrice(tradeResult.median_exalted);
+          const maxPriceStr = fmtAdaptivePrice(tradeResult.max_exalted);
+          const ru = isUiRu;
+          const baseFilters = tradeResult.base_filters ?? [];
 
           return (
             <div className="rounded-[4px] border border-[#3d3426] bg-[#171513] px-3 py-2 text-xs space-y-1">
               <div className="flex items-center justify-between gap-2">
                 {tradeResult.sample_count > 0 ? (
-                  reliable ? (
-                    <span className="font-bold text-[#f0d084]">
-                      {Math.abs(fairEx - fastEx) < 0.8 ? (
-                        <>~{fmtEx(fairEx)} ex</>
-                      ) : ru ? (
-                        <>
-                          Быстро ~{fmtEx(fastEx)} ex{" "}
-                          <span className="font-normal text-[#8f887d]">·</span> Рынок ~
-                          {fmtEx(fairEx)} ex
-                        </>
+                  <div className="group relative">
+                    <span className="cursor-help font-bold text-[#f0d084] underline decoration-[#5a4e38] decoration-dotted underline-offset-2">
+                      {reliable ? (
+                        minPriceStr === medPriceStr ? (
+                          <>{medPriceStr}</>
+                        ) : ru ? (
+                          <>
+                            От {minPriceStr}{" "}
+                            <span className="font-normal text-[#8f887d]">·</span> Медиана{" "}
+                            {medPriceStr}
+                          </>
+                        ) : (
+                          <>
+                            From {minPriceStr}{" "}
+                            <span className="font-normal text-[#8f887d]">·</span> Median{" "}
+                            {medPriceStr}
+                          </>
+                        )
                       ) : (
                         <>
-                          Fast ~{fmtEx(fastEx)} ex{" "}
-                          <span className="font-normal text-[#8f887d]">·</span> Fair ~
-                          {fmtEx(fairEx)} ex
+                          {minPriceStr} – {maxPriceStr}{" "}
+                          <span className="font-normal text-[#b5afa5]">
+                            ({t.tradeMedian} {medPriceStr})
+                          </span>
                         </>
                       )}
                     </span>
-                  ) : (
-                    <span className="font-bold text-[#f0d084]">
-                      {tradeResult.min_exalted.toFixed(1)} – {tradeResult.max_exalted.toFixed(1)} ex{" "}
-                      <span className="font-normal text-[#b5afa5]">
-                        ({t.tradeMedian} {tradeResult.median_exalted.toFixed(1)} ex)
-                      </span>
-                    </span>
-                  )
+                    {tradeResult.listings.length > 0 && (
+                      <div className="pointer-events-none absolute bottom-full left-0 z-50 mb-2 w-[250px] rounded-[4px] border border-[#3d3745] bg-[#141319] p-2 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_12px_32px_rgba(0,0,0,0.95)] transition-opacity duration-150 group-hover:opacity-100">
+                        <div className="mb-1 flex items-center justify-between border-b border-[#272430] pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#9c958a]">
+                          <span>{ru ? "Первые лоты Trade" : "Top Trade listings"}</span>
+                          <span>{tradeResult.listings.length}</span>
+                        </div>
+                        <div className="space-y-0.5 font-mono">
+                          {tradeResult.listings.slice(0, 8).map((l, idx) => {
+                            const isTrimmed = idx < tradeResult.trimmed_outliers;
+                            const isEx =
+                              l.price_currency.toLowerCase() === "exalted" ||
+                              l.price_currency.toLowerCase() === "ex";
+                            return (
+                              <div
+                                key={idx}
+                                className={`flex items-center justify-between gap-2 ${
+                                  isTrimmed ? "text-[#6e6860] line-through" : "text-[#e3ddd2]"
+                                }`}
+                              >
+                                <span>
+                                  {l.price_amount} {l.price_currency}
+                                  {!isEx && (
+                                    <span className="ml-1 text-[10px] text-[#8f887d]">
+                                      (≈{fmtExNum(l.exalted_equivalent)} ex)
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="text-[10px] text-[#8f887d]">{l.status}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <span className="text-[#a7a095]">{t.tradeNoMatches}</span>
                 )}
@@ -1591,31 +1887,17 @@ function ResultCard({
               <div className="flex items-center justify-between gap-2 text-[11px] text-[#8f887d]">
                 <span className="flex flex-wrap items-center gap-1.5">
                   <span>
-                    {tradeResult.total_matches} lots
-                    {reliable ? ` · ${t.tradeMedian} ${tradeResult.median_exalted.toFixed(1)} ex` : ""}
+                    {tradeResult.total_matches} {ru ? "лотов" : "listings"}
                     {tradeResult.trimmed_outliers > 0
                       ? ` · ${tradeResult.trimmed_outliers} ${t.tradeTrimmed}`
                       : ""}
+                    {baseFilters.length > 0 ? ` · ${baseFilters.join(" · ")}` : ""}
                     {tradeResult.sample_count > 0 && !reliable
                       ? ru
                         ? " · мало аналогов"
                         : " · few listings"
                       : ""}
                   </span>
-                  {tradeResult.sample_count > 0 && (
-                    <span
-                      className={
-                        tradeResult.median_exalted >= minThreshold
-                          ? "font-semibold text-[#6ce09b]"
-                          : "text-[#cf7878]"
-                      }
-                    >
-                      ·{" "}
-                      {tradeResult.median_exalted >= minThreshold
-                        ? `≥ ${minThreshold} ex`
-                        : `< ${minThreshold} ex`}
-                    </span>
-                  )}
                 </span>
                 {tradeResult.sample_count === 0 && selectedMods.length > 1 && (
                   <button
@@ -1637,7 +1919,7 @@ function ResultCard({
             activeVerdict.craft_advice ??
             (activeVerdict.action !== "trash" ? verdict.craft_advice : null);
           return displayedCraft ? (
-            <CraftAdviceBlock advice={displayedCraft} lang={item.locale} />
+            <CraftAdviceBlock advice={displayedCraft} lang={isUiRu ? "ru" : "en"} />
           ) : null;
         })()}
       </div>
@@ -1660,7 +1942,7 @@ function ResultCard({
             </button>
             {tradeCooldown > 0 && (
               <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[260px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
-                {item.locale === "ru"
+                {isUiRu
                   ? "Пауза лимита PoE Trade, дождитесь таймера"
                   : "PoE Trade rate-limit pause, wait for timer"}
               </div>
@@ -1682,10 +1964,10 @@ function ResultCard({
               </button>
               <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
                 {suggestAi
-                  ? item.locale === "ru"
+                  ? isUiRu
                     ? "Спорный предмет: стоит спросить AI"
                     : "Borderline item: worth asking AI"
-                  : item.locale === "ru"
+                  : isUiRu
                     ? "Спросить второе мнение у AI"
                     : "Ask AI for a second opinion"}
               </div>
@@ -1733,6 +2015,7 @@ function RollFloatBar({
   tooltipBelow = false,
   overroll = false,
   allowGold = true,
+  customTooltip,
 }: {
   pct: number;
   minLabel?: string;
@@ -1751,6 +2034,7 @@ function RollFloatBar({
   tooltipBelow?: boolean;
   overroll?: boolean;
   allowGold?: boolean;
+  customTooltip?: string;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const clamped = Math.max(0, Math.min(100, pct));
@@ -1797,7 +2081,7 @@ function RollFloatBar({
         {minLabel ?? ""}
       </span>
       <div
-        className="relative flex h-4 w-[64px] shrink-0 cursor-default items-center"
+        className="group relative flex h-4 w-[64px] shrink-0 cursor-default items-center"
         onMouseMove={handleBarMove}
         onMouseLeave={() => setHoverIdx(null)}
       >
@@ -1889,6 +2173,15 @@ function RollFloatBar({
             </span>
           </div>
         )}
+        {!hoveredBand && customTooltip && (
+          <div
+            className={`pointer-events-none absolute right-0 z-50 whitespace-nowrap rounded-[3px] border border-[#3c3644] bg-[#131217]/95 px-1.5 py-[2px] text-[10px] leading-tight text-[#dcd5c9] opacity-0 shadow-[0_4px_12px_rgba(0,0,0,0.65)] transition-opacity duration-150 group-hover:opacity-100 ${
+              tooltipBelow ? "top-full mt-1" : "bottom-full mb-1"
+            }`}
+          >
+            {customTooltip}
+          </div>
+        )}
       </div>
       <span
         className={`w-[24px] shrink-0 whitespace-nowrap text-left font-mono text-[10px] tabular-nums leading-none ${
@@ -1919,11 +2212,11 @@ function CraftAdviceBlock({ advice, lang }: { advice: string; lang: Lang }) {
 
   const tagMeta: Record<string, { label: string; cls: string }> = {
     P: {
-      label: ru ? "+П" : "+P",
+      label: ru ? "Префикс" : "Prefix",
       cls: "bg-[#2a2216] text-[#f0d084] border-[#614e2c]",
     },
     S: {
-      label: ru ? "+С" : "+S",
+      label: ru ? "Суффикс" : "Suffix",
       cls: "bg-[#182330] text-[#89b9e6] border-[#355270]",
     },
     Q: {
@@ -1931,7 +2224,7 @@ function CraftAdviceBlock({ advice, lang }: { advice: string; lang: Lang }) {
       cls: "bg-[#14261c] text-[#78e0a1] border-[#2e6143]",
     },
     A: {
-      label: ru ? "Аноинт" : "Anoint",
+      label: ru ? "Помазание" : "Anoint",
       cls: "bg-[#251b2b] text-[#c79ce8] border-[#523966]",
     },
     R: {
