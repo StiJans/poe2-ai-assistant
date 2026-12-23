@@ -1012,6 +1012,7 @@ pub fn build_trade2_query_with_options(
 
     let mut type_filters = serde_json::Map::new();
     let mut equip_filters = serde_json::Map::new();
+    let mut misc_filters = serde_json::Map::new();
     let mut base_filters: Vec<String> = Vec::new();
 
     // Category filter (shared across EN and RU hosts). Skip for Currency since `query.type`
@@ -1066,16 +1067,28 @@ pub fn build_trade2_query_with_options(
             }
         }
         ItemRarity::Currency if !item.name.is_empty() => {
+            // Currency/Omens/Essences are priced by exact `type`; remove `category` so sub-category
+            // mismatches (e.g. Omen vs Currency) never zero out search results.
+            type_filters.remove("category");
             query["type"] = json!(item.name);
         }
         _ => {}
     }
 
-    // 3. Equipment filters: Weapon tDPS, rolled Crit, high Spirit, and top-end Defences
+    // 3. Equipment filters: Weapon pDPS/eDPS/tDPS (capped at <=10% tolerance), rolled Crit, high Spirit, and top-end Defences
     if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
         if let Some(ws) = &item.weapon_stats {
-            if ws.total_dps >= 40.0 {
-                let min_dps = (ws.total_dps * tol_mult).floor().max(1.0);
+            let dps_mult = tol_mult.max(0.90);
+            if ws.physical_dps >= ws.total_dps * 0.75 && ws.physical_dps >= 120.0 {
+                let min_pdps = (ws.physical_dps * dps_mult).floor().max(1.0);
+                equip_filters.insert("pdps".to_string(), json!({ "min": min_pdps }));
+                base_filters.push(format!("pDPS ≥ {:.0}", min_pdps));
+            } else if ws.elemental_dps >= ws.total_dps * 0.75 && ws.elemental_dps >= 120.0 {
+                let min_edps = (ws.elemental_dps * dps_mult).floor().max(1.0);
+                equip_filters.insert("edps".to_string(), json!({ "min": min_edps }));
+                base_filters.push(format!("eDPS ≥ {:.0}", min_edps));
+            } else if ws.total_dps >= 40.0 {
+                let min_dps = (ws.total_dps * dps_mult).floor().max(1.0);
                 equip_filters.insert("dps".to_string(), json!({ "min": min_dps }));
                 base_filters.push(format!("DPS ≥ {:.0}", min_dps));
             }
@@ -1133,6 +1146,17 @@ pub fn build_trade2_query_with_options(
         }
     }
 
+    // 4. Misc filters: match GGG's built-in Trade checker by excluding corrupted/bricked copies
+    // when evaluating uncorrupted gear, uniques, or crafting bases.
+    if !item.corrupted
+        && matches!(
+            item.rarity,
+            ItemRarity::Rare | ItemRarity::Magic | ItemRarity::Unique | ItemRarity::Normal
+        )
+    {
+        misc_filters.insert("corrupted".to_string(), json!({ "option": "false" }));
+    }
+
     let mut top_filters = serde_json::Map::new();
     if !type_filters.is_empty() {
         top_filters.insert(
@@ -1144,6 +1168,12 @@ pub fn build_trade2_query_with_options(
         top_filters.insert(
             "equipment_filters".to_string(),
             json!({ "filters": Value::Object(equip_filters) }),
+        );
+    }
+    if !misc_filters.is_empty() {
+        top_filters.insert(
+            "misc_filters".to_string(),
+            json!({ "filters": Value::Object(misc_filters) }),
         );
     }
     if !top_filters.is_empty() {
@@ -1252,6 +1282,8 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("weapon.claw")
     } else if low.contains("dagger") || low.contains("кинжал") {
         Some("weapon.dagger")
+    } else if low.contains("trap") || low.contains("ловушк") {
+        Some("weapon.trap")
     } else if low.contains("quiver") || low.contains("колчан") {
         Some("armour.quiver")
     } else if low.contains("helmet") || low.contains("шлем") {
@@ -1607,7 +1639,7 @@ mod tests {
         let min_dps = q["filters"]["equipment_filters"]["filters"]["dps"]["min"]
             .as_f64()
             .unwrap();
-        assert!((min_dps - 167.0).abs() <= 2.0, "unexpected min_dps: {min_dps}");
+        assert!((min_dps - 177.0).abs() <= 2.0, "unexpected min_dps: {min_dps}");
     }
 
     #[test]
@@ -1741,7 +1773,24 @@ mod tests {
         let (q, base_filters) = build_trade2_query_with_meta(&dagger, vec![], vec![], 0.85);
         assert!(q["filters"]["type_filters"]["filters"].get("ilvl").is_none());
         assert!(q["filters"]["equipment_filters"]["filters"].get("crit").is_none());
-        assert!(base_filters.iter().any(|f| f.starts_with("DPS")));
+        assert!(base_filters.iter().any(|f| f.starts_with("pDPS ≥ 149")));
+        assert_eq!(
+            q["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
+        // Phys-dominant bow uses pDPS at <=10% tolerance (451.5 * 0.90 = 406) instead of loose 426 tDPS
+        let bow = crate::parser::parse_item(
+            "Item Class: Bows\nRarity: Rare\nHorror Thunder\nIronwood Shortbow\n--------\nPhysical Damage: 214-392\nLightning Damage: 4-63\nAttacks per Second: 1.49\n--------\nItem Level: 74\n--------\n19% increased Attack Speed",
+        )
+        .unwrap();
+        let (bq, b_filters) = build_trade2_query_with_meta(&bow, vec![], vec![], 0.85);
+        assert_eq!(bq["filters"]["equipment_filters"]["filters"]["pdps"]["min"], 406.0);
+        assert!(bq["filters"]["equipment_filters"]["filters"].get("dps").is_none());
+        assert!(b_filters.iter().any(|f| f == "pDPS ≥ 406"));
+        assert_eq!(
+            bq["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
     }
 
     #[test]

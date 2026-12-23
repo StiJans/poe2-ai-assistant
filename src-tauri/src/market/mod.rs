@@ -49,6 +49,8 @@ struct ScoutUniquePage {
 struct ScoutUniqueItem {
     #[serde(rename = "Name", default)]
     name: String,
+    #[serde(rename = "Type", default)]
+    base_type: String,
     #[serde(rename = "CategoryApiId", default)]
     category_api_id: String,
     #[serde(rename = "CurrentPrice", default)]
@@ -327,6 +329,7 @@ impl MarketService {
 
         // Fetch PoE 2 Unique baseline prices from open-source poe2scout API (7 lightweight requests).
         // Best-effort: if poe2scout is unavailable, poe.ninja currency sync still succeeds.
+        let mut unique_bases: HashMap<String, Vec<String>> = HashMap::with_capacity(180);
         for &cat in POE2SCOUT_UNIQUE_CATEGORIES {
             let scout_url = format!(
                 "https://api.poe2scout.com/poe2/Leagues/{encoded_league}/Uniques/ByCategory?category={cat}&perPage=250&page=1"
@@ -346,6 +349,13 @@ impl MarketService {
                 };
                 if name.is_empty() || !ex_val.is_finite() || ex_val <= 0.0 || name.eq_ignore_ascii_case("INCOMPLETE") {
                     continue;
+                }
+                let base_clean = it.base_type.trim();
+                if !base_clean.is_empty() {
+                    let list = unique_bases.entry(base_clean.to_lowercase()).or_default();
+                    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+                        list.push(name.to_string());
+                    }
                 }
                 let div_val = ex_val / divine_to_exalted.max(1.0);
                 let chaos_val = divine_to_chaos.map(|c| round2(div_val * c));
@@ -376,6 +386,7 @@ impl MarketService {
                 });
             }
         }
+        storage.save_unique_bases(&unique_bases);
 
         if all_prices.len() <= 3 {
             return Err(format!(

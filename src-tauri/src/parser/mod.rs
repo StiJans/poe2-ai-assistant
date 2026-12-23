@@ -54,6 +54,9 @@ pub struct ItemMod {
     /// True when this line is part of a multi-line hybrid affix block (e.g. `Visionary's` %AR/ES + flat Life).
     #[serde(default)]
     pub is_hybrid: bool,
+    /// True for 2nd+ lines inside a multi-line hybrid affix block so open P/S slot counting does not double-count them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_hybrid_continuation: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,13 +399,19 @@ pub fn parse_item(raw: &str) -> Result<ParsedItem, ParseError> {
         let prefixes_known = item
             .mods
             .iter()
-            .filter(|m| matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated))
+            .filter(|m| {
+                !m.is_hybrid_continuation
+                    && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated)
+            })
             .filter(|m| m.affix_type == Some(AffixType::Prefix))
             .count();
         let suffixes_known = item
             .mods
             .iter()
-            .filter(|m| matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated))
+            .filter(|m| {
+                !m.is_hybrid_continuation
+                    && matches!(m.kind, ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated)
+            })
             .filter(|m| m.affix_type == Some(AffixType::Suffix))
             .count();
 
@@ -705,7 +714,7 @@ fn parse_mod_section(
         out.push(ItemMod {
             text: cleaned,
             kind,
-            affix_type: pending_affix.take(),
+            affix_type: pending_affix,
             tier: active_tier,
             mod_name: pending_name.take(),
             values,
@@ -713,6 +722,7 @@ fn parse_mod_section(
             roll_range,
             is_overroll,
             is_hybrid: in_multi_line_affix,
+            is_hybrid_continuation: in_multi_line_affix,
         });
 
         if in_multi_line_affix {
@@ -751,18 +761,31 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
         if chars[i] == '(' {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ')') {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                if let Some((lo_s, hi_s)) = inner.split_once('-').or_else(|| inner.split_once('–')) {
-                    if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<f64>(), hi_s.trim().parse::<f64>()) {
+                let inner_trim = inner.trim();
+                // Support signed ranges like `(-15--10)` or `(-20-20)` by skipping a leading sign before locating the separator.
+                let sep_idx = inner_trim
+                    .char_indices()
+                    .skip(1)
+                    .find(|&(_, c)| c == '-' || c == '–')
+                    .map(|(idx, _)| idx);
+                if let Some(sidx) = sep_idx {
+                    let lo_s = inner_trim[..sidx].trim();
+                    let sep_len = inner_trim[sidx..].chars().next().map_or(1, char::len_utf8);
+                    let hi_s = inner_trim[sidx + sep_len..].trim();
+                    if let (Ok(lo), Ok(hi)) = (lo_s.parse::<f64>(), hi_s.parse::<f64>()) {
                         let (lo_n, hi_n) = if hi >= lo { (lo, hi) } else { (hi, lo) };
                         if hi_n > lo_n {
                             let mut j = i;
                             while j > 0 && (chars[j - 1].is_ascii_digit() || chars[j - 1] == '.') {
                                 j -= 1;
                             }
+                            if j > 0 && chars[j - 1] == '-' && (lo_n < 0.0 || hi_n < 0.0) {
+                                j -= 1;
+                            }
                             let val_str: String = chars[j..i].iter().collect();
                             if let Ok(val) = val_str.parse::<f64>() {
-                                if drawback {
-                                    // For drawback mods (e.g. "17(15-10)% reduced maximum Mana"),
+                                if drawback && lo_n >= 0.0 {
+                                    // For positive-magnitude drawback mods (e.g. "17(15-10)% reduced maximum Mana"),
                                     // smaller magnitude is better; exceeding hi_n is WORSE, not a golden MAX+.
                                     if val < lo_n - 0.001 {
                                         overroll = true;
@@ -776,7 +799,7 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
                                     let pct = ((val - lo_n) / (hi_n - lo_n)).clamp(0.0, 1.0) * 100.0;
                                     pcts.push(pct);
                                 }
-                                ranges.push(format!("{}-{}", lo_s.trim(), hi_s.trim()));
+                                ranges.push(format!("{lo_s}-{hi_s}"));
                             }
                         }
                     }

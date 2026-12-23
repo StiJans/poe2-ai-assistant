@@ -106,12 +106,12 @@ fn scores_ru_advanced_t1_t2_quiver_high() {
     assert_eq!(item.mods.iter().filter(|m| m.kind == ModKind::Explicit).count(), 6);
     let report = score_rare_item(&item);
     assert!(
-        report.score >= 85,
-        "expected S-tier score for T1/T2 quiver, got {} (breakdown: {:?})",
+        (75..=82).contains(&report.score),
+        "expected Rank A score (75..=82) for T1/T2 quiver without +Projectile Skills, got {} (breakdown: {:?})",
         report.score,
         report.breakdown
     );
-    assert_eq!(report.grade, "S");
+    assert_eq!(report.grade, "A");
     assert_eq!(report.suggested_action, "sell");
 }
 
@@ -1530,4 +1530,242 @@ Gain 24(20-26) Mana per enemy killed
         "Filler gloves with 0 Life / 0 Res / 0 Atk Speed must not inflate to Rank A, got {}",
         dire_rep.score
     );
+}
+
+#[test]
+fn v017_craft_odds_hybrids_and_scorer_calibrations() {
+    use std::collections::HashMap;
+    let empty_icons: HashMap<String, String> = HashMap::new();
+    let sample_prices = |name: &str| -> Option<f64> {
+        match name {
+            "Exalted Orb" => Some(1.0),
+            "Omen of Sinistral Exaltation" => Some(25.0),
+            "Greater Exalted Orb" => Some(8.0),
+            _ => None,
+        }
+    };
+
+    // 1. Real 1-step Craft Probability Engine on STR Boots missing Movement Speed (1P / 1S open):
+    // Sinistral Exalt (prefix-only) must have ~2x higher MS odds than plain Exalt (50/50 P/S split),
+    // and Greater Exalt (ilvl >= 55) must raise MS odds further by filtering low tiers.
+    let boots_raw = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Ornate Greaves
+--------
+Armour: 240
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Athlete's\" (Tier: 2) }
++135(130-149) to maximum Life
+{ Prefix Modifier \"Plated\" (Tier: 2) }
++150(140-165) to Armour
+{ Suffix Modifier \"of the Ice\" (Tier: 2) }
++38(36-40)% to Cold Resistance
+{ Suffix Modifier \"of Magma\" (Tier: 2) }
++39(36-40)% to Fire Resistance";
+    let boots = parse_item(boots_raw).unwrap();
+    let ms_target: &[(&str, f64)] = &[("MovementVelocity", 25.0)];
+    let plain_odds = crate::parser::poe2db::compute_step_odds(&boots, true, ms_target, 0, false)
+        .expect("boots_str MS odds computed");
+    let sinistral_odds = crate::parser::poe2db::compute_step_odds(&boots, true, ms_target, 0, true)
+        .expect("sinistral MS odds computed");
+    let greater_odds = crate::parser::poe2db::compute_step_odds(&boots, true, ms_target, 55, true)
+        .expect("greater prefix MS odds computed");
+    assert!(
+        sinistral_odds.hit_pct > plain_odds.hit_pct * 1.8,
+        "Sinistral ({}) should be ~2x plain Exalt ({})",
+        sinistral_odds.hit_pct,
+        plain_odds.hit_pct
+    );
+    assert!(
+        greater_odds.hit_pct > sinistral_odds.hit_pct,
+        "Greater Exalt (ilvl>=55: {}) should beat plain prefix pool ({})",
+        greater_odds.hit_pct,
+        sinistral_odds.hit_pct
+    );
+    let boots_rep = score_rare_item(&boots);
+    let boots_plan = build_craft_plan(&boots, Some(boots_rep.score), &boots_rep.breakdown, &sample_prices, &empty_icons, "en")
+        .expect("boots plan");
+    assert!(boots_plan.primary[0].hit_pct.is_some_and(|p| p >= 5.0), "structured hit_pct badge set: {:?}", boots_plan.primary[0].hit_pct);
+    assert!(boots_plan.primary[0].tooltip.contains("avg"), "expected cost shown in tooltip: {}", boots_plan.primary[0].tooltip);
+
+    // 2. Hybrid 2nd-line affix_type inheritance without double-counting open_prefixes/open_suffixes
+    let staff_raw = "\
+Item Class: Staves
+Rarity: Rare
+Sorrow Branch
+Ashen Staff
+--------
+Item Level: 65
+--------
+{ Prefix Modifier \"Wizard's\" (Tier: 7) }
+40(32-44)% more Spell Damage
+{ Prefix Modifier \"Apprentice's\" (Tier: 7) }
+14(11-16)% more Spell Damage
++39(34-42) to maximum Mana
+{ Prefix Modifier \"Chalybeous\" (Tier: 2) }
++268(260-290) to maximum Mana
+{ Suffix Modifier \"of Skill\" (Tier: 5) }
+40(35-44)% increased Mana Regeneration Rate
+{ Suffix Modifier \"of Light\" (Tier: 2) }
++27(21-40) to Accuracy Rating
+10% increased Light Radius";
+    let staff = parse_item(staff_raw).unwrap();
+    assert_eq!(staff.open_prefixes, Some(0), "3 prefixes (1 hybrid 2-line) -> 0P");
+    assert_eq!(staff.open_suffixes, Some(1), "2 suffixes (1 hybrid 2-line) -> 1S, not 0S!");
+    let hyb_mana = staff.mods.iter().find(|m| m.text == "+39 to maximum Mana").unwrap();
+    assert_eq!(hyb_mana.affix_type, Some(crate::parser::AffixType::Prefix));
+    assert!(hyb_mana.is_hybrid && hyb_mana.is_hybrid_continuation);
+    let hyb_light = staff.mods.iter().find(|m| m.text.contains("Light Radius")).unwrap();
+    assert_eq!(hyb_light.affix_type, Some(crate::parser::AffixType::Suffix));
+    assert!(hyb_light.is_hybrid && hyb_light.is_hybrid_continuation);
+
+    // 3. Quiver without +Projectile Skills (Hypnotic Flight): Life/Mana on Kill T1 must NOT be gold Top,
+    // score must cap <= 82 (Rank A), and Vaal step must NOT mention Quality/Sockets.
+    let quiver_raw = "\
+Item Class: Quivers
+Rarity: Rare
+Hypnotic Flight
+Two-Point Quiver
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Incisive\" (Tier: 2) }
+38(36-40)% increased Damage with Bow Skills
+{ Prefix Modifier \"Electrocuting\" (Tier: 2) }
+Adds 2(1-3) to 45(42-48) Lightning damage to Attacks
+{ Prefix Modifier \"Glaciated\" (Tier: 2) }
+Adds 14(12-16) to 24(22-26) Cold damage to Attacks
+{ Suffix Modifier \"of Mastery\" (Tier: 1) }
+14(14-16)% increased Attack Speed
+{ Suffix Modifier \"of Osmosis\" (Tier: 1) }
+Gain 21(20-27) Mana per enemy killed
+{ Suffix Modifier \"of the Leech\" (Tier: 1) }
+Gain 51(45-53) Life per enemy killed";
+    let quiver = parse_item(quiver_raw).unwrap();
+    let q_rep = score_rare_item(&quiver);
+    assert!(q_rep.score <= 82, "Quiver without +Skills must cap at Rank A (<=82), got {}", q_rep.score);
+    let mana_kill = q_rep.breakdown.iter().find(|f| f.label.contains("Mana per enemy killed")).unwrap();
+    assert_ne!(mana_kill.quality, RollQuality::Top, "T1 Mana on Kill must not turn gold Top");
+    let q_plan = build_craft_plan(&quiver, Some(q_rep.score), &q_rep.breakdown, &sample_prices, &empty_icons, "en")
+        .expect("quiver 6/6 plan");
+    assert!(
+        !q_plan.primary.iter().any(|s| s.text.contains("Quality/Sockets")),
+        "Quiver must never suggest Quality/Sockets before Vaal"
+    );
+
+    // 4. Amulet without +Skills (Beast Charm): caps <= 82, Anoint promoted to primary, Vaal says Anoint (not Quality/Sockets)
+    let amu_raw = "\
+Item Class: Amulets
+Rarity: Rare
+Beast Charm
+Lunar Amulet
+--------
+Item Level: 67
+--------
+{ Prefix Modifier \"Athlete's\" (Tier: 2) }
++123(120-139) to maximum Life
+{ Prefix Modifier \"Duchess'\" (Tier: 3) }
++40(38-42) to Spirit
+{ Prefix Modifier \"Runic\" (Tier: 2) }
+34(31-36)% increased Spell Damage
+{ Suffix Modifier \"of the Rainbow\" (Tier: 3) }
++14(13-15)% to all Elemental Resistances
+{ Suffix Modifier \"of the Sky\" (Tier: 7) }
++9(8-10) to all Attributes
+{ Suffix Modifier \"of the Troll\" (Tier: 3) }
+20.6(18-22) Life Regeneration per second";
+    let amu = parse_item(amu_raw).unwrap();
+    let a_rep = score_rare_item(&amu);
+    assert!(a_rep.score <= 82, "Amulet without +Skills must cap <= 82, got {}", a_rep.score);
+    let a_plan = build_craft_plan(&amu, Some(a_rep.score), &a_rep.breakdown, &sample_prices, &empty_icons, "en")
+        .expect("amulet plan");
+    assert!(a_plan.primary.iter().any(|s| s.currency_id == "anoint"), "Anoint must be in primary steps");
+    assert!(
+        !a_plan.primary.iter().any(|s| s.text.contains("Quality/Sockets")),
+        "Amulet must not suggest Quality/Sockets before Vaal"
+    );
+
+    // 5. Low-defence Shield (Horror Rock): caps <= 76 (not Rank S 91), Rune hint must not mention % phys
+    let shield_raw = "\
+Item Class: Crest Shields
+Rarity: Rare
+Horror Rock
+Vaal Crest Shield
+--------
+Block chance: 25%
+Armour: 178 (augmented)
+Energy Shield: 57 (augmented)
+--------
+Sockets: S 
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Athlete's\" (Tier: 3) }
++142(140-159) to maximum Life
+{ Prefix Modifier \"Anointed\" (Tier: 6) }
++17(17-46) to Armour
++11(9-15) to maximum Energy Shield
+{ Prefix Modifier \"Protector's\" (Tier: 5) }
+18(14-20)% increased Armour and Energy Shield
++21(14-24) to Stun Threshold
+{ Suffix Modifier \"of the Maelstrom\" (Tier: 3) }
++32(31-35)% to Lightning Resistance
+{ Suffix Modifier \"of the Ice\" (Tier: 2) }
++36(36-40)% to Cold Resistance
+{ Suffix Modifier \"of Magma\" (Tier: 2) }
++37(36-40)% to Fire Resistance";
+    let shield = parse_item(shield_raw).unwrap();
+    let s_rep = score_rare_item(&shield);
+    assert!(s_rep.score <= 76, "Low-defence shield without +Block/+Skills must cap <= 76, got {}", s_rep.score);
+    let s_plan = build_craft_plan(&shield, Some(s_rep.score), &s_rep.breakdown, &sample_prices, &empty_icons, "en")
+        .expect("shield plan");
+    let rune_step = s_plan.primary.iter().find(|s| s.currency_id == "rune").expect("rune step");
+    assert!(!rune_step.text.contains("% phys"), "Shield rune hint must not mention % phys: {}", rune_step.text);
+    assert!(rune_step.text.contains("1 empty socket:"), "Singular socket text: {}", rune_step.text);
+
+    // 6. Sceptre Allies Crit & Added Attack Damage score > 0; Waystone Ignited Ground triggers penalty
+    let sceptre_raw = "\
+Item Class: Sceptres
+Rarity: Rare
+Damnation Weaver
+Rattling Sceptre
+--------
+Spirit: 100
+--------
+Item Level: 80
+--------
+{ Prefix Modifier \"Annealed\" (Tier: 4) }
+Allies in your Presence deal 7(6-10) to 13(12-17) added Attack Physical Damage
+{ Suffix Modifier \"of Calamity\" (Tier: 3) }
+Allies in your Presence have 28(25-29)% increased Critical Hit Chance";
+    let sceptre = parse_item(sceptre_raw).unwrap();
+    let sc_rep = score_rare_item(&sceptre);
+    let a_crit = sc_rep.breakdown.iter().find(|f| f.label.contains("Critical Hit Chance")).unwrap();
+    let a_dmg = sc_rep.breakdown.iter().find(|f| f.label.contains("added Attack Physical")).unwrap();
+    assert!(a_crit.points > 0 && a_dmg.points > 0, "Sceptre Allies Crit & Added Dmg must score > 0");
+
+    let ws_raw = "\
+Item Class: Waystones
+Rarity: Rare
+Steel Determination
+Waystone (Tier 15)
+--------
+Item Level: 81
+--------
+{ Suffix Modifier \"of Flames\" (Tier: 1) }
+Area has patches of Ignited Ground";
+    let ws = parse_item(ws_raw).unwrap();
+    let ws_rep = score_rare_item(&ws);
+    let ign = ws_rep.breakdown.iter().find(|f| f.label.contains("Ignited Ground")).unwrap();
+    assert!(ign.points < 0, "Ignited Ground on Waystone must apply penalty, got {}", ign.points);
+
+    // 7. Currency/Omen Trade query omits conflicting category filter
+    let omen = parse_item("Item Class: Omen\nRarity: Currency\nOmen of Amelioration\n--------\nStack Size: 1/10").unwrap();
+    let (q, _) = crate::market::trade_api::build_trade2_query_with_options(&omen, vec![], vec![], 0.85, "available", false);
+    assert_eq!(q["type"], "Omen of Amelioration");
+    assert!(q["filters"]["type_filters"]["filters"].get("category").is_none());
 }

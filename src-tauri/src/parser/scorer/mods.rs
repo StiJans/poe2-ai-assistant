@@ -144,6 +144,14 @@ pub(crate) fn evaluate_mod_roll(
                     out.points = 7;
                     out.quality = RollQuality::Mid;
                 }
+            } else if lower.contains("added") || lower.contains("добавляют") || lower.contains("добавленн") {
+                if avg_range >= 24.0 {
+                    out.points = 10;
+                    out.quality = RollQuality::Good;
+                } else if avg_range >= 9.0 {
+                    out.points = 5;
+                    out.quality = RollQuality::Mid;
+                }
             } else if val >= 65.0 {
                 out.points = 14;
                 out.quality = RollQuality::Good;
@@ -178,6 +186,14 @@ pub(crate) fn evaluate_mod_roll(
                 out.points = 10;
                 out.quality = RollQuality::Good;
             } else if val >= 9.0 {
+                out.points = 6;
+                out.quality = RollQuality::Mid;
+            }
+        } else if lower.contains("critical") || lower.contains("критическ") {
+            if val >= 30.0 {
+                out.points = 10;
+                out.quality = RollQuality::Good;
+            } else if val >= 18.0 {
                 out.points = 6;
                 out.quality = RollQuality::Mid;
             }
@@ -412,37 +428,54 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // 10b. Bow Additional Arrow / Extra Projectile (high-value Bow suffix)
+    // 10b. Bow Additional Arrow / Extra Projectile (high-value Bow suffix & Ulaman Desecrated)
     else if lower.contains("additional arrow")
+        || lower.contains("additional projectile")
         || lower.contains("дополнительный снаряд")
+        || lower.contains("дополнительных снаряд")
         || lower.contains("дополнительную стрелу")
+        || lower.contains("дополнительных стрел")
+        || lower.contains("дополнительные стрел")
     {
+        let is_chance_mod = lower.contains("chance") || lower.contains("шанс");
         if val >= 100.0
-            || lower.contains("fire an additional")
-            || lower.contains("выпускают дополнительную")
+            || (!is_chance_mod
+                && (lower.contains("fire an additional")
+                    || lower.contains("выпускают дополнительную")
+                    || lower.contains("выпускают дополнительных")))
         {
             out.points = 20;
             out.quality = RollQuality::Top;
-        } else if val >= 50.0 {
-            out.points = 12;
+        } else if val >= 50.0
+            || (is_chance_mod
+                && val >= 10.0
+                && (lower.contains("2 additional") || lower.contains("два дополнительных")))
+        {
+            out.points = 14;
             out.quality = RollQuality::Good;
         } else {
-            out.points = 6;
+            out.points = 7;
             out.quality = RollQuality::Mid;
         }
     }
-    // 10c. Gain #% of Damage as Extra Fire/Cold/Lightning/Chaos (premier PoE 2 caster & weapon stat)
+    // 10c. Gain #% of Damage as Extra Fire/Cold/Lightning/Chaos (premier PoE 2 caster & weapon stat;
+    // Wands/Staves roll 13-30%, so T5 16% is Mid, while 20-24% is Good and 25%+ is Top)
     else if (lower.contains("gain") && lower.contains("as extra"))
         || lower.contains("в виде дополнительного урона")
     {
-        if val >= 22.0 {
-            out.points = 22;
+        let (top_t, good_t, mid_t) = if slot.is_jewel {
+            (8.0, 5.0, 3.0)
+        } else {
+            (25.0, 20.0, 12.0)
+        };
+        if val >= top_t {
+            out.points = 20;
             out.quality = RollQuality::Top;
-        } else if val >= 14.0 {
-            out.points = 15;
+        } else if val >= good_t {
+            out.points = 13;
             out.quality = RollQuality::Good;
-        } else if val >= 7.0 {
-            out.points = 8;
+        } else if val >= mid_t {
+            out.points = 6;
             out.quality = RollQuality::Mid;
         }
     }
@@ -469,7 +502,11 @@ pub(crate) fn evaluate_mod_roll(
     {
         if slot.is_weapon {
             out.points = 0;
-            out.quality = RollQuality::Mid;
+            out.quality = if m.tier.is_some_and(|t| t >= 6) || val < 45.0 {
+                RollQuality::Weak
+            } else {
+                RollQuality::Mid
+            };
         } else if val >= if slot.is_jewel { 14.0 } else { 30.0 } {
             out.points = 16;
             out.quality = RollQuality::Top;
@@ -480,7 +517,11 @@ pub(crate) fn evaluate_mod_roll(
     } else if lower.contains("adds ") || lower.contains("добавляет ") {
         if slot.is_weapon {
             out.points = 0;
-            out.quality = RollQuality::Mid;
+            out.quality = if m.tier.is_some_and(|t| t >= 6) || avg_range < 18.0 {
+                RollQuality::Weak
+            } else {
+                RollQuality::Mid
+            };
         } else if avg_range >= (22.0 * scale).max(8.0) {
             out.points = 17;
             out.quality = RollQuality::Top;
@@ -605,6 +646,21 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
+    // 11c. Global Defences / Global Armour, Evasion and Energy Shield (Essence / Crafted prefix)
+    else if (lower.contains("global") || lower.contains("глобальн"))
+        && (lower.contains("defences")
+            || lower.contains("защит")
+            || (lower.contains("armour") && lower.contains("energy shield"))
+            || (lower.contains("брони") && lower.contains("энергетического щита")))
+    {
+        if val >= 20.0 {
+            out.points = 12;
+            out.quality = RollQuality::Good;
+        } else if val >= 10.0 {
+            out.points = 7;
+            out.quality = RollQuality::Mid;
+        }
+    }
     // 12. Energy Shield (on armour pieces local ES rolls are already reflected in total ES)
     else if lower.contains("energy shield") || lower.contains("энергетического щита") {
         let _ = base_es_scored;
@@ -667,11 +723,19 @@ pub(crate) fn evaluate_mod_roll(
     }
 
     // Small tier boost when Ctrl+Alt+C confirms T1/T2 roll on a meaningful mod
-    // (Skip on Jewels because every Jewel affix is single-tier "T1" in PoE 2.)
+    // (Skip on Jewels because every Jewel affix is single-tier "T1" in PoE 2.
+    // Only promote to gold Top when base points >= 11 so T1 utility filler like Life/Mana on Kill stays Mid/Good.)
     if out.points > 0 && !slot.is_jewel {
         if m.tier == Some(1) {
-            out.points += 3;
-            out.quality = RollQuality::Top;
+            if out.points >= 11 {
+                out.points += 3;
+                out.quality = RollQuality::Top;
+            } else if out.points >= 6 {
+                out.points += 2;
+                if out.quality == RollQuality::Mid {
+                    out.quality = RollQuality::Good;
+                }
+            }
         } else if m.tier == Some(2) && matches!(out.quality, RollQuality::Mid | RollQuality::Good) {
             out.points += 2;
             if out.quality == RollQuality::Mid && out.points >= 10 {
@@ -794,7 +858,7 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
                     let span = (eff_cap - eff_min).max(1.0);
                     let mut pct =
                         (((val - eff_min) / span) * 100.0).round().clamp(5.0, 100.0) as u8;
-                    if m.tier == Some(1) && info.tiers > 1 {
+                    if m.tier == Some(1) && info.tiers > 1 && eff_cap > 5.0 {
                         let within = m.roll_pct.unwrap_or(50) as u16;
                         let t1_floor = (88 + (within * 12) / 100).min(100) as u8;
                         pct = pct.max(t1_floor);
@@ -1066,7 +1130,7 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
             let eff_cap = cap.max(val).max(min_cap_from_tier);
             let span = (eff_cap - eff_min).max(1.0);
             let mut pct = (((val - eff_min) / span) * 100.0).round().clamp(5.0, 100.0) as u8;
-            if m.tier == Some(1) {
+            if m.tier == Some(1) && eff_cap > 5.0 {
                 let within = m.roll_pct.unwrap_or(50) as u16;
                 let t1_floor = (88 + (within * 12) / 100).min(100) as u8;
                 pct = pct.max(t1_floor);
@@ -1078,6 +1142,22 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
                 ..Default::default()
             };
         }
+    }
+
+    // Desecrated (Abyss), Enchant, and single-tier Crafted/Essence mods outside `poe2db.normal`:
+    // use their exact Ctrl+Alt+C `(lo-hi)` bounds and real roll_pct instead of an unlabeled bar.
+    let (range_lo, range_hi) = parse_roll_range_bounds(m.roll_range.as_deref());
+    if (m.kind == crate::parser::ModKind::Desecrated
+        || m.kind == crate::parser::ModKind::Enchant
+        || m.tier == Some(1))
+        && (m.roll_pct.is_some() || (range_lo.is_some() && range_hi.is_some()))
+    {
+        return RollBarMeta {
+            roll_pct: m.roll_pct,
+            min_value: range_lo,
+            max_value: range_hi,
+            ..Default::default()
+        };
     }
 
     // Fallback for any other mod when Ctrl+Alt+C provided its tier number (T1..T10+)
@@ -1097,6 +1177,8 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
         let pct = (lo + ((hi - lo) * within) / 100).clamp(4, 100) as u8;
         return RollBarMeta {
             roll_pct: Some(pct),
+            min_value: if t == 1 { range_lo } else { None },
+            max_value: if t == 1 { range_hi } else { None },
             ..Default::default()
         };
     }

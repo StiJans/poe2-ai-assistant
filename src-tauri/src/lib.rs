@@ -100,6 +100,13 @@ fn send_anomaly_async(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PossibleUniqueCandidate {
+    pub name: String,
+    pub exalted_value: f64,
+    pub divine_value: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
     pub item: ParsedItem,
     pub market_price: Option<CachedPrice>,
@@ -110,6 +117,8 @@ pub struct CheckResult {
     pub craft_plan: Option<parser::scorer::CraftPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub craft_diff: Option<parser::scorer::CraftDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possible_uniques: Vec<PossibleUniqueCandidate>,
     #[serde(default)]
     pub trade_status: String,
     pub poe2db_url: String,
@@ -264,6 +273,46 @@ async fn run_item_evaluation(
         )
     };
 
+    // Unidentified Unique base lookup: list possible uniques on this base with cached poe2scout prices (0 network requests).
+    let possible_uniques: Vec<PossibleUniqueCandidate> =
+        if item.unidentified && item.rarity == parser::ItemRarity::Unique {
+            let bases = state.storage.load_unique_bases();
+            let keys = [
+                item.base_type.trim().to_lowercase(),
+                item.canonical_lookup_name.trim().to_lowercase(),
+                item.name.trim().to_lowercase(),
+            ];
+            let names = keys
+                .iter()
+                .find_map(|k| if k.is_empty() { None } else { bases.get(k) });
+            if let Some(cand_names) = names {
+                let mut list: Vec<PossibleUniqueCandidate> = cand_names
+                    .iter()
+                    .filter_map(|n| {
+                        state
+                            .storage
+                            .lookup_price(&settings.league, n)
+                            .map(|p| PossibleUniqueCandidate {
+                                name: n.clone(),
+                                exalted_value: p.exalted_value,
+                                divine_value: p.divine_value,
+                            })
+                    })
+                    .collect();
+                list.sort_by(|a, b| {
+                    b.exalted_value
+                        .partial_cmp(&a.exalted_value)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                list.truncate(8);
+                list
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
     if settings.enable_eval_log {
         let log_entry = serde_json::json!({
             "kind": "eval",
@@ -346,6 +395,7 @@ async fn run_item_evaluation(
         }
     }
 
+    let is_currency = item.rarity == parser::ItemRarity::Currency;
     Ok(CheckResult {
         item,
         market_price,
@@ -354,7 +404,13 @@ async fn run_item_evaluation(
         build_fit,
         craft_plan,
         craft_diff,
-        trade_status: market::trade_api::normalize_trade_status(&settings.trade_status).to_string(),
+        possible_uniques,
+        // Currency/Omens trade mostly via Currency Exchange / in-person listings (`available`), not Instant Buyout stash tabs.
+        trade_status: if is_currency {
+            "available".to_string()
+        } else {
+            market::trade_api::normalize_trade_status(&settings.trade_status).to_string()
+        },
         poe2db_url,
         latency_ms,
     })
@@ -885,11 +941,14 @@ async fn search_trade_similar(
     let mut settings = state.storage.load_settings();
     let effective_status = if let Some(ref st) = status_option {
         let norm = market::trade_api::normalize_trade_status(st).to_string();
-        if settings.trade_status != norm {
+        // Do not overwrite user's global Instant Buyout default when searching Currency in `available` mode.
+        if item.rarity != parser::ItemRarity::Currency && settings.trade_status != norm {
             settings.trade_status = norm.clone();
             let _ = state.storage.save_settings(&settings);
         }
         norm
+    } else if item.rarity == parser::ItemRarity::Currency {
+        "available".to_string()
     } else {
         market::trade_api::normalize_trade_status(&settings.trade_status).to_string()
     };

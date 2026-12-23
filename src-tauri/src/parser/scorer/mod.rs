@@ -43,6 +43,9 @@ pub struct ScoreFactor {
     /// Affix slot/kind for badge rendering: "prefix" | "suffix" | "implicit" | "desecrated" | "fractured"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affix_kind: Option<String>,
+    /// True when this factor comes from a multi-line hybrid affix block (used to label hybrid breakdown tooltips).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_hybrid: bool,
     /// Cross-tier roll strength 0..=100 relative to the T1 ceiling for this stat.
     #[serde(default)]
     pub roll_pct: Option<u8>,
@@ -68,6 +71,7 @@ impl ScoreFactor {
             quality,
             tier,
             affix_kind: None,
+            is_hybrid: false,
             roll_pct: None,
             min_value: None,
             max_value: None,
@@ -500,6 +504,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             quality: eval.quality,
             tier: m.tier,
             affix_kind: mod_affix_kind(m),
+            is_hybrid: m.is_hybrid,
             roll_pct: bar.roll_pct,
             min_value: bar.min_value,
             max_value: bar.max_value,
@@ -616,7 +621,25 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         breakdown.push(ScoreFactor::plain(lbl, pen, RollQuality::Penalty, None));
     }
 
-    // 5c. Full 6/6 item with >=2 dead explicit mods (Thorns/Light Radius/Attr Req/Duration):
+    // 5c. Low-defence Shields without +Block or +Skills (e.g. AR 178 / ES 57 with T5/T6 defence prefixes)
+    // should not reach Rank S even with Life + triple resist (market prices them at 1-5 ex).
+    let has_block_roll = item.mods.iter().any(|m| {
+        let l = m.text.to_lowercase();
+        l.contains("block chance") || l.contains("шанса блока") || l.contains("шансу блока")
+    });
+    let shield_low_def = slot.poe2db_slot == Some("shield")
+        && !is_leveling
+        && plus_skills < 1.0
+        && !has_block_roll
+        && ar < 350
+        && ev < 350
+        && es < 150
+        && (ar + ev + es) < 350;
+    if shield_low_def {
+        raw_score -= 12;
+    }
+
+    // 5d. Full 6/6 item with >=2 dead explicit mods (Thorns/Light Radius/Attr Req/Duration):
     // bricking open slots into dead rolls must lower the score, never inflate CRAFT -> VALUABLE.
     if !is_leveling
         && item.rarity == ItemRarity::Rare
@@ -635,6 +658,38 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     if is_leveling && !has_liquid_low_ilvl_roll {
         final_score = final_score.min(64);
     }
+    // Endgame Quivers and Amulets without +Skills (and fewer than 4 true Top rolls) cap at Rank A (82/100)
+    // so solid non-chase rolls don't inflate into Rank S (90-100).
+    if !is_leveling
+        && (slot.is_quiver || slot.is_amulet)
+        && plus_skills < 1.0
+        && top_roll_count < 4
+    {
+        final_score = final_score.min(82);
+    }
+    if shield_low_def {
+        final_score = final_score.min(76);
+    }
+    // Non-chase endgame armour (Life + dual resists without 3rd resist / Spirit / +Skills / massive defence)
+    // caps at Rank A (78/100) instead of inflating to Rank S (90+) when 1 ex copies flood Trade.
+    let has_spirit_roll = item.spirit.unwrap_or(0) >= 25
+        || item.mods.iter().any(|m| {
+            let l = m.text.to_lowercase();
+            l.contains("to spirit") || l.contains("к духу")
+        });
+    if !is_leveling
+        && slot.is_armour_slot
+        && !slot.is_boots
+        && !has_spirit_roll
+        && plus_skills < 1.0
+        && total_res < 95.0
+        && top_roll_count < 3
+        && ar < 900
+        && ev < 900
+        && es < 350
+    {
+        final_score = final_score.min(78);
+    }
 
     // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares
     // with Rank B+ (score >= 48), at least 2 strong explicit rolls, and unbricked core slots.
@@ -646,12 +701,17 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         && open_p >= 1
         && strong_explicit_rolls >= 2
         && final_score >= 28;
+    // Caster weapons (Wands/Staves/Foci) without +Spell Skills and 0 open Suffixes cannot slam
+    // +Skills, Cast Speed, or Crit, so don't recommend Exalt-crafting weak 1P/0S bases.
+    let caster_suffixes_bricked =
+        slot.is_caster && !slot.is_sceptre && plus_skills < 1.0 && open_s == 0 && final_score < 65;
     let worth_crafting = has_open
         && item.rarity == ItemRarity::Rare
         && ilvl >= 70
         && final_score >= 48
         && strong_explicit_rolls >= 2
         && !body_prefixes_bricked
+        && !caster_suffixes_bricked
         && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
 
     // Small open-slot potential bump (+4) only when truly worth crafting so bricking into dead mods drops score.

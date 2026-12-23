@@ -197,6 +197,7 @@ export interface ScoreFactor {
   quality: RollQuality;
   tier: number | null;
   affix_kind?: string | null;
+  is_hybrid?: boolean;
   roll_pct?: number | null;
   min_value?: number | null;
   max_value?: number | null;
@@ -204,11 +205,19 @@ export interface ScoreFactor {
   is_avg_bounds?: boolean;
 }
 
+export interface PossibleUniqueCandidate {
+  name: string;
+  exalted_value: number;
+  divine_value: number;
+}
+
 export interface CraftStep {
   currency_id: string;
   currency_name: string;
   icon_url?: string | null;
   price_ex?: number | null;
+  hit_pct?: number | null;
+  hit_approx?: boolean;
   tag: string;
   text: string;
   tooltip: string;
@@ -291,6 +300,7 @@ export interface CheckResult {
   build_fit: BuildFitReport | null;
   craft_plan?: CraftPlan | null;
   craft_diff?: CraftDiff | null;
+  possible_uniques?: PossibleUniqueCandidate[];
   trade_status?: string;
   poe2db_url: string;
   latency_ms: number;

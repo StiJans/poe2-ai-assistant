@@ -48,6 +48,7 @@ pub(crate) fn score_flask_or_charm(item: &ParsedItem) -> LocalScoreReport {
             quality,
             tier: m.tier,
             affix_kind: super::mod_affix_kind(m),
+            is_hybrid: m.is_hybrid,
             roll_pct: m.roll_pct,
             min_value,
             max_value,
@@ -157,6 +158,7 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
             quality,
             tier: m.tier,
             affix_kind: super::mod_affix_kind(m),
+            is_hybrid: m.is_hybrid,
             roll_pct: m.roll_pct,
             min_value,
             max_value,
@@ -282,6 +284,7 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
                 quality: RollQuality::Weak,
                 tier: None,
                 affix_kind: Some("implicit".to_string()),
+                is_hybrid: false,
                 roll_pct: None,
                 min_value: None,
                 max_value: None,
@@ -334,6 +337,7 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
             quality,
             tier: m.tier,
             affix_kind: super::mod_affix_kind(m),
+            is_hybrid: m.is_hybrid,
             roll_pct: m.roll_pct,
             min_value,
             max_value,
@@ -543,7 +547,10 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
         } else if low.contains("temporal chains")
             || low.contains("путы времени")
             || low.contains("burning ground")
+            || low.contains("ignited ground")
             || low.contains("горящая земля")
+            || low.contains("подожжённ")
+            || low.contains("подожженн")
             || low.contains("chilled ground")
             || low.contains("охлаждённая земля")
             || low.contains("shocked ground")

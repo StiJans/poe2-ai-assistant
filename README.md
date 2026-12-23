@@ -4,51 +4,59 @@
 
 ## [EN]
 
-Lightweight desktop overlay and price checker for **Path of Exile 2** (Windows, macOS, Linux; English & Russian clients).
+Lightweight native Rust/Tauri overlay, craft helper, and price checker for **Path of Exile 2** (Windows, macOS, Linux; English & Russian clients).
 
 **What it does:**
-- Separates vendor trash from real drops in ~1 ms (`RANK S`–`D`, 0–100) with clear verdicts (`TRASH`, `DECENT`, `CRAFT`, `VALUABLE`, `CURRENCY`, plus `RUN` / `CAUTION` / `DANGER` for Waystones) and embedded `poe2db.tw` tier-notched roll bars with hover tier tooltips (`T2 · 33–41 · ilvl 60`).
-- Checks live PoE 2 Trade prices right inside the overlay (auto-picks key mods, applies weapon DPS / defense filters, trims price-fixer outliers, shows Fast / Fair sell range) and caches `poe.ninja` prices for currency, runes, essences, omens, and uniques.
-- Optional **AI** button in the overlay for mod synergy & crafting advice: 50 free daily checks built in (no setup), or connect your own OpenRouter, OpenAI, Gemini, DeepSeek, or local Ollama key.
+- Separates vendor trash from real drops in ~1 ms (`RANK S`-`D`, 0-100) with clear verdicts (`TRASH`, `CHEAP`, `DECENT`, `CRAFT`, `VALUABLE`, `CHASE`, `CURRENCY`, `IDENTIFY`, plus `RUN` / `CAUTION` / `DANGER` for Waystones), `[P|T]` affix badges, merged hybrid stats, and embedded `poe2db.tw` tier-notched roll bars (`T2 · 33-41 · ilvl 60`).
+- **Craft Helper & Craft Diff**: suggests next steps (Exalt, Greater/Perfect Exalt, Omens, Quality, Runes, Anoint, Vaal) with PoE 2 currency icons, live `poe.ninja` prices, and offline 1-step hit odds (`% hit` + avg cost). Re-checking after a craft automatically shows before/after score deltas and `NEW` / `↻` mod badges.
+- **Live PoE 2 Trade & Instant Caches**: checks official PoE 2 Trade inside the overlay (defaults to `Instant` buyout, filters `pDPS`/`eDPS`/`DPS`, defences, and uncorrupted copies, supports `This base` and listing tooltips with age, `ilvl`, sockets, and Vaal tags) + local `poe.ninja` and `poe2scout` caches for currency, runes, essences, omens, uniques, and unidentified unique bases (`0ms`).
+- **Optional AI button**: on-demand synergy & craft review with 50 free daily checks built in (no setup), or connect your own OpenRouter, OpenAI, Gemini, DeepSeek, or local Ollama key.
 
 **How it works:**
-1. Set Path of Exile 2 to **Windowed Fullscreen** and launch the app (runs quietly in the system tray, ~6 MB, 0% idle CPU).
-2. Hover any item in-game and press `Alt+E`. It copies the item tooltip via `Ctrl+Alt+C` / `Ctrl+C` (read-only, zero memory reading or hooks, GGG ToS compliant).
-3. Local evaluation pops up instantly. Click **Trade** for live market prices or **AI** for a second opinion. Click back into the game, press `Esc`, or hit `Alt+E` on the next item to dismiss.
+1. Set Path of Exile 2 to **Windowed Fullscreen** and launch the app (runs quietly in the system tray, 0% idle CPU).
+2. Hover any item in-game and press `Alt+E`. It copies the tooltip via `Ctrl+Alt+C` / `Ctrl+C` (read-only, zero memory reading or hooks, GGG ToS compliant).
+3. Local evaluation pops up instantly with 0 Trade API requests. Click **Trade** for live market prices or **AI** for a second opinion. Click back into the game, press `Esc`, or hit `Alt+E` on the next item to dismiss.
 
 ## [RU]
 
-Лёгкий оверлей и прайс-чекер для **Path of Exile 2** (Windows, macOS, Linux; русский и английский клиенты).
+Лёгкий нативный оверлей (Rust/Tauri), помощник по крафту и прайс-чекер для **Path of Exile 2** (Windows, macOS, Linux; русский и английский клиенты).
 
 **Что делает:**
-- За ~1 мс отделяет мусор от годного лута (`РАНГ S`–`D`, 0–100), даёт понятный вердикт (`МУСОР`, `ГОДНОЕ`, `ПОД КРАФТ`, `ЦЕННОЕ`, `ВАЛЮТА`, для карт: `БЕЖАТЬ` / `ОСТОРОЖНО` / `ОПАСНО`) и показывает встроенные шкалы роллов из `poe2db.tw` с насечками тиров и подсказкой при наведении (`T2 · 33–41 · ilvl 60`).
-- Проверяет живые цены на PoE 2 Trade прямо в оверлее (сам отмечает сильные моды, фильтрует по DPS / броне / щиту, отсекает фейк-лоты и показывает вилку «Быстро / Рынок») + локальный кэш `poe.ninja` для валюты, рун, сущностей, оменов и уников.
-- Кнопка **AI** прямо в оверлее для разбора синергии и советов по крафту: работает из коробки без ключей и VPN (50 бесплатных проверок в день) либо со своим ключом OpenRouter / Gemini / OpenAI / DeepSeek / Ollama.
+- За ~1 мс отделяет мусор от годного лута (`РАНГ S`-`D`, 0-100), даёт понятный вердикт (`МУСОР`, `ДЕШЁВОЕ`, `ГОДНОЕ`, `ПОД КРАФТ`, `ЦЕННОЕ`, `ДЖЕКПОТ`, `ВАЛЮТА`, `ОПОЗНАТЬ`, для карт: `БЕЖАТЬ` / `ОСТОРОЖНО` / `ОПАСНО`), показывает бейджи `[P|T]`, склейку гибридных модов и шкалы роллов из `poe2db.tw` с насечками тиров (`T2 · 33-41 · ilvl 60`).
+- **Помощник по крафту и Craft Diff**: подсказывает следующий шаг (Экзальт, Greater/Perfect Exalt, Предзнаменования, качество, руны, помазание, Ваал) с иконками валюты PoE 2, живыми ценами `poe.ninja` и оффлайн-шансом прока (`% шанс` + средняя цена). Повторный `Alt+E` после крафта показывает дельту оценки и бейджи `NEW` / `↻` на изменённых модах.
+- **Живой PoE 2 Trade и локальный кэш**: ищет аналоги на официальном PoE 2 Trade прямо в оверлее (по умолчанию реальный мгновенный `Выкуп`, фильтры `pDPS`/`eDPS`/`DPS`, защиты и неосквернённых копий, `Только база`, тултипы лотов с возрастом, `ilvl`, гнёздами и Ваалом) + кэш `poe.ninja` и `poe2scout` для валюты, рун, сущностей, оменов, уников и возможных уников на неопознанных базах (`0ms`).
+- **Кнопка AI**: разбор синергии и крафта по клику, работает из коробки без ключей и VPN (50 бесплатных проверок в день) либо со своим ключом OpenRouter / Gemini / OpenAI / DeepSeek / Ollama.
 
 **Как работает:**
-1. Поставьте в PoE 2 режим **Оконный на весь экран** (Windowed Fullscreen) и запустите приложение (висит в трее, ~6 МБ, 0% CPU в простое).
-2. Наведите курсор на предмет в игре и нажмите `Alt+E`. Ассистент просто копирует текст предмета через `Ctrl+Alt+C` / `Ctrl+C` (без чтения памяти и хуков, полностью по правилам GGG).
-3. Локальный разбор появляется мгновенно. Если предмет интересный, жмите **Trade** для проверки рынка или **AI** для второго мнения. Клик по игре, `Esc` или `Alt+E` по следующей вещи сразу закрывают оверлей.
+1. Поставьте в PoE 2 режим **Оконный на весь экран** (Windowed Fullscreen) и запустите приложение (висит в трее, 0% CPU в простое).
+2. Наведите курсор на предмет в игре и нажмите `Alt+E`. Ассистент копирует текст предмета через `Ctrl+Alt+C` / `Ctrl+C` (без чтения памяти и хуков, полностью по правилам GGG).
+3. Локальный разбор появляется мгновенно без единого запроса к Trade API. Если предмет интересный, жмите **Trade** для проверки рынка или **AI** для второго мнения. Клик по игре, `Esc` или `Alt+E` по следующей вещи сразу закрывают оверлей.
 
 ## Screenshots
 
-| English Client (Rank S + AI Verdict + Live Trade) | Russian Client (Rank S + AI Verdict + Live Trade) |
+| English Client (Rank S + AI Verdict + Live Trade) | Russian Client (Rank A + AI Verdict + Live Trade) |
 | :---: | :---: |
-| ![English overlay with Rank S, AI verdict, tier-notched roll bars, and Trade estimate](docs/screenshots/quiver-en.jpg) | ![Russian overlay with Rank S, AI verdict, tier-notched roll bars, and Trade estimate](docs/screenshots/quiver-ru.jpg) |
+| ![English overlay with Rank S, AI verdict, merged tier bars, Live Trade, and Craft Next Steps](docs/screenshots/overlay-en.png) | ![Russian overlay with Rank A, AI verdict, tier-notched roll bars, Live Trade, and Craft Next Steps](docs/screenshots/overlay-ru.png) |
+
+| Craft Helper & Offline Hit Odds (EN) | Помощник по крафту и шанс прока (RU) |
+| :---: | :---: |
+| ![English craft overlay showing Exalt prefix target with 27% hit chance and live currency price](docs/screenshots/craft-en.png) | ![Russian craft overlay showing Exalt prefix target with 27% hit chance and live currency price](docs/screenshots/craft-ru.png) |
 
 ## Feature Details
 
-- **Verdicts at a glance**: `TRASH` (vendor/disenchant), `DECENT` (solid mid-tier), `CRAFT` (clean base with open slots worth an Exalt/Omen), `VALUABLE` (endgame roll combo or Trade value above your Exalted threshold), `CURRENCY` (stack total), `SALVAGE` (socketed/quality white gear), `CHECK TRADE` (uncached or Vaal-overrolled unique), and `RUN` / `CAUTION` / `DANGER` for Waystones.
-- **Smart PoE 2 Trade**: Detects Vaal-corrupted overrolls on uniques and queries the exact rolled stat instead of showing a 1 ex floor price. Built-in sliding-window rate limiter and 3-minute query cache prevent 10-minute GGG `429` lockouts.
-- **Zero overlay clutter**: Waits while your mouse is still so it never vanishes mid-read; starts a subtle countdown bar once you move away, pauses on hover, and closes immediately on any click back into the game.
+- **Verdicts at a glance**: `TRASH` (vendor/disenchant), `CHEAP` (confirmed below your Exalted threshold on Trade), `DECENT` (solid mid-tier), `CRAFT` (clean base with open slots worth an Exalt/Omen), `VALUABLE` / `CHASE` (endgame roll combo or confirmed high Trade value), `CURRENCY` (stack total), `SALVAGE` (socketed/quality white gear), `IDENTIFY` (possible uniques on unidentified unique bases with cached `poe2scout` prices), `CHECK TRADE` (uncached or Vaal-overrolled unique), plus Precursor Tablets (`N uses`) and `RUN` / `CAUTION` / `DANGER` for Waystones.
+- **Deterministic Craft Helper & Diff**: offline 1-step hit probabilities from embedded `poe2db.tw` mod weights across 56 slot pools (respecting `ilvl`, occupied `ModFamily` exclusions, and safe `Omen of Whittling` checks), plus automatic before/after diff tracking when re-checking after Exalt, Chaos, Regal, Divine, or Vaal crafts.
+- **Smart PoE 2 Trade**: defaults to `Instant` buyout (`From ~X · Median ~Y`), groups elemental resistances into pseudo total resistance, applies `pDPS` / `eDPS` / `DPS` (within 10%) and `corrupted: false` for clean gear, detects Vaal overrolls on uniques, and respects GGG's dynamic `X-Rate-Limit-Rules` with a 3-minute query cache.
+- **Zero overlay clutter**: waits while your mouse is still so it never vanishes mid-read; starts a subtle countdown bar once you move away, pauses on hover, and closes immediately on any click back into the game.
 - **Privacy & security**: API keys are stored in the OS keychain. All PoE 2 Trade requests go directly from your machine to GGG.
 
 ## Safe for your account (GGG ToS)
 
 - No memory reading, DLL injection, or DirectX/Vulkan hooks.
-- No gameplay automation or multi-action macros.
+- No gameplay automation, multi-action macros, or background polling.
 - Strictly `1 keypress = 1 read-only action` (`Alt+E` copies tooltip text via `Ctrl+C` / `Ctrl+Alt+C`).
-- All Trade API requests go directly from your machine to GGG.
+- Zero automatic Trade API requests on `Alt+E` (live Trade runs only when you click **Trade**).
+- All Trade API requests go directly from your machine to GGG with dynamic rate-limit compliance.
 
 ## Quick Start
 

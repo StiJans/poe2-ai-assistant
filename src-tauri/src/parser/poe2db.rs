@@ -9,6 +9,10 @@ struct RawPoe2Db {
     families: Vec<String>,
     templates: HashMap<String, usize>,
     slots: HashMap<String, HashMap<String, Vec<serde_json::Value>>>,
+    #[serde(default)]
+    pool_families: Vec<String>,
+    #[serde(default)]
+    pools: HashMap<String, Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +20,28 @@ pub struct Poe2DbTier {
     pub lo: f64,
     pub hi: f64,
     pub ilvl: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PoolTier {
+    pub ilvl: u32,
+    pub weight: u32,
+    pub hi: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PoolFamilyEntry {
+    family_idx: usize,
+    is_prefix: bool,
+    tiers: Vec<PoolTier>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RollOdds {
+    /// Probability in percent (0.0..=100.0)
+    pub hit_pct: f64,
+    /// True if one or more tiers in the pool used fallback median weight
+    pub approx: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +57,8 @@ struct CompiledDb {
     families: Vec<String>,
     templates: HashMap<String, usize>,
     slots: HashMap<String, HashMap<usize, SlotModEntry>>,
+    pool_families: Vec<String>,
+    pools: HashMap<String, Vec<PoolFamilyEntry>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,10 +127,53 @@ fn db() -> &'static CompiledDb {
             }
             slots.insert(slot_name, inner);
         }
+        let mut pools = HashMap::with_capacity(raw.pools.len());
+        for (slug, list) in raw.pools {
+            let mut entries = Vec::with_capacity(list.len());
+            for row in list {
+                let Some(arr) = row.as_array() else { continue };
+                if arr.len() < 3 {
+                    continue;
+                }
+                let Some(fam_idx) = arr[0].as_u64().map(|v| v as usize) else {
+                    continue;
+                };
+                let is_prefix = arr[1].as_str() == Some("P");
+                let tiers: Vec<PoolTier> = arr[2]
+                    .as_array()
+                    .map(|t_arr| {
+                        t_arr
+                            .iter()
+                            .filter_map(|t| {
+                                let tup = t.as_array()?;
+                                if tup.len() < 3 {
+                                    return None;
+                                }
+                                Some(PoolTier {
+                                    ilvl: tup[0].as_u64()? as u32,
+                                    weight: tup[1].as_u64()? as u32,
+                                    hi: tup[2].as_f64().unwrap_or(0.0),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !tiers.is_empty() {
+                    entries.push(PoolFamilyEntry {
+                        family_idx: fam_idx,
+                        is_prefix,
+                        tiers,
+                    });
+                }
+            }
+            pools.insert(slug, entries);
+        }
         CompiledDb {
             families: raw.families,
             templates: raw.templates,
             slots,
+            pool_families: raw.pool_families,
+            pools,
         }
     })
 }
@@ -178,6 +249,285 @@ pub fn lookup_mod(slot: &str, mod_text: &str, is_hybrid: bool) -> Option<Poe2DbM
     }
 
     None
+}
+
+/// Looks up the canonical `ModFamily` name for a parsed mod text on a slot.
+pub fn lookup_mod_family(slot: &str, mod_text: &str, is_hybrid: bool) -> Option<&'static str> {
+    let data = db();
+    let slot_map = data.slots.get(slot)?;
+    let norm = normalize_template(mod_text);
+    if norm.is_empty() {
+        return None;
+    }
+    let hybrid_key = format!("h:{norm}");
+    let candidates = if is_hybrid {
+        [hybrid_key.as_str(), norm.as_str()]
+    } else {
+        [norm.as_str(), hybrid_key.as_str()]
+    };
+    for key in candidates {
+        if let Some(&stat_id) = data.templates.get(key) {
+            if slot_map.contains_key(&stat_id) {
+                return data.families.get(stat_id).map(String::as_str);
+            }
+        }
+    }
+    None
+}
+
+/// Maps a parsed item to its exact per-defence/weapon `poe2db` weight pool slug
+/// (e.g. `boots_str` vs `boots_dex` vs `boots_int` so Armour/Evasion/ES pools don't inflate odds).
+pub fn item_to_pool_slug(item: &crate::parser::ParsedItem) -> Option<&'static str> {
+    let c = item.item_class.to_lowercase();
+    let has_ar = item.defences.armour.unwrap_or(0) > 0;
+    let has_ev = item.defences.evasion.unwrap_or(0) > 0;
+    let has_es = item.defences.energy_shield.unwrap_or(0) > 0;
+
+    if c.contains("body") || c.contains("доспех") {
+        return Some(match (has_ar, has_ev, has_es) {
+            (true, true, true) => "body_armours_str_dex_int",
+            (true, true, false) => "body_armours_str_dex",
+            (true, false, true) => "body_armours_str_int",
+            (false, true, true) => "body_armours_dex_int",
+            (false, true, false) => "body_armours_dex",
+            (false, false, true) => "body_armours_int",
+            _ => "body_armours_str",
+        });
+    }
+    if c.contains("helmet") || c.contains("шлем") {
+        return Some(match (has_ar, has_ev, has_es) {
+            (true, true, false) => "helmets_str_dex",
+            (true, false, true) => "helmets_str_int",
+            (false, true, true) => "helmets_dex_int",
+            (false, true, false) => "helmets_dex",
+            (false, false, true) => "helmets_int",
+            _ => "helmets_str",
+        });
+    }
+    if c.contains("glove") || c.contains("перчат") {
+        return Some(match (has_ar, has_ev, has_es) {
+            (true, true, false) => "gloves_str_dex",
+            (true, false, true) => "gloves_str_int",
+            (false, true, true) => "gloves_dex_int",
+            (false, true, false) => "gloves_dex",
+            (false, false, true) => "gloves_int",
+            _ => "gloves_str",
+        });
+    }
+    if c.contains("boot") || c.contains("сапог") || c.contains("ботин") {
+        return Some(match (has_ar, has_ev, has_es) {
+            (true, true, false) => "boots_str_dex",
+            (true, false, true) => "boots_str_int",
+            (false, true, true) => "boots_dex_int",
+            (false, true, false) => "boots_dex",
+            (false, false, true) => "boots_int",
+            _ => "boots_str",
+        });
+    }
+    if c.contains("buckler") || c.contains("баклер") {
+        return Some("bucklers");
+    }
+    if c.contains("targe") || c.contains("тарджет") {
+        return Some("targes");
+    }
+    if c.contains("crest") || (c.contains("shield") && has_es) {
+        return Some("crest_shields");
+    }
+    if c.contains("shield") || c.contains("щит") {
+        return Some("tower_shields");
+    }
+    if c.contains("foci") || c.contains("focus") || c.contains("фокус") {
+        return Some("foci");
+    }
+    if c.contains("amulet") || c.contains("амулет") {
+        return Some("amulets");
+    }
+    if c.contains("ring") || c.contains("кольц") {
+        return Some("rings");
+    }
+    if c.contains("belt") || c.contains("пояс") {
+        return Some("belts");
+    }
+    if c.contains("quiver") || c.contains("колчан") {
+        return Some("quivers");
+    }
+    if c.contains("crossbow") || c.contains("арбалет") || c.contains("самострел") {
+        return Some("crossbows");
+    }
+    if c.contains("bow") || c.contains("лук") {
+        return Some("bows");
+    }
+    if c.contains("wand") || c.contains("жезл") {
+        return Some("wands");
+    }
+    if c.contains("quartersta") || c.contains("боевой посох") || c.contains("боевые посох") {
+        return Some("quarterstaves");
+    }
+    if c.contains("stave") || c.contains("staff") || c.contains("посох") {
+        return Some("staves");
+    }
+    if c.contains("sceptre") || c.contains("скипетр") {
+        return Some("sceptres");
+    }
+    if c.contains("two hand sword") || (c.contains("двуручн") && c.contains("меч")) {
+        return Some("two_hand_swords");
+    }
+    if c.contains("two hand axe") || (c.contains("двуручн") && c.contains("топор")) {
+        return Some("two_hand_axes");
+    }
+    if c.contains("two hand mace") || (c.contains("двуручн") && c.contains("булав")) {
+        return Some("two_hand_maces");
+    }
+    if c.contains("talisman") || c.contains("талисман") {
+        return Some("talismans");
+    }
+    if c.contains("sword") || c.contains("меч") {
+        return Some("one_hand_swords");
+    }
+    if c.contains("axe") || c.contains("топор") {
+        return Some("one_hand_axes");
+    }
+    if c.contains("mace") || c.contains("булав") {
+        return Some("one_hand_maces");
+    }
+    if c.contains("dagger") || c.contains("кинжал") {
+        return Some("daggers");
+    }
+    if c.contains("claw") || c.contains("когт") {
+        return Some("claws");
+    }
+    if c.contains("spear") || c.contains("копь") {
+        return Some("spears");
+    }
+    if c.contains("flail") || c.contains("цеп") {
+        return Some("flails");
+    }
+    if c.contains("trap") || c.contains("ловуш") {
+        return Some("traps");
+    }
+    None
+}
+
+/// Computes exact 1-step probability (0.0..=100.0%) of hitting ANY `(family_name, min_hi)` target
+/// on `target_prefix` side (`true` = Prefix, `false` = Suffix) at the item's `ilvl`,
+/// with `min_tier_ilvl` (0 for Exalt, 55 for Greater Exalt, 70 for Perfect Exalt),
+/// accounting for occupied `ModFamily` exclusions and 50/50 side split when both P & S are open.
+pub fn compute_step_odds(
+    item: &crate::parser::ParsedItem,
+    target_prefix: bool,
+    targets: &[(&str, f64)],
+    min_tier_ilvl: u32,
+    restrict_to_target_side: bool,
+) -> Option<RollOdds> {
+    if targets.is_empty() {
+        return None;
+    }
+    let slug = item_to_pool_slug(item)?;
+    let slot = item_class_to_slot(&item.item_class)?;
+    let data = db();
+    let pool = data.pools.get(slug)?;
+    let ilvl = item.item_level.unwrap_or(75);
+
+    // Collect already-occupied ModFamily names on the item (explicit/fractured/desecrated)
+    let mut occupied: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for m in &item.mods {
+        if matches!(
+            m.kind,
+            crate::parser::ModKind::Explicit
+                | crate::parser::ModKind::Fractured
+                | crate::parser::ModKind::Desecrated
+        ) {
+            if let Some(fam) = lookup_mod_family(slot, &m.text, m.is_hybrid) {
+                occupied.insert(fam);
+            }
+        }
+    }
+
+    // Compute median of known weights (> 10) on the target side to normalize poe2db placeholder `1` weights.
+    let mut known_weights: Vec<u32> = Vec::new();
+    for entry in pool {
+        if entry.is_prefix != target_prefix {
+            continue;
+        }
+        for t in &entry.tiers {
+            if t.weight > 10 {
+                known_weights.push(t.weight);
+            }
+        }
+    }
+    known_weights.sort_unstable();
+    let fallback_w: u64 = known_weights
+        .get(known_weights.len() / 2)
+        .copied()
+        .unwrap_or(1000) as u64;
+
+    let mut total_w: u64 = 0;
+    let mut target_w: u64 = 0;
+    let mut approx = false;
+    let mut other_side_has_eligible = false;
+
+    for entry in pool {
+        let fam_name = data
+            .pool_families
+            .get(entry.family_idx)
+            .map(String::as_str)
+            .unwrap_or("");
+        if fam_name.is_empty() || occupied.contains(fam_name) {
+            continue;
+        }
+        if entry.is_prefix != target_prefix {
+            if entry
+                .tiers
+                .iter()
+                .any(|t| t.ilvl <= ilvl && t.ilvl >= min_tier_ilvl)
+            {
+                other_side_has_eligible = true;
+            }
+            continue;
+        }
+        let target_min_hi = targets
+            .iter()
+            .find(|&&(f, _)| f == fam_name)
+            .map(|&(_, min_hi)| min_hi);
+
+        for t in &entry.tiers {
+            if t.ilvl > ilvl || t.ilvl < min_tier_ilvl {
+                continue;
+            }
+            let eff_w = if t.weight <= 10 {
+                approx = true;
+                fallback_w
+            } else {
+                t.weight as u64
+            };
+            total_w += eff_w;
+            if let Some(min_hi) = target_min_hi {
+                if t.hi >= min_hi {
+                    target_w += eff_w;
+                }
+            }
+        }
+    }
+
+    if total_w == 0 || target_w == 0 {
+        return None;
+    }
+
+    let open_other = if target_prefix {
+        item.open_suffixes.unwrap_or(0) > 0
+    } else {
+        item.open_prefixes.unwrap_or(0) > 0
+    };
+    let side_mult = if !restrict_to_target_side && open_other && other_side_has_eligible {
+        0.5
+    } else {
+        1.0
+    };
+    let pct = (side_mult * (target_w as f64 / total_w as f64) * 100.0).clamp(0.1, 100.0);
+    Some(RollOdds {
+        hit_pct: (pct * 10.0).round() / 10.0,
+        approx,
+    })
 }
 
 /// Maps a parsed item's `item_class` to its logical `poe2db_mods.json` slot key.

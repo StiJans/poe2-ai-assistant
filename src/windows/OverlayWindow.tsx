@@ -12,6 +12,7 @@ import type {
   OverlayEvent,
   PassiveCheckResult,
   RollQuality,
+  ScoreFactor,
   TradeEstimate,
   VerdictAction,
 } from "../types";
@@ -371,17 +372,276 @@ function CurrencyIcon({ id, url, alt }: { id: string; url?: string | null; alt: 
   );
 }
 
+function shortenPresenceLabel(text: string): string {
+  if (/^Allies in your Presence (?:have|deal) /i.test(text)) {
+    return text.replace(/^Allies in your Presence (?:have|deal) /i, "Allies: ");
+  }
+  if (/^Allies in your Presence /i.test(text)) {
+    return text.replace(/^Allies in your Presence /i, "Allies: ");
+  }
+  if (/^Союзники в вашем присутствии (?:имеют|наносят) /i.test(text)) {
+    return text.replace(/^Союзники в вашем присутствии (?:имеют|наносят) /i, "Союзники: ");
+  }
+  if (/^Союзники в вашем присутствии /i.test(text)) {
+    return text.replace(/^Союзники в вашем присутствии /i, "Союзники: ");
+  }
+  return text;
+}
+
+function isEleResFilterLabel(label: string): boolean {
+  const low = label.toLowerCase();
+  if (
+    low.includes("chaos") ||
+    low.includes("хаос") ||
+    low.includes("maximum") ||
+    low.includes("максим") ||
+    low.includes("allies") ||
+    low.includes("союзник") ||
+    low.includes("minion") ||
+    low.includes("приспешник") ||
+    low.includes("penetr") ||
+    low.includes("пробива")
+  ) {
+    return false;
+  }
+  return (
+    low.includes("all elemental resistances") ||
+    low.includes("сопротивлению всем стихиям") ||
+    low.includes("fire resistance") ||
+    low.includes("cold resistance") ||
+    low.includes("lightning resistance") ||
+    low.includes("сопротивлению огню") ||
+    low.includes("сопротивлению холоду") ||
+    low.includes("сопротивлению молнии")
+  );
+}
+
+interface SingleNumStat {
+  template: string;
+  value: number;
+  buildLabel: (sum: number) => string;
+}
+
+function parseSingleNumberStat(label: string): SingleNumStat | null {
+  const matches = [...label.matchAll(/[0-9]+(?:\.[0-9]+)?/g)];
+  if (matches.length !== 1) return null;
+  const m = matches[0];
+  if (m.index === undefined) return null;
+  const val = Number.parseFloat(m[0]);
+  if (!Number.isFinite(val)) return null;
+  const prefix = label.slice(0, m.index);
+  const suffix = label.slice(m.index + m[0].length);
+  const template = `${prefix}#${suffix}`.toLowerCase().replace(/\s+/g, " ").trim();
+  const buildLabel = (sum: number) => {
+    const rounded = Number.isInteger(sum) ? `${sum}` : `${Math.round(sum * 10) / 10}`;
+    return `${prefix}${rounded}${suffix}`;
+  };
+  return { template, value: val, buildLabel };
+}
+
+interface DisplayModRow {
+  factor: ScoreFactor;
+  /** Primary original mod text used for Trade filter selection */
+  tradeKey: string;
+  /** All original mod texts represented by this row (1 for normal, 2+ for merged pure+hybrid) */
+  allKeys: string[];
+  /** Individual component ScoreFactors when 2+ mods were merged (e.g. pure + hybrid Spell Dmg / Mana) */
+  parts: ScoreFactor[];
+}
+
+function mergeDuplicateModFactors(
+  factors: ScoreFactor[],
+  itemModSet: Set<string>
+): DisplayModRow[] {
+  const qualityRank: Record<RollQuality, number> = {
+    top: 4,
+    good: 3,
+    mid: 2,
+    penalty: 1,
+    weak: 0,
+  };
+  const byTemplate = new Map<string, number>();
+  const rows: DisplayModRow[] = [];
+
+  for (const f of factors) {
+    const canMerge =
+      itemModSet.has(f.label) &&
+      f.affix_kind !== "implicit" &&
+      f.points >= 0;
+    const parsed = canMerge ? parseSingleNumberStat(f.label) : null;
+    if (parsed && byTemplate.has(parsed.template)) {
+      const idx = byTemplate.get(parsed.template)!;
+      const existing = rows[idx];
+      const existingParsed = parseSingleNumberStat(existing.factor.label);
+      const nextSum = (existingParsed?.value ?? 0) + parsed.value;
+      const nextParts = [...existing.parts, f];
+      const bestQuality =
+        qualityRank[f.quality] > qualityRank[existing.factor.quality]
+          ? f.quality
+          : existing.factor.quality;
+      const sumMin =
+        existing.factor.min_value != null && f.min_value != null
+          ? existing.factor.min_value + f.min_value
+          : existing.factor.min_value ?? f.min_value ?? null;
+      const sumMax =
+        existing.factor.max_value != null && f.max_value != null
+          ? existing.factor.max_value + f.max_value
+          : existing.factor.max_value ?? f.max_value ?? null;
+      const combinedRollPct =
+        sumMin != null && sumMax != null && sumMax > sumMin
+          ? Math.round(Math.max(0, Math.min(1, (nextSum - sumMin) / (sumMax - sumMin))) * 100)
+          : existing.factor.roll_pct ?? f.roll_pct ?? null;
+
+      // Prefer non-hybrid part as primary Trade mod key (trade_api sums all matching stats automatically)
+      const nextTradeKey =
+        existing.parts[0]?.is_hybrid && !f.is_hybrid ? f.label : existing.tradeKey;
+
+      rows[idx] = {
+        tradeKey: nextTradeKey,
+        allKeys: [...existing.allKeys, f.label],
+        parts: nextParts,
+        factor: {
+          ...existing.factor,
+          label: parsed.buildLabel(nextSum),
+          points: existing.factor.points + f.points,
+          quality: bestQuality,
+          min_value: sumMin,
+          max_value: sumMax,
+          roll_pct: combinedRollPct,
+          tier_bands: [],
+        },
+      };
+    } else {
+      if (parsed) {
+        byTemplate.set(parsed.template, rows.length);
+      }
+      rows.push({
+        factor: f,
+        tradeKey: f.label,
+        allKeys: [f.label],
+        parts: [f],
+      });
+    }
+  }
+  return rows;
+}
+
 function AffixTierBadge({
   tier,
   affixKind,
+  mergedParts,
+  itemIlvl,
   ru,
   below,
 }: {
   tier: number | null;
   affixKind?: string | null;
+  mergedParts?: ScoreFactor[];
+  itemIlvl?: number | null;
   ru: boolean;
   below?: boolean;
 }) {
+  if (mergedParts && mergedParts.length > 1) {
+    const hasPrefix = mergedParts.some((p) => p.affix_kind === "prefix");
+    const hasSuffix = mergedParts.some((p) => p.affix_kind === "suffix");
+    const isMixed = hasPrefix && hasSuffix;
+    const isPrefix = !isMixed && hasPrefix;
+    const isSuffix = !isMixed && hasSuffix;
+    const borderCls = isPrefix
+      ? "border-[#5c4a2a]"
+      : isSuffix
+        ? "border-[#2f4b6b]"
+        : "border-[#4b4354]";
+    const leftCls = isPrefix
+      ? "bg-[#302514] text-[#f0cf82]"
+      : isSuffix
+        ? "bg-[#152436] text-[#8bc2f5]"
+        : "bg-[#24202b] text-[#d6cfe0]";
+    const divCls = isPrefix
+      ? "border-[#5c4a2a]"
+      : isSuffix
+        ? "border-[#2f4b6b]"
+        : "border-[#4b4354]";
+    const sideLabel = isMixed ? "P+S" : isPrefix ? "P" : isSuffix ? "S" : "";
+    const tiersText = mergedParts
+      .map((p) => (p.tier !== null ? `T${p.tier}` : "?"))
+      .join("+");
+    const fmtBound = (n?: number | null, avg?: boolean) =>
+      n == null ? undefined : avg ? `~${Math.round(n)}` : Number.isInteger(n) ? `${n}` : `${Math.round(n * 10) / 10}`;
+
+    return (
+      <span className="group/aff relative shrink-0 cursor-help">
+        <span
+          className={`inline-flex items-center overflow-hidden rounded-[3px] border ${borderCls} bg-[#1c1a20] font-mono text-[9.5px] font-bold tabular-nums leading-none`}
+        >
+          {sideLabel && (
+            <span className={`px-1 py-[2px] ${leftCls}`}>{sideLabel}</span>
+          )}
+          <span className={`${sideLabel ? `border-l ${divCls}` : ""} px-1 py-[2px] text-[#e3dcd0]`}>
+            {tiersText}
+          </span>
+        </span>
+        <div
+          className={`pointer-events-none absolute left-0 z-50 w-[335px] rounded-[4px] border border-[#3d3745] bg-[#141319] p-2 text-[11px] font-normal leading-snug text-[#d4cec3] opacity-0 shadow-[0_12px_32px_rgba(0,0,0,0.95)] transition-opacity duration-150 group-hover/aff:opacity-100 ${
+            below ? "top-full mt-1" : "bottom-full mb-1"
+          }`}
+        >
+          <div className="mb-1.5 flex items-center justify-between border-b border-[#272430] pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#9c958a]">
+            <span>
+              {ru
+                ? `Составной стат (${mergedParts.length} аффикса)`
+                : `Combined stat (${mergedParts.length} affixes)`}
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {mergedParts.map((part, pi) => {
+              const pIsP = part.affix_kind === "prefix";
+              const pIsS = part.affix_kind === "suffix";
+              return (
+                <div key={pi} className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1">
+                    <span
+                      className={`shrink-0 rounded-[2px] border px-1 py-[1px] font-mono text-[9px] font-bold leading-none ${
+                        pIsP
+                          ? "border-[#5c4a2a] bg-[#2a2214] text-[#f0cf82]"
+                          : pIsS
+                            ? "border-[#2f4b6b] bg-[#142233] text-[#8bc2f5]"
+                            : "border-[#3a3642] bg-[#1d1c22] text-[#cfc9be]"
+                      }`}
+                    >
+                      {pIsP ? "P" : pIsS ? "S" : ""}
+                      {part.tier !== null ? `T${part.tier}` : ""}
+                    </span>
+                    {part.is_hybrid && (
+                      <span className="shrink-0 rounded bg-[#25222c] px-1 py-[1px] text-[9px] text-[#9c958a]">
+                        {ru ? "гиб." : "hyb."}
+                      </span>
+                    )}
+                    <span className="truncate text-[11px] text-[#e3ddd2]">{part.label}</span>
+                  </div>
+                  {part.roll_pct != null && (
+                    <span className="shrink-0">
+                      <RollFloatBar
+                        pct={part.roll_pct}
+                        minLabel={fmtBound(part.min_value, part.is_avg_bounds)}
+                        maxLabel={fmtBound(part.max_value, part.is_avg_bounds)}
+                        tierBands={part.tier_bands}
+                        activeTier={part.tier}
+                        itemIlvl={itemIlvl ?? null}
+                        isAvgBounds={part.is_avg_bounds}
+                        allowGold={part.quality !== "weak"}
+                      />
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </span>
+    );
+  }
+
   if (affixKind === "implicit") {
     return (
       <span className="group/aff relative shrink-0 cursor-help">
@@ -457,6 +717,23 @@ function AffixTierBadge({
   );
 }
 
+function TradePillTip({
+  tip,
+  children,
+}: {
+  tip: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <span className="group/tptip relative inline-flex">
+      {children}
+      <span className="pointer-events-none absolute bottom-full right-0 z-50 mb-1.5 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2 py-1 text-[11px] font-normal leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.92)] transition-opacity duration-150 group-hover/tptip:opacity-100">
+        {tip}
+      </span>
+    </span>
+  );
+}
+
 function HeaderIconTip({
   tip,
   children,
@@ -526,11 +803,28 @@ function CraftPlanBlock({
                 {tText}
               </span>
             </div>
-            {step.price_ex != null && step.price_ex > 0 && (
-              <span className="shrink-0 font-mono text-[11px] font-medium tabular-nums text-[#b8ae9e]">
-                {fmtPrice(step.price_ex)}
-              </span>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {step.hit_pct != null && step.hit_pct >= 1 && (
+                <span
+                  className={`rounded border px-1.5 py-[1px] font-mono text-[10px] font-semibold tabular-nums leading-none ${
+                    step.hit_pct >= 25
+                      ? "border-[#2a543c] bg-[#12261b] text-[#78e0a1]"
+                      : step.hit_pct >= 12
+                        ? "border-[#544425] bg-[#241d11] text-[#e9c983]"
+                        : "border-[#38343e] bg-[#1b1a20] text-[#b5afa5]"
+                  }`}
+                >
+                  {step.hit_approx ? "~" : ""}
+                  {step.hit_pct >= 10 ? Math.round(step.hit_pct) : step.hit_pct.toFixed(1)}%{" "}
+                  {ru ? "шанс" : "hit"}
+                </span>
+              )}
+              {step.price_ex != null && step.price_ex > 0 && (
+                <span className="font-mono text-[11px] font-medium tabular-nums text-[#b8ae9e]">
+                  {fmtPrice(step.price_ex)}
+                </span>
+              )}
+            </div>
           </div>
           <div className="mt-0.5 truncate text-[11.5px] leading-snug text-[#b8b1a5]">
             {step.text}
@@ -1132,7 +1426,11 @@ function PassiveNodeCard({
 const SESSION_CACHE_TTL_MS = 15 * 60 * 1000;
 const SESSION_CACHE_MAX = 25;
 const aiSessionCache = new Map<string, { res: AskAiResult; ts: number }>();
-const tradeSessionCache = new Map<string, { res: TradeEstimate; ts: number }>();
+interface CachedTradeEntry {
+  est: TradeEstimate;
+  mods: string[];
+}
+const tradeSessionCache = new Map<string, { res: CachedTradeEntry; ts: number }>();
 
 function getSessionCache<T>(map: Map<string, { res: T; ts: number }>, key: string): T | null {
   const hit = map.get(key);
@@ -1186,6 +1484,7 @@ function ResultCard({
     build_fit,
     craft_plan,
     craft_diff,
+    possible_uniques,
     trade_status: initialTradeStatus,
     poe2db_url,
     latency_ms,
@@ -1229,7 +1528,9 @@ function ResultCard({
     item.weapon_stats !== null && points === 0 && quality === "mid" && itemModSet.has(label);
   const isLocalWeaponFilterMod = (label: string) =>
     item.weapon_stats !== null &&
-    /critical hit chance|шанса критического|attack speed|скорости атаки/i.test(label);
+    /critical hit chance|шанса критического|attack speed|скорости атаки|^adds |^добавляет |increased physical damage|увеличение физического урона/i.test(
+      label
+    );
   const isArmourItem =
     item.defences.armour !== null ||
     item.defences.evasion !== null ||
@@ -1243,7 +1544,11 @@ function ResultCard({
         label
       ));
 
+  const initialCachedTrade = getSessionCache(tradeSessionCache, item.raw_text);
   const [selectedMods, setSelectedMods] = useState<string[]>(() => {
+    if (initialCachedTrade) {
+      return initialCachedTrade.mods;
+    }
     const filterable = verdict.score_breakdown.filter(
       (f) =>
         f.points > 0 &&
@@ -1259,23 +1564,53 @@ function ResultCard({
         f.quality === "good" ||
         (isBoots && /movement speed|скорости передвижения/i.test(f.label))
     );
-    const chosen = (strong.length >= 2 ? strong.slice(0, 3) : filterable.slice(0, 3)).map(
-      (f) => f.label
-    );
-    if (chosen.length > 0) return chosen;
+    const hasDpsFilter = Boolean(item.weapon_stats && item.weapon_stats.total_dps >= 150);
+    // On high-DPS weapons, Equipment DPS >= 85% already anchors the search; only auto-check truly
+    // strong extra mods (+Skills, Crit, Arrows) instead of falling back to Mid utility like Life on Kill.
+    const pool = hasDpsFilter || strong.length >= 2 ? strong : filterable;
+    // Count all Elemental Resistances as ONE Trade filter slot (they merge into pseudo_total_elemental_resistance),
+    // so triple-res gear auto-selects Life + all 3 resists on the first click!
+    const chosen: string[] = [];
+    const seenTemplates = new Set<string>();
+    let slotsUsed = 0;
+    let eleResSlotUsed = false;
+    for (const f of pool) {
+      const single = parseSingleNumberStat(f.label);
+      if (single && seenTemplates.has(single.template)) {
+        continue;
+      }
+      const isEle = isEleResFilterLabel(f.label);
+      if (isEle) {
+        if (!eleResSlotUsed) {
+          if (slotsUsed >= 3) continue;
+          eleResSlotUsed = true;
+          slotsUsed += 1;
+        }
+      } else {
+        if (slotsUsed >= 3) continue;
+        slotsUsed += 1;
+      }
+      if (single) seenTemplates.add(single.template);
+      chosen.push(f.label);
+    }
+    if (chosen.length > 0 || hasDpsFilter) return chosen;
     return verdict.key_mods.filter((m) => itemModSet.has(m)).slice(0, 3);
   });
-  const initialCachedTrade = getSessionCache(tradeSessionCache, item.raw_text);
+  const [lastSearchedMods, setLastSearchedMods] = useState<string[] | null>(
+    () => initialCachedTrade?.mods ?? null
+  );
   const [tradeStatus, setTradeStatus] = useState<string>(() => {
-    const src = initialCachedTrade?.status_option ?? initialTradeStatus;
+    const src = initialCachedTrade?.est.status_option ?? initialTradeStatus;
     return src === "available" ? "available" : "securable";
   });
   const [thisBaseOnly, setThisBaseOnly] = useState<boolean>(
-    () => Boolean(initialCachedTrade?.this_base_only)
+    () => Boolean(initialCachedTrade?.est.this_base_only)
   );
   const [diffDismissed, setDiffDismissed] = useState(false);
   const [tradeLoading, setTradeLoading] = useState(false);
-  const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(initialCachedTrade);
+  const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(
+    () => initialCachedTrade?.est ?? null
+  );
   const [tradeError, setTradeError] = useState<string | null>(null);
   const [tradeCooldown, setTradeCooldown] = useState(0);
   const [aiLoading, setAiLoading] = useState(false);
@@ -1386,8 +1721,8 @@ function ResultCard({
     !activeVerdict.from_ai && tradeResult && (promotedToSell || demotedByCheapTrade)
       ? promotedToSell
         ? isUiRu
-          ? `Живой Trade подтверждает ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): выше порога продажи (${minThreshold} ex).`
-          : `Live Trade confirms ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} ${tradeResult.total_matches === 1 ? "listing" : "listings"}), above your ${minThreshold} ex sell threshold.`
+          ? `Живой Trade подтверждает ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): не ниже порога продажи (${minThreshold} ex).`
+          : `Live Trade confirms ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} ${tradeResult.total_matches === 1 ? "listing" : "listings"}), meets your ${minThreshold} ex sell threshold.`
         : isUiRu
           ? `Живой Trade показывает ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): ниже порога продажи (${minThreshold} ex).`
           : `Live Trade shows ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} listings), below your ${minThreshold} ex sell threshold.`
@@ -1503,12 +1838,20 @@ function ResultCard({
   const handleCopyCard = () => {
     const lines: string[] = [item.name];
     if (item.base_type !== item.name) lines.push(item.base_type);
-    if (verdict.score_grade && verdict.local_score !== null) {
-      lines.push(`${actionLabel[verdict.action]} | Rank ${verdict.score_grade} (${verdict.local_score}/100)`);
-    } else if (market_price) {
-      lines.push(`${actionLabel[verdict.action]} | ${market_price.exalted_value.toFixed(1)} ex`);
+    const liveTradeSuffix =
+      tradeResult && tradeResult.sample_count > 0
+        ? ` | Trade ${fmtAdaptivePrice(tradeResult.median_exalted)}`
+        : market_price
+          ? ` | ${market_price.exalted_value.toFixed(1)} ex`
+          : "";
+    if (effectiveGrade && verdict.local_score !== null) {
+      lines.push(
+        `${effectiveLabel} | Rank ${effectiveGrade} (${verdict.local_score}/100)${liveTradeSuffix}`
+      );
+    } else if (liveTradeSuffix) {
+      lines.push(`${effectiveLabel}${liveTradeSuffix}`);
     } else {
-      lines.push(item.unidentified ? t.verdictIdentify : actionLabel[verdict.action]);
+      lines.push(effectiveLabel);
     }
     lines.push(
       activeVerdict.from_ai
@@ -1540,10 +1883,21 @@ function ResultCard({
     window.setTimeout(() => setCopied(false), 1400);
   };
 
-  const toggleMod = (modText: string) => {
-    setSelectedMods((prev) =>
-      prev.includes(modText) ? prev.filter((m) => m !== modText) : [...prev, modText]
-    );
+  const tradeFiltersDirty = Boolean(
+    tradeResult &&
+      lastSearchedMods &&
+      ([...selectedMods].sort().join("||") !== [...lastSearchedMods].sort().join("||"))
+  );
+
+  const toggleMod = (modText: string, groupKeys?: string[]) => {
+    const keys = groupKeys && groupKeys.length > 0 ? groupKeys : [modText];
+    setSelectedMods((prev) => {
+      const anyChecked = keys.some((k) => prev.includes(k));
+      if (anyChecked) {
+        return prev.filter((m) => !keys.includes(m));
+      }
+      return [...prev, modText];
+    });
   };
 
   const handleTradeSearch = async (
@@ -1560,7 +1914,8 @@ function ResultCard({
     setTradeError(null);
     try {
       const est = await api.searchTradeSimilar(item, modsToUse, statusToUse, baseOnlyToUse);
-      setSessionCache(tradeSessionCache, item.raw_text, est);
+      setSessionCache(tradeSessionCache, item.raw_text, { est, mods: [...modsToUse] });
+      setLastSearchedMods([...modsToUse]);
       setTradeResult(est);
     } catch (e) {
       setTradeError(String(e));
@@ -1922,9 +2277,56 @@ function ResultCard({
           <p className="text-[12.5px] leading-snug text-[#d4cec3]">{activeVerdict.summary}</p>
         )}
 
+        {/* Unidentified Unique Possible Candidates (0ms offline from poe2scout cache) */}
+        {item.unidentified &&
+          item.rarity === "unique" &&
+          possible_uniques &&
+          possible_uniques.length > 0 && (
+            <div className="space-y-1 rounded-[4px] border border-[#3d2d1d] bg-[#171310] px-2.5 py-2">
+              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[#d98a4a]">
+                <span>
+                  {isUiRu
+                    ? `Возможные уники (${item.base_type})`
+                    : `Possible uniques (${item.base_type})`}
+                </span>
+                <span className="font-normal text-[#8f887d]">poe2scout</span>
+              </div>
+              <div className="space-y-0.5">
+                {possible_uniques.map((cand, i) => {
+                  const isValuable = cand.exalted_value >= minThreshold;
+                  const priceLabel =
+                    cand.divine_value >= 1
+                      ? `~${cand.divine_value >= 10 ? cand.divine_value.toFixed(0) : cand.divine_value.toFixed(1)} div`
+                      : `~${fmtExNum(cand.exalted_value)} ex`;
+                  return (
+                    <div
+                      key={i}
+                      className="flex items-center justify-between gap-2 text-[12px]"
+                    >
+                      <span
+                        className={`truncate ${
+                          isValuable ? "font-medium text-[#f2b372]" : "text-[#a8a095]"
+                        }`}
+                      >
+                        {cand.name}
+                      </span>
+                      <span
+                        className={`shrink-0 font-mono text-[11.5px] tabular-nums ${
+                          isValuable ? "font-bold text-[#f0d084]" : "text-[#7a746a]"
+                        }`}
+                      >
+                        {priceLabel}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
         {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
         {modListFactors.length > 0 && (() => {
-          const visibleFactors = modListFactors.slice(0, 7);
+          const mergedRows = mergeDuplicateModFactors(modListFactors, itemModSet).slice(0, 7);
           const addedSet = new Set(!diffDismissed && craft_diff ? craft_diff.added_mods : []);
           const changedMap = new Map(
             !diffDismissed && craft_diff
@@ -1933,18 +2335,22 @@ function ResultCard({
           );
           const hasAnyCheckbox =
             !isWaystone &&
-            visibleFactors.some((f) => {
-              const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
+            mergedRows.some(({ factor: f, tradeKey }) => {
+              const inDps = isIncludedInWeaponDps(tradeKey, f.points, f.quality);
               return (
-                itemModSet.has(f.label) &&
+                itemModSet.has(tradeKey) &&
                 !(isTablet && f.affix_kind === "implicit") &&
                 !inDps &&
-                !isLocalWeaponFilterMod(f.label) &&
-                !isLocalArmourDefenceMod(f.label)
+                !isLocalWeaponFilterMod(tradeKey) &&
+                !isLocalArmourDefenceMod(tradeKey)
               );
             });
-          const hasAnyTier = visibleFactors.some(
-            (f) => f.tier !== null || f.affix_kind === "prefix" || f.affix_kind === "suffix" || f.affix_kind === "implicit"
+          const hasAnyTier = mergedRows.some(
+            ({ factor: f }) =>
+              f.tier !== null ||
+              f.affix_kind === "prefix" ||
+              f.affix_kind === "suffix" ||
+              f.affix_kind === "implicit"
           );
           return (
           <div className="space-y-1 border-t border-[#232026] pt-2">
@@ -1971,12 +2377,13 @@ function ResultCard({
                 </button>
               </div>
             )}
-            {visibleFactors.map((f, idx) => {
+            {mergedRows.map(({ factor: f, tradeKey, allKeys, parts }, idx) => {
               const st = ROLL_ROW[f.quality];
-              const inDps = isIncludedInWeaponDps(f.label, f.points, f.quality);
-              const displayLabel = itemModSet.has(f.label)
+              const inDps = isIncludedInWeaponDps(tradeKey, f.points, f.quality);
+              const rawDisplayLabel = itemModSet.has(tradeKey)
                 ? f.label
                 : formatSyntheticLabel(f.label, isUiRu);
+              const displayLabel = shortenPresenceLabel(rawDisplayLabel);
               const pts = inDps
                 ? isUiRu
                   ? "в DPS"
@@ -1987,23 +2394,40 @@ function ResultCard({
               const isFilterable =
                 !isWaystone &&
                 !(isTablet && f.affix_kind === "implicit") &&
-                itemModSet.has(f.label) &&
+                itemModSet.has(tradeKey) &&
                 !inDps &&
-                !isLocalWeaponFilterMod(f.label) &&
-                !isLocalArmourDefenceMod(f.label);
-              const checked = selectedMods.includes(f.label);
+                !isLocalWeaponFilterMod(tradeKey) &&
+                !isLocalArmourDefenceMod(tradeKey);
+              const checked = allKeys.some((k) => selectedMods.includes(k));
               const rollPct = f.roll_pct ?? null;
-              const isNewMod = addedSet.has(f.label);
-              const prevChangedText = changedMap.get(f.label);
+              const addedKeysInRow = allKeys.filter((k) => addedSet.has(k));
+              const isNewMod = addedKeysInRow.length > 0 && addedKeysInRow.length === allKeys.length;
+              const isHybridBoosted = addedKeysInRow.length > 0 && addedKeysInRow.length < allKeys.length;
+              const prevChangedText = allKeys.map((k) => changedMap.get(k)).find(Boolean);
+              const changedTooltip = prevChangedText
+                ? `${isUiRu ? "Было" : "Was"}: ${prevChangedText}`
+                : isHybridBoosted
+                  ? `${isUiRu ? "Добавлено" : "Added"}: ${addedKeysInRow.join(" + ")}`
+                  : undefined;
+              const mergedTooltip =
+                parts.length > 1
+                  ? parts
+                      .map((p) => {
+                        const tStr = p.tier !== null ? `T${p.tier} ` : "";
+                        const hStr = p.is_hybrid ? (isUiRu ? " (гиб.)" : " (hyb.)") : "";
+                        return `${tStr}${p.label}${hStr}`;
+                      })
+                      .join(" + ")
+                  : undefined;
 
               return (
                 <div
                   key={idx}
                   title={
-                    prevChangedText
-                      ? `${isUiRu ? "Было" : "Was"}: ${prevChangedText}`
-                      : f.label.length > 34
-                        ? f.label
+                    changedTooltip
+                      ? changedTooltip
+                      : displayLabel !== rawDisplayLabel || rawDisplayLabel.length > 34
+                        ? rawDisplayLabel
                         : undefined
                   }
                   className={`relative flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[12px] ${st.rowBg}`}
@@ -2019,7 +2443,7 @@ function ResultCard({
                         {isFilterable ? (
                           <TradeCheckbox
                             checked={checked}
-                            onChange={() => toggleMod(f.label)}
+                            onChange={() => toggleMod(tradeKey, allKeys)}
                             title={
                               isUiRu
                                 ? "Включить этот мод в фильтр PoE Trade"
@@ -2033,6 +2457,8 @@ function ResultCard({
                           <AffixTierBadge
                             tier={f.tier}
                             affixKind={f.affix_kind}
+                            mergedParts={parts.length > 1 ? parts : undefined}
+                            itemIlvl={item.item_level}
                             ru={isUiRu}
                             below={idx === 0}
                           />
@@ -2043,17 +2469,19 @@ function ResultCard({
                     )}
                     {isNewMod && (
                       <span
-                        className={`shrink-0 rounded px-1 py-[1px] font-mono text-[9px] font-bold uppercase leading-none ${
+                        className={`inline-flex shrink-0 items-center rounded-[3px] border px-1 py-[2px] font-mono text-[10px] font-bold uppercase leading-none ${
                           f.quality === "top" || f.quality === "good"
-                            ? "bg-[#1a3d29] text-[#78e8a3]"
-                            : "bg-[#2e2628] text-[#b89fa3]"
+                            ? "border-[#2c6644] bg-[#142b1e] text-[#78e8a3]"
+                            : f.quality === "weak"
+                              ? "border-[#5c3036] bg-[#261417] text-[#e3969b]"
+                              : "border-[#454152] bg-[#201e26] text-[#d4cec3]"
                         }`}
                       >
                         NEW
                       </span>
                     )}
-                    {prevChangedText && (
-                      <span className="shrink-0 rounded bg-[#1d2b3b] px-1 py-[1px] font-mono text-[9px] font-bold leading-none text-[#8bc2f5]">
+                    {(prevChangedText || isHybridBoosted) && (
+                      <span className="inline-flex shrink-0 items-center rounded-[3px] border border-[#2f4b6b] bg-[#152436] px-1 py-[2px] font-mono text-[10px] font-bold leading-none text-[#8bc2f5]">
                         ↻
                       </span>
                     )}
@@ -2083,6 +2511,7 @@ function ResultCard({
                         activeTier={f.tier}
                         itemIlvl={item.item_level}
                         isAvgBounds={f.is_avg_bounds}
+                        customTooltip={mergedTooltip}
                         tooltipBelow={idx === 0}
                         allowGold={f.quality !== "weak"}
                       />
@@ -2198,8 +2627,12 @@ function ResultCard({
                         fullRange: parts.map((p) => p.replace("-", "–")).join(" / "),
                       };
                     }
-                    const [lo, hi] = m.roll_range.split("-").map((s) => s.trim());
-                    return { lo, hi, fullRange: lo && hi ? `${lo}–${hi}` : undefined };
+                    const pairMatch = /^(-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)$/.exec(
+                      m.roll_range.trim()
+                    );
+                    const lo = pairMatch ? pairMatch[1] : undefined;
+                    const hi = pairMatch ? pairMatch[2] : undefined;
+                    return { lo, hi, fullRange: lo && hi ? `${lo}..${hi}` : undefined };
                   })();
 
                   return (
@@ -2272,11 +2705,12 @@ function ResultCard({
           </div>
         )}
         {tradeResult && (() => {
-          const reliable =
-            tradeResult.sample_count >= 3 &&
-            tradeResult.total_matches >= 10 &&
+          const fewListings = tradeResult.sample_count < 3 || tradeResult.total_matches < 10;
+          const wideSpread =
+            !fewListings &&
             tradeResult.min_exalted > 0 &&
-            tradeResult.max_exalted <= tradeResult.min_exalted * 4.0;
+            tradeResult.max_exalted > tradeResult.min_exalted * 4.0;
+          const reliable = !fewListings && !wideSpread && tradeResult.min_exalted > 0;
           const minPriceStr = fmtAdaptivePrice(tradeResult.min_exalted);
           const medPriceStr = fmtAdaptivePrice(tradeResult.median_exalted);
           const maxPriceStr = fmtAdaptivePrice(tradeResult.max_exalted);
@@ -2287,7 +2721,7 @@ function ResultCard({
             <div className="rounded-[4px] border border-[#3d3426] bg-[#171513] px-3 py-2 text-xs space-y-1">
               <div className="flex items-center justify-between gap-2">
                 {tradeResult.sample_count > 0 ? (
-                  <div className="group relative">
+                  <div className={`group relative ${tradeFiltersDirty ? "opacity-60" : ""}`}>
                     <span className="cursor-help font-bold text-[#f0d084] underline decoration-[#5a4e38] decoration-dotted underline-offset-2">
                       {reliable ? (
                         minPriceStr === medPriceStr ? (
@@ -2389,13 +2823,25 @@ function ResultCard({
                 ) : (
                   <span className="text-[#a7a095]">{t.tradeNoMatches}</span>
                 )}
-                <button
-                  onClick={() => void api.openUrl(tradeResult.trade_url)}
-                  className="flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[#e9c983] hover:underline"
-                >
-                  {t.tradeOpenSite}
-                  <ExternalLink className="h-3 w-3" />
-                </button>
+                <div className="flex shrink-0 items-center gap-2">
+                  {tradeFiltersDirty && (
+                    <button
+                      type="button"
+                      onClick={() => void handleTradeSearch()}
+                      disabled={tradeLoading || tradeCooldown > 0}
+                      className="rounded-[3px] border border-[#8c6e35] bg-[#2a2112] px-1.5 py-[1px] text-[10.5px] font-semibold text-[#f2d282] transition hover:bg-[#382b16] disabled:opacity-50"
+                    >
+                      {tradeLoading ? "..." : ru ? "Обновить" : "Re-search"}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => void api.openUrl(tradeResult.trade_url)}
+                    className="flex shrink-0 items-center gap-1 text-[11px] font-semibold text-[#e9c983] hover:underline"
+                  >
+                    {t.tradeOpenSite}
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8f887d]">
                 <span className="flex flex-wrap items-center gap-1.5">
@@ -2410,54 +2856,74 @@ function ResultCard({
                       ? ` · ${tradeResult.trimmed_outliers} ${t.tradeTrimmed}`
                       : ""}
                     {baseFilters.length > 0 ? ` · ${baseFilters.join(" · ")}` : ""}
-                    {tradeResult.sample_count > 0 && !reliable
+                    {tradeResult.sample_count > 0 && fewListings
                       ? ru
                         ? " · мало аналогов"
                         : " · few listings"
-                      : ""}
+                      : tradeResult.sample_count > 0 && wideSpread
+                        ? ru
+                          ? " · большой разброс"
+                          : " · wide spread"
+                        : ""}
                   </span>
                 </span>
                 <div className="flex items-center gap-1.5">
                   {item.rarity === "rare" && item.base_type && (
-                    <button
-                      type="button"
-                      onClick={handleToggleBaseOnly}
-                      disabled={tradeLoading || tradeCooldown > 0}
-                      className={`rounded-[3px] border px-1.5 py-[1px] text-[10px] font-medium transition disabled:opacity-50 ${
-                        thisBaseOnly
-                          ? "border-[#8c6e35] bg-[#261e11] text-[#f0cf82]"
-                          : "border-[#2f2c36] bg-[#16151c] text-[#9c958a] hover:border-[#4a4452] hover:text-[#dfd9ce]"
-                      }`}
+                    <TradePillTip
+                      tip={
+                        ru
+                          ? `Искать строго по базе «${item.base_type}», а не по всей категории`
+                          : `Filter strictly to ${item.base_type} instead of the whole category`
+                      }
                     >
-                      {ru ? "Только база" : "This base"}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleBaseOnly}
+                        disabled={tradeLoading || tradeCooldown > 0}
+                        className={`rounded-[3px] border px-1.5 py-[1px] text-[10px] font-medium transition disabled:opacity-50 ${
+                          thisBaseOnly
+                            ? "border-[#8c6e35] bg-[#261e11] text-[#f0cf82]"
+                            : "border-[#2f2c36] bg-[#16151c] text-[#9c958a] hover:border-[#4a4452] hover:text-[#dfd9ce]"
+                        }`}
+                      >
+                        {ru ? "Только база" : "This base"}
+                      </button>
+                    </TradePillTip>
                   )}
-                  <span className="inline-flex overflow-hidden rounded-[3px] border border-[#2f2c36] bg-[#141319] text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleTradeStatus("securable")}
-                      disabled={tradeLoading || tradeCooldown > 0}
-                      className={`px-1.5 py-[1px] font-medium transition disabled:opacity-50 ${
-                        tradeStatus === "securable"
-                          ? "bg-[#2a2214] text-[#f0cf82]"
-                          : "text-[#8f887d] hover:text-[#dfd9ce]"
-                      }`}
-                    >
-                      {ru ? "Выкуп" : "Instant"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleTradeStatus("available")}
-                      disabled={tradeLoading || tradeCooldown > 0}
-                      className={`border-l border-[#2f2c36] px-1.5 py-[1px] font-medium transition disabled:opacity-50 ${
-                        tradeStatus === "available"
-                          ? "bg-[#2a2214] text-[#f0cf82]"
-                          : "text-[#8f887d] hover:text-[#dfd9ce]"
-                      }`}
-                    >
-                      {ru ? "Все" : "All"}
-                    </button>
-                  </span>
+                  <TradePillTip
+                    tip={
+                      ru
+                        ? "Выкуп: только мгновенная покупка. Все: выкуп + обычные онлайн-лоты"
+                        : "Instant: instant buyout only. All: buyout + regular online listings"
+                    }
+                  >
+                    <span className="inline-flex overflow-hidden rounded-[3px] border border-[#2f2c36] bg-[#141319] text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTradeStatus("securable")}
+                        disabled={tradeLoading || tradeCooldown > 0}
+                        className={`px-1.5 py-[1px] font-medium transition disabled:opacity-50 ${
+                          tradeStatus === "securable"
+                            ? "bg-[#2a2214] text-[#f0cf82]"
+                            : "text-[#8f887d] hover:text-[#dfd9ce]"
+                        }`}
+                      >
+                        {ru ? "Выкуп" : "Instant"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTradeStatus("available")}
+                        disabled={tradeLoading || tradeCooldown > 0}
+                        className={`border-l border-[#2f2c36] px-1.5 py-[1px] font-medium transition disabled:opacity-50 ${
+                          tradeStatus === "available"
+                            ? "bg-[#2a2214] text-[#f0cf82]"
+                            : "text-[#8f887d] hover:text-[#dfd9ce]"
+                        }`}
+                      >
+                        {ru ? "Все" : "All"}
+                      </button>
+                    </span>
+                  </TradePillTip>
                   {tradeResult.sample_count === 0 && tradeStatus === "securable" && (
                     <button
                       type="button"
@@ -2497,9 +2963,11 @@ function ResultCard({
               />
             );
           }
-          const displayedCraft =
-            sanitizeCraftText(activeVerdict.craft_advice) ??
-            (activeVerdict.action !== "trash" ? sanitizeCraftText(verdict.craft_advice) : null);
+          // Only fall back to legacy CraftAdviceBlock when Cloud AI provided custom non-trash advice;
+          // when deterministic CraftPlan intentionally returned empty on Rare/Magic gear, don't leak old NEXT STEPS.
+          const displayedCraft = activeVerdict.from_ai
+            ? sanitizeCraftText(activeVerdict.craft_advice)
+            : null;
           return displayedCraft ? (
             <CraftAdviceBlock advice={displayedCraft} lang={isUiRu ? "ru" : "en"} />
           ) : null;
@@ -2509,18 +2977,27 @@ function ResultCard({
       {/* Footer */}
       <div className="flex shrink-0 items-center justify-between border-t border-[#232026] bg-[#0c0c10] px-3.5 py-2 text-[11px] text-[#7a746a]">
         <div className="flex items-center gap-1.5">
+          {!(item.rarity === "currency" && market_price !== null) && (
           <div className="group relative">
             <button
               onClick={() => void handleTradeSearch()}
               disabled={tradeLoading || tradeCooldown > 0}
-              className="flex items-center gap-1 rounded-[3px] border border-[#4a3f2d] bg-[#1c1813] px-2 py-0.5 text-[11px] font-semibold text-[#e9c983] transition hover:bg-[#29231a] disabled:cursor-not-allowed disabled:opacity-50"
+              className={`flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                tradeFiltersDirty
+                  ? "border-[#c99b42] bg-[#2e2310] text-[#fae09e] shadow-[0_0_8px_rgba(212,176,106,0.28)] hover:bg-[#3b2d15]"
+                  : "border-[#4a3f2d] bg-[#1c1813] text-[#e9c983] hover:bg-[#29231a]"
+              }`}
             >
               <Search className="h-3 w-3" />
               {tradeLoading
                 ? t.tradeSearching
                 : tradeCooldown > 0
                   ? `${t.tradeSearchBtn} (${tradeCooldown}s)`
-                  : t.tradeSearchBtn}
+                  : tradeFiltersDirty
+                    ? isUiRu
+                      ? "Обновить Trade"
+                      : "Re-search"
+                    : t.tradeSearchBtn}
             </button>
             {tradeCooldown > 0 && (
               <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[260px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
@@ -2530,6 +3007,7 @@ function ResultCard({
               </div>
             )}
           </div>
+          )}
           {canAskAi && (
             <div className="group relative">
               <button
@@ -2769,7 +3247,7 @@ function RollFloatBar({
         className={`w-[24px] shrink-0 whitespace-nowrap text-left font-mono text-[10px] tabular-nums leading-none ${
           overroll
             ? "font-bold text-[#f2cc6c]"
-            : clamped >= 100
+            : clamped >= 100 && allowGold
               ? "font-bold text-[#7aeaff]"
               : "text-[#b5afa5]"
         }`}

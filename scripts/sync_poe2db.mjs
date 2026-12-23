@@ -242,6 +242,20 @@ async function main() {
 
   // Per-slot stats: slot -> Map<statId, { min, max, t1Ilvl, levels: Set, side }>
   const slotStats = {};
+  // Per-exact-page crafting weight pools (for accurate 1-step Exalt/Omen probabilities):
+  // poolFamilies: unique ModFamily names, pools: { slugLower: [[famIdx, side("P"|"S"), [[ilvl, weight, hi], ...]], ...] }
+  const poolFamilyToIdx = new Map();
+  const poolFamilies = [];
+  const poolsObj = {};
+  const getPoolFamilyIdx = (fam) => {
+    let idx = poolFamilyToIdx.get(fam);
+    if (idx === undefined) {
+      idx = poolFamilies.length;
+      poolFamilyToIdx.set(fam, idx);
+      poolFamilies.push(fam);
+    }
+    return idx;
+  };
 
   function getOrCreateStatId(canonicalKey, family, isHybrid, usTemplate) {
     let id = keyToId.get(canonicalKey);
@@ -260,7 +274,9 @@ async function main() {
     for (const slug of slugs) {
       const usMods = cache.get(`us:${slug}`) || [];
       const ruMods = cache.get(`ru:${slug}`) || [];
-      const ruByIndex = new Map();
+      const slugKey = slug.toLowerCase();
+      // Collect per-slug weight pool grouped by (family, side) so Armour/Evasion/ES bases stay strictly separate
+      const slugPoolMap = new Map();
       // Align RU mods by `(ModGenerationTypeID, Level, ModFamilyList.join(','), localIdx)`
       const buildOrderKey = (m) =>
         `${m.ModGenerationTypeID}|${m.Level}|${(m.ModFamilyList || []).join(",")}`;
@@ -285,6 +301,19 @@ async function main() {
         const usLines = splitModLines(m.str);
         const ruLines = ruMatch ? splitModLines(ruMatch.str) : [];
         const isHybrid = usLines.length > 1;
+        const dropWeight = Number(m.DropChance) || 0;
+        if (dropWeight > 0 && usLines.length > 0) {
+          const firstBounds = extractLineBounds(usLines[0]);
+          const hiVal = firstBounds ? roundClean(firstBounds.hi) : 0;
+          const famIdx = getPoolFamilyIdx(family);
+          const pk = `${famIdx}:${side}`;
+          let arr = slugPoolMap.get(pk);
+          if (!arr) {
+            arr = { famIdx, side, tiers: [] };
+            slugPoolMap.set(pk, arr);
+          }
+          arr.tiers.push([level, dropWeight, hiVal]);
+        }
 
         for (let li = 0; li < usLines.length; li++) {
           const usLine = usLines[li];
@@ -340,6 +369,15 @@ async function main() {
             }
           }
         }
+      }
+      if (slugPoolMap.size > 0 && !poolsObj[slugKey]) {
+        const entries = [];
+        for (const p of slugPoolMap.values()) {
+          p.tiers.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+          entries.push([p.famIdx, p.side, p.tiers]);
+        }
+        entries.sort((a, b) => a[0] - b[0]);
+        poolsObj[slugKey] = entries;
       }
     }
   }
@@ -407,6 +445,8 @@ async function main() {
     families: familiesArr,
     templates: templatesObj,
     slots: slotsObj,
+    pool_families: poolFamilies,
+    pools: poolsObj,
   };
 
   fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });
@@ -418,7 +458,8 @@ async function main() {
       `  Size: ${kb} KB\n` +
       `  Unique stats: ${idToMeta.length}\n` +
       `  Templates (EN+RU): ${templateToId.size}\n` +
-      `  Slots: ${Object.keys(slotsObj).length}, total slot-mod entries: ${totalSlotEntries}`
+      `  Slots: ${Object.keys(slotsObj).length}, total slot-mod entries: ${totalSlotEntries}\n` +
+      `  Weight pools: ${Object.keys(poolsObj).length}, pool families: ${poolFamilies.length}`
   );
 }
 

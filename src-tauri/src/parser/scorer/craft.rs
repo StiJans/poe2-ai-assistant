@@ -11,6 +11,10 @@ pub struct CraftStep {
     pub icon_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_ex: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hit_approx: bool,
     pub tag: String,
     pub text: String,
     pub tooltip: String,
@@ -222,10 +226,56 @@ pub fn compute_craft_diff(
         .iter()
         .filter(|f| f.points >= 10 || matches!(f.quality, RollQuality::Top | RollQuality::Good))
         .count();
+    let is_useful_stat_family = |label: &str| -> bool {
+        let low = label.to_lowercase();
+        [
+            "maximum life",
+            "максимуму здоровья",
+            "maximum mana",
+            "максимуму маны",
+            "resistance",
+            "сопротивлению",
+            "movement speed",
+            "скорости передвижения",
+            "attack speed",
+            "скорости атаки",
+            "cast speed",
+            "скорости сотворения",
+            "evasion",
+            "уклонения",
+            "armour",
+            "брони",
+            "energy shield",
+            "энергетического щита",
+            "to spirit",
+            "к духу",
+            "critical",
+            "критическ",
+            "spell damage",
+            "урона от чар",
+            "physical damage",
+            "физического урона",
+            "damage to attacks",
+            "урона к атакам",
+            "damage with bow",
+            "урона умениями лука",
+            "level of all",
+            "уровню всех",
+            "rarity of items",
+            "редкости найденных",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw))
+    };
     let added_useful_low_roll = added_factors.iter().find(|f| {
-        f.points >= 4
-            && f.quality == RollQuality::Mid
-            && (f.roll_pct.is_some_and(|p| p <= 25) || f.tier.is_some_and(|t| t >= 4))
+        !matches!(f.quality, RollQuality::Top | RollQuality::Good)
+            && ((f.points >= 4
+                && f.quality == RollQuality::Mid
+                && (f.roll_pct.is_some_and(|p| p <= 25) || f.tier.is_some_and(|t| t >= 4)))
+                || (is_useful_stat_family(&f.label)
+                    && (f.tier.is_some_and(|t| t >= 4)
+                        || f.roll_pct.is_some_and(|p| p <= 35)
+                        || f.is_hybrid)))
     });
     let added_dead_count = added_factors
         .iter()
@@ -284,12 +334,12 @@ pub fn compute_craft_diff(
         };
         let ru = if score_delta < 0 {
             format!(
-                "Оценка {} -> {} ({:+}) · Мимо: бесполезный мод",
+                "Оценка {} -> {} ({:+}) · Мимо: слабый/мёртвый мод",
                 prev.score, score_val, score_delta
             )
         } else {
             format!(
-                "Оценка {} -> {} (0) · Мимо: бесполезный мод",
+                "Оценка {} -> {} (0) · Мимо: слабый/мёртвый мод",
                 prev.score, score_val
             )
         };
@@ -359,6 +409,8 @@ pub fn build_craft_plan(
             currency_name: if ru { label_ru } else { label_en }.to_string(),
             icon_url,
             price_ex,
+            hit_pct: None,
+            hit_approx: false,
             tag: tag.to_string(),
             text: if ru { text_ru } else { text_en },
             tooltip: if ru { tip_ru } else { tip_en }.to_string(),
@@ -493,6 +545,45 @@ pub fn build_craft_plan(
         })
     };
 
+    let attach_odds = |step: &mut CraftStep, odds: Option<crate::parser::poe2db::RollOdds>| {
+        if let Some(o) = odds {
+            if o.hit_pct >= 1.0 {
+                step.hit_pct = Some(o.hit_pct);
+                step.hit_approx = o.approx;
+            }
+        }
+    };
+
+    let fmt_odds_tip = |odds: Option<crate::parser::poe2db::RollOdds>,
+                        orb_price: Option<f64>|
+     -> (String, String) {
+        let Some(o) = odds else {
+            return (String::new(), String::new());
+        };
+        if o.hit_pct < 0.5 {
+            return (String::new(), String::new());
+        }
+        let approx_en = if o.approx { "approx " } else { "" };
+        let approx_ru = if o.approx { "прим. " } else { "" };
+        if let Some(p) = orb_price.filter(|&v| v > 0.0) {
+            let avg_cost = p / (o.hit_pct / 100.0);
+            let cost_str = if avg_cost >= 10.0 {
+                format!("~{:.0} ex", avg_cost)
+            } else {
+                format!("~{:.1} ex", avg_cost)
+            };
+            (
+                format!(" Hit chance: {approx_en}{:.1}% ({cost_str} avg).", o.hit_pct),
+                format!(" Шанс прока: {approx_ru}{:.1}% (в среднем {cost_str}).", o.hit_pct),
+            )
+        } else {
+            (
+                format!(" Hit chance: {approx_en}{:.1}%.", o.hit_pct),
+                format!(" Шанс прока: {approx_ru}{:.1}%.", o.hit_pct),
+            )
+        }
+    };
+
     let strong_explicit = breakdown
         .iter()
         .filter(|f| {
@@ -505,29 +596,48 @@ pub fn build_craft_plan(
     // but strong T1/T2 rolls AND an open Prefix where 1 cheap Exalt can hit 25-35% MS.
     let boots_no_ms = slot.is_boots && !has_mod(&["movement speed", "скорости передвижения"]);
     if boots_no_ms && open_p >= 1 && ilvl >= 65 && score >= 28 && strong_explicit >= 2 {
-        primary.push(mk_step(
+        let ms_targets: &[(&str, f64)] = &[("MovementVelocity", 25.0)];
+        let ex_odds = crate::parser::poe2db::compute_step_odds(item, true, ms_targets, 0, false);
+        let ex_price = price_lookup("Exalted Orb").or(Some(1.0));
+        let (ex_tip_en, ex_tip_ru) = fmt_odds_tip(ex_odds, ex_price);
+        let mut ex_step = mk_step(
             "exalt",
             "Exalted Orb",
             "Exalt",
             "Сфера возвышения",
             "P",
-            "1-Exalt gamble for 25-35% Movement Speed (vendor if miss)".to_string(),
-            "Рискнуть 1 Экзальтом ради 25-35% скорости бега (при промахе торговцу)".to_string(),
-            "Strong boots missing Movement Speed with an open Prefix: 1 Exalt can turn them into a valuable endgame pair.",
-            "Сильные сапоги без скорости бега со свободным префиксом: 1 дешёвый Экзальт может превратить их в дорогую вещь.",
-        ));
+            "1-Exalt gamble for 25-35% Movement Speed".to_string(),
+            "Рискнуть 1 Экзальтом ради 25-35% скорости бега".to_string(),
+            &format!(
+                "Strong boots missing Movement Speed with an open Prefix: 1 Exalt can turn them into an endgame pair.{ex_tip_en}"
+            ),
+            &format!(
+                "Сильные сапоги без скорости бега со свободным префиксом: 1 дешёвый Экзальт может превратить их в дорогую вещь.{ex_tip_ru}"
+            ),
+        );
+        attach_odds(&mut ex_step, ex_odds);
+        primary.push(ex_step);
         if open_s > 0 && ilvl >= 78 {
-            advanced.push(mk_step(
+            let sin_odds = crate::parser::poe2db::compute_step_odds(item, true, ms_targets, 0, true);
+            let sin_price = price_lookup("Omen of Sinistral Exaltation");
+            let (sin_tip_en, sin_tip_ru) = fmt_odds_tip(sin_odds, sin_price);
+            let mut sin_step = mk_step(
                 "sinistral_exalt",
                 "Omen of Sinistral Exaltation",
                 "Sinistral Exaltation",
                 "Предзнам. левого возв.",
                 "P",
-                "Guarantees the Exalt lands in the open Prefix (only if cheap)".to_string(),
-                "Гарантирует попадание в префикс (имеет смысл, только если омен дешёвый)".to_string(),
-                "Forces your next Exalt into the open Prefix slot instead of the open Suffix. Usually a plain 1-ex Exalt is better ROI unless the boots have multiple T1 mods.",
-                "Заставляет следующий Экзальт лечь именно в префикс вместо суффикса. Обычно обычный Экзальт за 1 ex выгоднее, если нет 2+ T1 модов.",
-            ));
+                "Force Prefix for 25-35% MS (only if cheap)".to_string(),
+                "Строго в префикс на 25-35% MS (если омен дешёвый)".to_string(),
+                &format!(
+                    "Forces your next Exalt into the open Prefix slot instead of the open Suffix.{sin_tip_en}"
+                ),
+                &format!(
+                    "Заставляет следующий Экзальт лечь именно в префикс вместо суффикса.{sin_tip_ru}"
+                ),
+            );
+            attach_odds(&mut sin_step, sin_odds);
+            advanced.push(sin_step);
         }
         return Some(CraftPlan { primary, advanced });
     }
@@ -568,10 +678,10 @@ pub fn build_craft_plan(
                     ));
                 }
             }
-        } else if slot.is_armour_slot && score >= 58 {
-            let has_def = item.defences.armour.unwrap_or(0) >= 250
-                || item.defences.evasion.unwrap_or(0) >= 250
-                || item.defences.energy_shield.unwrap_or(0) >= 150;
+        } else if slot.is_armour_slot && score >= 55 {
+            let has_def = item.defences.armour.unwrap_or(0) >= 200
+                || item.defences.evasion.unwrap_or(0) >= 200
+                || item.defences.energy_shield.unwrap_or(0) >= 120;
             if has_def {
                 primary.push(mk_step(
                     "scrap",
@@ -590,20 +700,101 @@ pub fn build_craft_plan(
 
     // 4. Open Prefix / Suffix targets with Exalted Orb + Omens / Greater-Perfect tiers
     if worth_crafting {
-        let p_targets = if slot.is_attack_weapon {
-            ("Flat / % Damage", "Плоский / % урон")
+        let has_life_mod = has_mod(&["to maximum life", "к максимуму здоровья"]);
+        let has_ms_mod = has_mod(&["movement speed", "скорости передвижения"]);
+        let has_spirit_mod = has_mod(&["to spirit", "к духу"]);
+        let (def_en, def_ru) = match (
+            item.defences.armour.unwrap_or(0) > 0,
+            item.defences.evasion.unwrap_or(0) > 0,
+            item.defences.energy_shield.unwrap_or(0) > 0,
+        ) {
+            (true, true, _) => ("Armour / Evasion", "Броня / Уклонение"),
+            (true, false, true) => ("Armour / ES", "Броня / ЭЩ"),
+            (false, true, true) => ("Evasion / ES", "Уклонение / ЭЩ"),
+            (true, false, false) => ("Armour", "Броня"),
+            (false, true, false) => ("Evasion", "Уклонение"),
+            (false, false, true) => ("Energy Shield", "Энергощит"),
+            _ => ("Defences / ES", "Защита / ЭЩ"),
+        };
+
+        let p_targets: (String, String) = if slot.is_attack_weapon {
+            ("Flat / % Damage".to_string(), "Плоский / % урон".to_string())
         } else if slot.is_caster {
-            ("% Spell Dmg · Extra Dmg · Spirit", "% Урон чар · Доп. урон · Дух")
+            (
+                "Spell Dmg · Extra Dmg · Spirit".to_string(),
+                "Урон чар · Доп. урон · Дух".to_string(),
+            )
         } else if slot.is_quiver {
-            ("% Bow Dmg · Flat Dmg · Life", "% Урон лука · Плоский урон · ХП")
+            (
+                "Bow Dmg · Flat Dmg · Life".to_string(),
+                "Урон лука · Плоский урон · ХП".to_string(),
+            )
         } else if slot.is_amulet {
-            ("Spirit · Max Life · ES", "Дух · ХП · ЭЩ")
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_spirit_mod {
+                en.push("Spirit");
+                rv.push("Дух");
+            }
+            if !has_life_mod {
+                en.push("Max Life");
+                rv.push("Макс. ХП");
+            }
+            en.push("Energy Shield");
+            rv.push("Энергощит");
+            (en.join(" · "), rv.join(" · "))
         } else if slot.is_ring {
-            ("Max Life · Mana · Flat Dmg", "ХП · Мана · Плоский урон")
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_life_mod {
+                en.push("Max Life");
+                rv.push("Макс. ХП");
+            }
+            en.push("Flat Dmg");
+            rv.push("Плоский урон");
+            en.push("Mana");
+            rv.push("Мана");
+            (en.join(" · "), rv.join(" · "))
         } else if slot.is_boots {
-            ("Movement Speed · Life · Defences", "Скорость бега · ХП · Защита")
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_ms_mod {
+                en.push("Movement Speed");
+                rv.push("Скорость бега");
+            }
+            if !has_life_mod {
+                en.push("Max Life");
+                rv.push("Макс. ХП");
+            }
+            en.push(def_en);
+            rv.push(def_ru);
+            (en.join(" · "), rv.join(" · "))
+        } else if slot.is_gloves {
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_life_mod {
+                en.push("Max Life");
+                rv.push("Макс. ХП");
+            }
+            en.push("Flat Attack Dmg");
+            rv.push("Плоский урон атак");
+            en.push(def_en);
+            rv.push(def_ru);
+            (en.join(" · "), rv.join(" · "))
         } else {
-            ("Max Life · % Defences / ES", "Макс. ХП · % Защиты / ЭЩ")
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_life_mod {
+                en.push("Max Life");
+                rv.push("Макс. ХП");
+            }
+            en.push(def_en);
+            rv.push(def_ru);
+            if slot.is_body && !has_spirit_mod {
+                en.push("Spirit");
+                rv.push("Дух");
+            }
+            (en.join(" · "), rv.join(" · "))
         };
 
         let s_targets = if slot.is_attack_weapon {
@@ -620,21 +811,150 @@ pub fn build_craft_plan(
             ("Ele / Chaos Res · Rarity (IIR)", "Резисты · Хаос-рез · Редкость")
         };
 
+        let p_odds_targets: &[(&str, f64)] = if slot.is_attack_weapon {
+            &[
+                ("LocalPhysicalDamagePercent", 100.0),
+                ("LocalIncreasedPhysicalDamagePercentAndAccuracyRating", 45.0),
+                ("PhysicalDamage", 20.0),
+                ("FireDamage", 45.0),
+                ("ColdDamage", 40.0),
+                ("LightningDamage", 45.0),
+                ("IncreasedWeaponElementalDamagePercent", 50.0),
+            ]
+        } else if slot.is_caster {
+            &[
+                ("WeaponCasterDamagePrefix", 30.0),
+                ("SpellDamageAndMana", 15.0),
+                ("IncreaseSocketedGemLevel", 2.0),
+                ("BaseSpirit", 35.0),
+                ("IncreasedMana", 90.0),
+            ]
+        } else if slot.is_quiver {
+            &[
+                ("IncreasedBowDamage", 25.0),
+                ("PhysicalDamage", 10.0),
+                ("FireDamage", 15.0),
+                ("ColdDamage", 15.0),
+                ("LightningDamage", 15.0),
+                ("IncreasedLife", 80.0),
+            ]
+        } else if slot.is_amulet {
+            &[
+                ("BaseSpirit", 35.0),
+                ("IncreasedLife", 90.0),
+                ("DefencesPercent", 30.0),
+                ("BaseLocalDefences", 40.0),
+            ]
+        } else if slot.is_ring {
+            &[
+                ("IncreasedLife", 90.0),
+                ("IncreasedMana", 90.0),
+                ("PhysicalDamage", 10.0),
+                ("FireDamage", 15.0),
+                ("ColdDamage", 15.0),
+                ("LightningDamage", 15.0),
+            ]
+        } else if slot.is_boots {
+            &[
+                ("MovementVelocity", 25.0),
+                ("IncreasedLife", 90.0),
+                ("DefencesPercent", 50.0),
+                ("BaseLocalDefences", 60.0),
+            ]
+        } else if slot.is_gloves {
+            &[
+                ("IncreasedLife", 80.0),
+                ("PhysicalDamage", 10.0),
+                ("FireDamage", 14.0),
+                ("ColdDamage", 14.0),
+                ("LightningDamage", 14.0),
+                ("DefencesPercent", 50.0),
+                ("BaseLocalDefences", 50.0),
+            ]
+        } else {
+            &[
+                ("IncreasedLife", 90.0),
+                ("DefencesPercent", 50.0),
+                ("BaseLocalDefences", 50.0),
+                ("BaseSpirit", 40.0),
+            ]
+        };
+
+        let s_odds_targets: &[(&str, f64)] = if slot.is_attack_weapon {
+            &[
+                ("IncreasedAttackSpeed", 12.0),
+                ("CriticalStrikeChanceIncrease", 25.0),
+                ("CriticalStrikeMultiplier", 18.0),
+                ("IncreaseSocketedGemLevel", 2.0),
+                ("AdditionalArrows", 1.0),
+            ]
+        } else if slot.is_caster {
+            &[
+                ("IncreaseSocketedGemLevel", 2.0),
+                ("IncreasedCastSpeed", 16.0),
+                ("SpellCriticalStrikeChanceIncrease", 35.0),
+                ("CriticalStrikeMultiplier", 20.0),
+            ]
+        } else if slot.is_quiver {
+            &[
+                ("IncreaseSocketedGemLevel", 2.0),
+                ("IncreasedAttackSpeed", 10.0),
+                ("CriticalStrikeChanceIncrease", 25.0),
+                ("CriticalStrikeMultiplier", 20.0),
+            ]
+        } else if slot.is_gloves {
+            &[
+                ("IncreasedAttackSpeed", 10.0),
+                ("FireResistance", 26.0),
+                ("ColdResistance", 26.0),
+                ("LightningResistance", 26.0),
+                ("ChaosResistance", 14.0),
+                ("CriticalStrikeMultiplier", 18.0),
+            ]
+        } else if slot.is_amulet {
+            &[
+                ("IncreaseSocketedGemLevel", 2.0),
+                ("AllResistances", 10.0),
+                ("FireResistance", 26.0),
+                ("ColdResistance", 26.0),
+                ("LightningResistance", 26.0),
+                ("ChaosResistance", 14.0),
+                ("CriticalStrikeChanceIncrease", 25.0),
+                ("CriticalStrikeMultiplier", 20.0),
+            ]
+        } else {
+            &[
+                ("FireResistance", 26.0),
+                ("ColdResistance", 26.0),
+                ("LightningResistance", 26.0),
+                ("ChaosResistance", 14.0),
+                ("AllResistances", 10.0),
+                ("ItemFoundRarityIncrease", 15.0),
+            ]
+        };
+
+        let ex_price = price_lookup("Exalted Orb").or(Some(1.0));
         if open_p > 0 {
-            primary.push(mk_step(
+            let odds = crate::parser::poe2db::compute_step_odds(item, true, p_odds_targets, 0, false);
+            let (tip_en, tip_ru) = fmt_odds_tip(odds, ex_price);
+            let mut step = mk_step(
                 "exalt",
                 "Exalted Orb",
                 "Exalt",
                 "Сфера возвышения",
                 "P",
-                p_targets.0.to_string(),
-                p_targets.1.to_string(),
-                "Adds 1 random modifier into an open Prefix/Suffix slot.",
-                "Добавляет 1 случайный мод в свободный слот префикса/суффикса.",
-            ));
+                p_targets.0.clone(),
+                p_targets.1.clone(),
+                &format!("Adds 1 random modifier into an open affix slot.{tip_en}"),
+                &format!("Добавляет 1 случайный мод в свободный слот.{tip_ru}"),
+            );
+            attach_odds(&mut step, odds);
+            primary.push(step);
         }
         if open_s > 0 {
-            primary.push(mk_step(
+            let odds = crate::parser::poe2db::compute_step_odds(item, false, s_odds_targets, 0, false);
+            let (tip_en, tip_ru) = fmt_odds_tip(odds, ex_price);
+            let mut step = mk_step(
                 "exalt",
                 "Exalted Orb",
                 "Exalt",
@@ -642,69 +962,91 @@ pub fn build_craft_plan(
                 "S",
                 s_targets.0.to_string(),
                 s_targets.1.to_string(),
-                "Adds 1 random modifier into an open Suffix slot.",
-                "Добавляет 1 случайный мод в свободный слот суффикса.",
-            ));
+                &format!("Adds 1 random modifier into an open affix slot.{tip_en}"),
+                &format!("Добавляет 1 случайный мод в свободный слот.{tip_ru}"),
+            );
+            attach_odds(&mut step, odds);
+            primary.push(step);
         }
 
         // Advanced craft options (only for genuinely strong endgame bases: score >= 65 && ilvl >= 78)
         if score >= 65 && ilvl >= 78 {
-            advanced.push(mk_step(
+            let prefer_prefix = open_p > 0;
+            let main_targets = if prefer_prefix { p_odds_targets } else { s_odds_targets };
+            let ge_odds = crate::parser::poe2db::compute_step_odds(item, prefer_prefix, main_targets, 55, false);
+            let (ge_tip_en, ge_tip_ru) = fmt_odds_tip(ge_odds, price_lookup("Greater Exalted Orb"));
+            let mut ge_step = mk_step(
                 "greater_exalt",
                 "Greater Exalted Orb",
                 "Greater Exalt",
                 "Великая сфера возв.",
                 "O",
-                "Higher floor: filters out low-tier junk rolls".to_string(),
-                "Выше пол тиров: отсекает слабые низкие моды".to_string(),
-                "Works like an Exalted Orb but guarantees minimum mod level 55+, avoiding T7-T10 bricks.",
-                "Работает как Экзальт, но гарантирует мин. уровень мода 55+, отсекая мусорные T7-T10.",
-            ));
+                "Higher floor (ilvl 55+): filters out low-tier junk".to_string(),
+                "Выше пол тиров (55+): отсекает слабые моды".to_string(),
+                &format!("Works like an Exalted Orb but guarantees minimum mod level 55+, avoiding T7-T10 bricks.{ge_tip_en}"),
+                &format!("Работает как Экзальт, но гарантирует мин. уровень мода 55+, отсекая мусорные T7-T10.{ge_tip_ru}"),
+            );
+            attach_odds(&mut ge_step, ge_odds);
+            advanced.push(ge_step);
 
             if score >= 80 && ilvl >= 81 {
-                advanced.push(mk_step(
+                let pe_odds = crate::parser::poe2db::compute_step_odds(item, prefer_prefix, main_targets, 70, false);
+                let (pe_tip_en, pe_tip_ru) = fmt_odds_tip(pe_odds, price_lookup("Perfect Exalted Orb"));
+                let mut pe_step = mk_step(
                     "perfect_exalt",
                     "Perfect Exalted Orb",
                     "Perfect Exalt",
                     "Безупречная сфера возв.",
                     "O",
-                    "Endgame slam: minimum mod level 70+".to_string(),
-                    "Топ-слэм: гарантирует мин. уровень мода 70+".to_string(),
-                    "Premium Exalted Orb guaranteeing high-tier endgame rolls (worth it only on Grade S / multi-div bases).",
-                    "Элитный Экзальт с гарантией высоких тиров (окупается только на S-базах дороже пары дивайнов).",
-                ));
+                    "Endgame slam: min mod level 70+".to_string(),
+                    "Топ-слэм: мин. уровень мода 70+".to_string(),
+                    &format!("Premium Exalted Orb guaranteeing high-tier endgame rolls (worth it only on Rank S / multi-div bases).{pe_tip_en}"),
+                    &format!("Элитный Экзальт с гарантией высоких тиров (окупается только на S-базах дороже пары дивайнов).{pe_tip_ru}"),
+                );
+                attach_odds(&mut pe_step, pe_odds);
+                advanced.push(pe_step);
             }
 
             if open_p > 0 && open_s > 0 {
-                advanced.push(mk_step(
+                let sin_odds = crate::parser::poe2db::compute_step_odds(item, true, p_odds_targets, 0, true);
+                let (sin_tip_en, sin_tip_ru) = fmt_odds_tip(sin_odds, price_lookup("Omen of Sinistral Exaltation"));
+                let mut sin_step = mk_step(
                     "sinistral_exalt",
                     "Omen of Sinistral Exaltation",
                     "Sinistral Exaltation",
                     "Предзнам. левого возв.",
                     "P",
-                    "Force next Exalt to add a Prefix only".to_string(),
-                    "Следующий Экзальт добавит строго Префикс".to_string(),
-                    "Keep active in inventory: forces your next Exalted Orb to roll a Prefix (Damage / Life / ES / MS).",
-                    "Активируйте ПКМ в инвентаре: следующий Экзальт гарантированно добавит Префикс (урон / ХП / ЭЩ / MS).",
-                ));
-                advanced.push(mk_step(
+                    "Force next Exalt into Prefix only".to_string(),
+                    "Следующий Экзальт строго в Префикс".to_string(),
+                    &format!("Keep active in inventory: forces your next Exalted Orb to roll a Prefix (Damage / Life / ES / MS).{sin_tip_en}"),
+                    &format!("Активируйте ПКМ в инвентаре: следующий Экзальт гарантированно добавит Префикс.{sin_tip_ru}"),
+                );
+                attach_odds(&mut sin_step, sin_odds);
+                advanced.push(sin_step);
+
+                let dex_odds = crate::parser::poe2db::compute_step_odds(item, false, s_odds_targets, 0, true);
+                let (dex_tip_en, dex_tip_ru) = fmt_odds_tip(dex_odds, price_lookup("Omen of Dextral Exaltation"));
+                let mut dex_step = mk_step(
                     "dextral_exalt",
                     "Omen of Dextral Exaltation",
                     "Dextral Exaltation",
                     "Предзнам. правого возв.",
                     "S",
-                    "Force next Exalt to add a Suffix only".to_string(),
-                    "Следующий Экзальт добавит строго Суффикс".to_string(),
-                    "Keep active in inventory: forces your next Exalted Orb to roll a Suffix (Resists / Speed / Crit / +Skills).",
-                    "Активируйте ПКМ в инвентаре: следующий Экзальт гарантированно добавит Суффикс (резисты / скорость / крит).",
-                ));
+                    "Force next Exalt into Suffix only".to_string(),
+                    "Следующий Экзальт строго в Суффикс".to_string(),
+                    &format!("Keep active in inventory: forces your next Exalted Orb to roll a Suffix (Resists / Speed / Crit / +Skills).{dex_tip_en}"),
+                    &format!("Активируйте ПКМ в инвентаре: следующий Экзальт гарантированно добавит Суффикс.{dex_tip_ru}"),
+                );
+                attach_odds(&mut dex_step, dex_odds);
+                advanced.push(dex_step);
             }
         }
     }
 
-    // 5. Omen of Whittling exact lowest-ilvl target detector (Grade A/S endgame items with 1 obvious weak mod)
+    // 5. Omen of Whittling exact lowest-ilvl target detector (safe: never recommends if a good/top mod shares the lowest ilvl)
     if score >= 68 && ilvl >= 78 {
-        let mut lowest: Option<(u32, &ScoreFactor)> = None;
+        let mut min_lv: Option<u32> = None;
+        let mut lowest_factors: Vec<&ScoreFactor> = Vec::new();
         for f in breakdown {
             if f.affix_kind.as_deref() == Some("implicit")
                 || f.affix_kind.as_deref() == Some("fractured")
@@ -716,14 +1058,28 @@ pub fn build_craft_plan(
             let Some(band) = f.tier_bands.iter().find(|b| b.tier == tier_num) else {
                 continue;
             };
-            if lowest.is_none_or(|(min_lv, _)| band.ilvl < min_lv) {
-                lowest = Some((band.ilvl, f));
+            match min_lv {
+                None => {
+                    min_lv = Some(band.ilvl);
+                    lowest_factors.push(f);
+                }
+                Some(cur_min) if band.ilvl < cur_min => {
+                    min_lv = Some(band.ilvl);
+                    lowest_factors.clear();
+                    lowest_factors.push(f);
+                }
+                Some(cur_min) if band.ilvl == cur_min => {
+                    lowest_factors.push(f);
+                }
+                _ => {}
             }
         }
-        if let Some((min_lv, target_f)) = lowest {
-            if target_f.points <= 6
-                && matches!(target_f.quality, RollQuality::Weak | RollQuality::Mid)
-            {
+        let all_lowest_weak = !lowest_factors.is_empty()
+            && lowest_factors
+                .iter()
+                .all(|f| f.points <= 6 && matches!(f.quality, RollQuality::Weak | RollQuality::Mid));
+        if all_lowest_weak {
+            if let (Some(lv), Some(target_f)) = (min_lv, lowest_factors.first()) {
                 let short_lbl: String = target_f.label.chars().take(36).collect();
                 advanced.push(mk_step(
                     "whittling",
@@ -731,8 +1087,8 @@ pub fn build_craft_plan(
                     "Whittling + Chaos",
                     "Отсечение + Хаос",
                     "O",
-                    format!("Removes lowest-ilvl mod: \"{short_lbl}\" (req lv {min_lv})"),
-                    format!("Снимет самый слабый мод: \"{short_lbl}\" (ур. {min_lv})"),
+                    format!("Removes lowest-ilvl mod: \"{short_lbl}\" (req lv {lv})"),
+                    format!("Снимет самый слабый мод: \"{short_lbl}\" (ур. {lv})"),
                     "Omen of Whittling makes your next Chaos Orb specifically remove the lowest-level modifier and add a new one. Only profitable on multi-divine items.",
                     "Предзнаменование отсечения заставляет Сферу хаоса удалить именно мод с самым низким уровнем требования. Окупается только на вещах дороже пары дивайнов.",
                 ));
@@ -794,16 +1150,28 @@ pub fn build_craft_plan(
         ));
     } else if item.sockets > rune_count && score >= 55 {
         let empty = item.sockets - rune_count;
+        let sock_en = if empty == 1 { "1 empty socket" } else { &format!("{empty} empty sockets") };
+        let (hint_en, hint_ru) = if slot.is_weapon {
+            (
+                format!("{sock_en}: % phys, elem dmg, or crit"),
+                format!("Пустых гнёзд: {empty} (% физ. урон, стих. урон или крит)"),
+            )
+        } else {
+            (
+                format!("{sock_en}: resists, defences, or life/mana"),
+                format!("Пустых гнёзд: {empty} (резисты, защита или ХП/мана)"),
+            )
+        };
         let mut rune_step = mk_step(
             "rune",
             "Iron Rune",
             "Runes / Soul Cores",
             "Руны / Ядра душ",
             "R",
-            format!("{empty} empty socket(s): resists, % phys, or defences"),
-            format!("Пустых гнёзд: {empty} (резисты, % физ. урон или защита)"),
-            "Fill empty sockets with Runes (Resists / % Phys / Defences) or Soul Cores.",
-            "Заполните пустые гнёзда Рунами (резисты / физ. урон / защита) или Ядрами душ.",
+            hint_en,
+            hint_ru,
+            "Fill empty sockets with Runes or Soul Cores before Vaal Orb.",
+            "Заполните пустые гнёзда Рунами или Ядрами душ до сферы Ваал.",
         );
         // Don't show a single specific rune's price since players choose any Rune/Soul Core.
         rune_step.price_ex = None;
@@ -811,8 +1179,9 @@ pub fn build_craft_plan(
     }
 
     let has_enchant = item.mods.iter().any(|m| m.kind == ModKind::Enchant);
-    if slot.is_amulet && !has_enchant && score >= 62 {
-        advanced.push(mk_step(
+    let needs_anoint = slot.is_amulet && !has_enchant && score >= 62;
+    if needs_anoint {
+        primary.push(mk_step(
             "anoint",
             "Distilled Ire",
             "Distilled Emotions",
@@ -825,11 +1194,23 @@ pub fn build_craft_plan(
         ));
     }
 
+    let can_have_std_quality = slot.is_weapon || slot.is_armour_slot;
+    let needs_quality = can_have_std_quality && item.quality.unwrap_or(0) < 15;
     if item.open_prefixes == Some(0) && item.open_suffixes == Some(0) && score >= 68 {
-        let pre_vaal_note = if needs_sockets || (slot.is_amulet && !has_enchant) || item.quality.unwrap_or(0) < 15 {
+        let pre_vaal_note = if needs_anoint {
+            (
+                "6/6 full: Anoint with Distilled Emotions before Vaal, or sell as-is",
+                "Все 6 модов заняты: нанесите помазание до Ваал, либо продавайте как есть",
+            )
+        } else if needs_sockets || needs_quality {
             (
                 "6/6 full: sell as-is, or finish Quality/Sockets before Vaal",
                 "Все 6 модов заняты: продажа или сфера Ваал (после качества/гнёзд)",
+            )
+        } else if max_expected_sockets == 0 {
+            (
+                "6/6 full: sell as-is or Vaal for enchant / overroll",
+                "Все 6 модов заняты: продажа или Ваал ради зачарования / оверролла",
             )
         } else {
             (

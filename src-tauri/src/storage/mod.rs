@@ -247,6 +247,21 @@ impl Storage {
             .unwrap_or_default()
     }
 
+    pub fn save_unique_bases(&self, bases: &std::collections::HashMap<String, Vec<String>>) {
+        if bases.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(bases) {
+            let _ = self.set_kv("unique_bases_v1", &json);
+        }
+    }
+
+    pub fn load_unique_bases(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.get_kv("unique_bases_v1")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
     pub fn upsert_market_snapshot(
         &self,
         league: &str,
