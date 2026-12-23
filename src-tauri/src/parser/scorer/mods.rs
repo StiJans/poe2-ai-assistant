@@ -40,7 +40,24 @@ pub(crate) fn evaluate_mod_roll(
             && (lower.contains("умени") || lower.contains("чар") || lower.contains("навык")))
     {
         out.skill_contrib = val;
-        if val >= 3.0 {
+        if slot.is_caster {
+            // Wands/Staves roll up to +4/+5 skills in endgame; +3+ is Top (+32), while +2 at ilvl 75+ is Good (+18).
+            if val >= 3.0 {
+                out.points = 32;
+                out.quality = RollQuality::Top;
+            } else if val >= 2.0 {
+                if scale >= 0.95 {
+                    out.points = 18;
+                    out.quality = RollQuality::Good;
+                } else {
+                    out.points = 24;
+                    out.quality = RollQuality::Top;
+                }
+            } else {
+                out.points = 11;
+                out.quality = RollQuality::Mid;
+            }
+        } else if val >= 3.0 {
             out.points = 32;
             out.quality = RollQuality::Top;
         } else if val >= 2.0 {
@@ -68,9 +85,24 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Weak;
         }
     }
-    // 3. Spirit (+flat Spirit and % increased Spirit on Sceptres / Body Armours)
+    // 3. Spirit (+flat Spirit and % increased Spirit on Sceptres / Body Armours / Amulets)
     else if lower.contains("to spirit") || lower.contains("к духу") {
-        if val >= 45.0 {
+        if slot.is_body {
+            // Body Armour Spirit rolls 30-61 (T5=43-47, T3=51-53, T1=58-61).
+            if val >= 55.0 {
+                out.points = 22;
+                out.quality = RollQuality::Top;
+            } else if val >= 48.0 {
+                out.points = 16;
+                out.quality = RollQuality::Good;
+            } else if val >= 38.0 {
+                out.points = 11;
+                out.quality = RollQuality::Mid;
+            } else {
+                out.points = 6;
+                out.quality = RollQuality::Mid;
+            }
+        } else if val >= 45.0 {
             out.points = 24;
             out.quality = RollQuality::Top;
         } else if val >= 30.0 {
@@ -207,6 +239,11 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
+    // 5c. Immunity base implicits (e.g. Adorned Coat "You are Immune to Bleeding")
+    else if lower.contains("immune to ") || lower.contains("иммунитет к ") {
+        out.points = 10;
+        out.quality = RollQuality::Good;
+    }
     // 6. Single Elemental Resistance (scaled by ilvl)
     else if lower.contains("resistance") || lower.contains("сопротивлению") {
         out.res_contrib = val;
@@ -241,11 +278,28 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Weak;
         }
     }
-    // 7b. Maximum Mana (strong in PoE 2 for Archmage / MoM / Caster gear, Rings, Amulets, Wands, Focus)
+    // 7b. Maximum Mana (strong in PoE 2 for Archmage / MoM / Caster gear, Rings, Amulets, ES armour;
+    // on pure Armour/Evasion melee gear it is only minor utility; 2H Staves roll up to 328 Mana).
     else if (lower.contains("maximum mana") || lower.contains("максимуму маны"))
         && (slot.is_ring || slot.is_amulet || slot.is_caster || slot.is_armour_slot)
     {
-        if val >= (125.0 * scale).max(55.0) {
+        if slot.is_armour_slot && !slot.has_base_es {
+            if val >= (90.0 * scale).max(40.0) {
+                out.points = 5;
+                out.quality = RollQuality::Mid;
+            }
+        } else if slot.poe2db_slot == Some("staff") {
+            if val >= (240.0 * scale).max(95.0) {
+                out.points = 16;
+                out.quality = RollQuality::Top;
+            } else if val >= (170.0 * scale).max(65.0) {
+                out.points = 10;
+                out.quality = RollQuality::Good;
+            } else if val >= (100.0 * scale).max(40.0) {
+                out.points = 5;
+                out.quality = RollQuality::Mid;
+            }
+        } else if val >= (125.0 * scale).max(55.0) {
             out.points = 16;
             out.quality = RollQuality::Top;
         } else if val >= (85.0 * scale).max(40.0) {
@@ -294,6 +348,23 @@ pub(crate) fn evaluate_mod_roll(
             } else if val >= 2.0 {
                 out.points = 5;
                 out.quality = RollQuality::Mid;
+            }
+        } else if slot.is_caster
+            && (lower.contains("cast speed") || lower.contains("скорости сотворения"))
+        {
+            // Wands/Staves roll 9-34% Cast Speed; T7 12% is low, not Good.
+            if val >= 25.0 {
+                out.points = 19;
+                out.quality = RollQuality::Top;
+            } else if val >= 18.0 {
+                out.points = 13;
+                out.quality = RollQuality::Good;
+            } else if val >= 12.0 {
+                out.points = 6;
+                out.quality = RollQuality::Mid;
+            } else if val >= 6.0 {
+                out.points = 2;
+                out.quality = RollQuality::Weak;
             }
         } else if slot.is_gloves {
             if val >= 11.0 {
@@ -496,10 +567,10 @@ pub(crate) fn evaluate_mod_roll(
         || (lower.contains("брони") && lower.contains("урону от стихий"))
     {
         if val >= 28.0 {
-            out.points = 11;
-            out.quality = RollQuality::Good;
+            out.points = 7;
+            out.quality = RollQuality::Mid;
         } else if val >= 15.0 {
-            out.points = 5;
+            out.points = 4;
             out.quality = RollQuality::Mid;
         }
     } else if lower.contains("block chance")
@@ -516,7 +587,7 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Mid;
         }
     }
-    // Life / Mana gained on Kill (sustain on PoE 2 quivers/rings/gloves)
+    // Life / Mana gained on Kill (useful sustain on Quivers, minor utility filler on other slots)
     else if (lower.contains("life on kill")
         || lower.contains("mana on kill")
         || lower.contains("per enemy killed")
@@ -526,11 +597,11 @@ pub(crate) fn evaluate_mod_roll(
             || lower.contains("здоровья")
             || lower.contains("маны"))
     {
-        if val >= 40.0 || (val >= 18.0 && (lower.contains("mana") || lower.contains("маны"))) {
-            out.points = 10;
-            out.quality = RollQuality::Good;
-        } else if val >= 10.0 {
-            out.points = 5;
+        if slot.is_quiver && (val >= 40.0 || (val >= 18.0 && (lower.contains("mana") || lower.contains("маны")))) {
+            out.points = 8;
+            out.quality = RollQuality::Mid;
+        } else if val >= 15.0 {
+            out.points = 4;
             out.quality = RollQuality::Mid;
         }
     }

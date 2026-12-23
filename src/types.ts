@@ -33,6 +33,7 @@ export interface AppSettings {
   ggg_client_id: string;
   ggg_character_name: string;
   trade_tolerance_pct: number;
+  trade_status: string;
   ocr_vision_fallback: boolean;
   pob2_install_path: string;
   tree_json_path: string;
@@ -195,11 +196,48 @@ export interface ScoreFactor {
   points: number;
   quality: RollQuality;
   tier: number | null;
+  affix_kind?: string | null;
   roll_pct?: number | null;
   min_value?: number | null;
   max_value?: number | null;
   tier_bands?: TierBand[];
   is_avg_bounds?: boolean;
+}
+
+export interface CraftStep {
+  currency_id: string;
+  currency_name: string;
+  icon_url?: string | null;
+  price_ex?: number | null;
+  tag: string;
+  text: string;
+  tooltip: string;
+}
+
+export interface CraftPlan {
+  primary: CraftStep[];
+  advanced?: CraftStep[];
+}
+
+export interface CraftValueDelta {
+  mod_text: string;
+  prev_text: string;
+}
+
+export interface CraftDiff {
+  prev_score: number;
+  cur_score: number;
+  score_delta: number;
+  prev_grade: string;
+  cur_grade: string;
+  added_mods: string[];
+  removed_mods: string[];
+  changed_mods: CraftValueDelta[];
+  became_corrupted: boolean;
+  sockets_delta: number;
+  outcome: "win" | "neutral" | "miss";
+  summary_en: string;
+  summary_ru: string;
 }
 
 export interface ItemVerdict {
@@ -223,6 +261,10 @@ export interface TradeListingSummary {
   exalted_equivalent: number;
   indexed: string;
   status: string;
+  ilvl?: number | null;
+  corrupted?: boolean;
+  sockets?: number;
+  has_enchant?: boolean;
 }
 
 export interface TradeEstimate {
@@ -236,6 +278,8 @@ export interface TradeEstimate {
   max_exalted: number;
   matched_mods: string[];
   base_filters?: string[];
+  status_option?: string;
+  this_base_only?: boolean;
   listings: TradeListingSummary[];
 }
 
@@ -245,6 +289,9 @@ export interface CheckResult {
   divine_to_exalted: number | null;
   verdict: ItemVerdict;
   build_fit: BuildFitReport | null;
+  craft_plan?: CraftPlan | null;
+  craft_diff?: CraftDiff | null;
+  trade_status?: string;
   poe2db_url: string;
   latency_ms: number;
 }

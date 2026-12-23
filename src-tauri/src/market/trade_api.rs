@@ -24,6 +24,14 @@ pub struct TradeListingSummary {
     pub exalted_equivalent: f64,
     pub indexed: String,
     pub status: String, // "instant" | "online" | "afk"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ilvl: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub corrupted: bool,
+    #[serde(default)]
+    pub sockets: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_enchant: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +47,10 @@ pub struct TradeEstimate {
     pub matched_mods: Vec<String>,
     #[serde(default)]
     pub base_filters: Vec<String>,
+    #[serde(default)]
+    pub status_option: String,
+    #[serde(default)]
+    pub this_base_only: bool,
     pub listings: Vec<TradeListingSummary>,
 }
 
@@ -80,6 +92,20 @@ struct TradeSearchResponse {
 #[derive(Debug, Deserialize)]
 struct TradeFetchItem {
     listing: Option<TradeFetchListing>,
+    #[serde(default)]
+    item: Option<TradeFetchItemDetails>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TradeFetchItemDetails {
+    #[serde(default)]
+    ilvl: Option<u32>,
+    #[serde(default)]
+    corrupted: Option<bool>,
+    #[serde(default)]
+    sockets: Option<Vec<Value>>,
+    #[serde(default, rename = "enchantMods")]
+    enchant_mods: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -497,6 +523,7 @@ impl TradeApiClient {
     }
 
     /// Searches official PoE 2 Trade API for similar items using selected mod texts & tolerance.
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_similar(
         &self,
         storage: &Storage,
@@ -505,15 +532,20 @@ impl TradeApiClient {
         selected_mods: &[String],
         tolerance_pct: u8,
         divine_to_exalted: f64,
+        status_option: &str,
+        this_base_only: bool,
     ) -> Result<TradeEstimate, String> {
+        let norm_status = normalize_trade_status(status_option);
         let mut sorted_mods: Vec<&str> = selected_mods.iter().map(String::as_str).collect();
         sorted_mods.sort_unstable();
         let cache_key = format!(
-            "{league}|{}|{}|{:?}|{}|{}",
+            "{league}|{}|{}|{:?}|{}|{}|{}|{}",
             item.name,
             item.base_type,
             item.item_level,
             tolerance_pct,
+            norm_status,
+            this_base_only,
             sorted_mods.join("||")
         );
         if let Some(cached) = self.cache_get(&cache_key) {
@@ -572,14 +604,14 @@ impl TradeApiClient {
                     matched_mods.push(mod_text.clone());
                     continue;
                 }
-                // On an overrolled Unique mod (e.g. 32% on 20-30%), keep the exact rolled value
-                // instead of applying -15% tolerance so we price the overroll tier, not 1 ex floor copies.
-                let is_exact_overroll = item.rarity == ItemRarity::Unique
+                // On an overrolled or exact 100% max-roll Unique mod (e.g. 16 on 13-16%), keep the exact
+                // rolled value instead of applying -15% tolerance (which would drop 16 -> 13 and match all floors).
+                let is_exact_unique_top = item.rarity == ItemRarity::Unique
                     && item
                         .mods
                         .iter()
-                        .any(|m| m.is_overroll && m.text == *mod_text);
-                let eff_mult = if is_exact_overroll { 1.0 } else { tol_mult };
+                        .any(|m| (m.is_overroll || m.roll_pct == Some(100)) && m.text == *mod_text);
+                let eff_mult = if is_exact_unique_top { 1.0 } else { tol_mult };
 
                 // Sum duplicate explicit/hybrid mods that map to the same Trade stat ID (e.g. flat + hybrid Mana).
                 let mut combined_single: f64 = 0.0;
@@ -691,8 +723,14 @@ impl TradeApiClient {
         }
 
         // Build official PoE 2 Trade query body using verified `type_filters` & `equipment_filters`
-        let (query, base_filters) =
-            build_trade2_query_with_meta(item, and_filters, or_groups, tol_mult);
+        let (query, base_filters) = build_trade2_query_with_options(
+            item,
+            and_filters,
+            or_groups,
+            tol_mult,
+            norm_status,
+            this_base_only,
+        );
 
         let host = match item.locale {
             GameLocale::En => "https://www.pathofexile.com",
@@ -748,6 +786,8 @@ impl TradeApiClient {
                 max_exalted: 0.0,
                 matched_mods,
                 base_filters,
+                status_option: norm_status.to_string(),
+                this_base_only,
                 listings: vec![],
             });
         }
@@ -838,12 +878,26 @@ impl TradeApiClient {
                 "online".to_string()
             };
 
+            let (ilvl, corrupted, sockets, has_enchant) = match entry.item {
+                Some(it) => (
+                    it.ilvl.filter(|&v| v > 0),
+                    it.corrupted.unwrap_or(false),
+                    it.sockets.map(|v| v.len() as u32).unwrap_or(0),
+                    it.enchant_mods.map(|v| !v.is_empty()).unwrap_or(false),
+                ),
+                None => (None, false, 0, false),
+            };
+
             listings.push(TradeListingSummary {
                 price_amount: p.amount,
                 price_currency: p.currency,
                 exalted_equivalent: round2(ex_eq),
                 indexed: l.indexed.unwrap_or_default(),
                 status,
+                ilvl,
+                corrupted,
+                sockets,
+                has_enchant,
             });
         }
 
@@ -853,8 +907,9 @@ impl TradeApiClient {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Price-fixer filter: trim the lowest 2 outliers when we have >= 6 listings
-        let trimmed_outliers = if listings.len() >= 6 { 2 } else { 0 };
+        // Price-fixer filter: only trim cheapest non-instant outliers in All/in-person mode.
+        // Instant Buyout (`securable`) listings can be bought immediately, so low prices are real floor.
+        let trimmed_outliers = compute_trimmed_outliers(&listings, norm_status);
         let clean_slice = &listings[trimmed_outliers..];
         let (min_ex, med_ex, max_ex) = if clean_slice.is_empty() {
             (0.0, 0.0, 0.0)
@@ -876,6 +931,8 @@ impl TradeApiClient {
             max_exalted: max_ex,
             matched_mods,
             base_filters,
+            status_option: norm_status.to_string(),
+            this_base_only,
             listings,
         };
         self.cache_put(cache_key, estimate.clone());
@@ -887,6 +944,19 @@ impl Default for TradeApiClient {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Counts leading low-price listings to trim as potential price-fixers.
+/// Instant Buyout (`securable`) listings are purchasable immediately and are never trimmed.
+fn compute_trimmed_outliers(listings: &[TradeListingSummary], status_option: &str) -> usize {
+    if status_option == "securable" || listings.len() < 6 {
+        return 0;
+    }
+    listings
+        .iter()
+        .take(2)
+        .take_while(|l| l.status != "instant")
+        .count()
 }
 
 /// Builds a verified PoE 2 Trade2 query with `type_filters` (category, rarity, ilvl)
@@ -904,11 +974,29 @@ pub fn build_trade2_query_with_groups(
     build_trade2_query_with_meta(item, stat_filters, or_groups, tol_mult).0
 }
 
+pub fn normalize_trade_status(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "available" | "online" | "all" => "available",
+        _ => "securable",
+    }
+}
+
 pub fn build_trade2_query_with_meta(
     item: &ParsedItem,
     stat_filters: Vec<Value>,
     or_groups: Vec<Value>,
     tol_mult: f64,
+) -> (Value, Vec<String>) {
+    build_trade2_query_with_options(item, stat_filters, or_groups, tol_mult, "securable", false)
+}
+
+pub fn build_trade2_query_with_options(
+    item: &ParsedItem,
+    stat_filters: Vec<Value>,
+    or_groups: Vec<Value>,
+    tol_mult: f64,
+    status_option: &str,
+    this_base_only: bool,
 ) -> (Value, Vec<String>) {
     let mut stats = vec![json!({
         "type": "and",
@@ -916,8 +1004,9 @@ pub fn build_trade2_query_with_meta(
     })];
     stats.extend(or_groups);
 
+    let norm_status = normalize_trade_status(status_option);
     let mut query = json!({
-        "status": { "option": "available" },
+        "status": { "option": norm_status },
         "stats": stats
     });
 
@@ -948,6 +1037,12 @@ pub fn build_trade2_query_with_meta(
         }
         ItemRarity::Rare | ItemRarity::Magic => {
             type_filters.insert("rarity".to_string(), json!({ "option": "nonunique" }));
+            // Only apply exact base `type` filter on Rare items: Magic `base_type` contains prefix/suffix words
+            // (e.g. "Sprinter's Secutor Greaves"), which GGG Trade API rejects with HTTP 400.
+            if this_base_only && item.rarity == ItemRarity::Rare && !item.base_type.is_empty() {
+                query["type"] = json!(item.base_type);
+                base_filters.push(item.base_type.clone());
+            }
             // Only constrain ilvl for true T1 crafting bases (ilvl 82+ with open affix slots).
             let has_open_slot =
                 item.open_prefixes.unwrap_or(0) > 0 || item.open_suffixes.unwrap_or(0) > 0;
@@ -1647,5 +1742,53 @@ mod tests {
         assert!(q["filters"]["type_filters"]["filters"].get("ilvl").is_none());
         assert!(q["filters"]["equipment_filters"]["filters"].get("crit").is_none());
         assert!(base_filters.iter().any(|f| f.starts_with("DPS")));
+    }
+
+    #[test]
+    fn instant_buyout_never_trims_outliers_and_parses_fetch_item_details() {
+        let mk = |ex: f64, status: &str| TradeListingSummary {
+            price_amount: ex,
+            price_currency: "exalted".into(),
+            exalted_equivalent: ex,
+            indexed: String::new(),
+            status: status.into(),
+            ilvl: Some(80),
+            corrupted: false,
+            sockets: 0,
+            has_enchant: false,
+        };
+        let instant_list: Vec<_> = (1..=8).map(|i| mk(i as f64, "instant")).collect();
+        assert_eq!(compute_trimmed_outliers(&instant_list, "securable"), 0);
+        assert_eq!(compute_trimmed_outliers(&instant_list, "available"), 0);
+
+        let mixed_all = vec![
+            mk(1.0, "online"),
+            mk(2.0, "afk"),
+            mk(5.0, "instant"),
+            mk(6.0, "instant"),
+            mk(7.0, "online"),
+            mk(8.0, "online"),
+        ];
+        assert_eq!(compute_trimmed_outliers(&mixed_all, "available"), 2);
+
+        let fetch_json = r#"{
+            "listing": {
+                "indexed": "2026-12-22T10:00:00Z",
+                "price": { "amount": 4, "currency": "chaos" },
+                "fee": 1200
+            },
+            "item": {
+                "ilvl": 79,
+                "corrupted": true,
+                "sockets": [{ "group": 0, "type": "rune" }, { "group": 1, "type": "rune" }],
+                "enchantMods": ["+20% to Fire Resistance"]
+            }
+        }"#;
+        let parsed: TradeFetchItem = serde_json::from_str(fetch_json).expect("valid fetch item");
+        let details = parsed.item.expect("item details present");
+        assert_eq!(details.ilvl, Some(79));
+        assert_eq!(details.corrupted, Some(true));
+        assert_eq!(details.sockets.unwrap().len(), 2);
+        assert_eq!(details.enchant_mods.unwrap().len(), 1);
     }
 }

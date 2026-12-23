@@ -725,9 +725,22 @@ fn parse_mod_section(
     }
 }
 
+fn is_drawback_roll_mod(lower: &str) -> bool {
+    lower.contains("reduced maximum ")
+        || lower.contains("уменьшение максимума")
+        || lower.contains("reduced life recovery")
+        || lower.contains("reduced mana recovery")
+        || lower.contains("reduced movement speed")
+        || lower.contains("уменьшение скорости передвижения")
+        || lower.contains("increased damage taken")
+        || lower.contains("увеличение получаемого урона")
+}
+
 /// Computes `(avg_roll_pct, has_overroll, roll_range_text)` for values immediately followed by `(min-max)` ranges,
 /// e.g. `112(100-150)%` -> `(Some(24), false, Some("100-150"))`, `32(20-30)%` -> `(Some(100), true, Some("20-30"))`.
 fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
+    let lower = s.to_lowercase();
+    let drawback = is_drawback_roll_mod(&lower);
     let chars: Vec<char> = s.chars().collect();
     let mut pcts: Vec<f64> = Vec::new();
     let mut ranges: Vec<String> = Vec::new();
@@ -748,11 +761,21 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
                             }
                             let val_str: String = chars[j..i].iter().collect();
                             if let Ok(val) = val_str.parse::<f64>() {
-                                if val > hi_n + 0.001 {
-                                    overroll = true;
+                                if drawback {
+                                    // For drawback mods (e.g. "17(15-10)% reduced maximum Mana"),
+                                    // smaller magnitude is better; exceeding hi_n is WORSE, not a golden MAX+.
+                                    if val < lo_n - 0.001 {
+                                        overroll = true;
+                                    }
+                                    let pct = ((hi_n - val) / (hi_n - lo_n)).clamp(0.0, 1.0) * 100.0;
+                                    pcts.push(pct);
+                                } else {
+                                    if val > hi_n + 0.001 {
+                                        overroll = true;
+                                    }
+                                    let pct = ((val - lo_n) / (hi_n - lo_n)).clamp(0.0, 1.0) * 100.0;
+                                    pcts.push(pct);
                                 }
-                                let pct = ((val - lo_n) / (hi_n - lo_n)).clamp(0.0, 1.0) * 100.0;
-                                pcts.push(pct);
                                 ranges.push(format!("{}-{}", lo_s.trim(), hi_s.trim()));
                             }
                         }

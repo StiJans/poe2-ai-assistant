@@ -790,6 +790,16 @@ impl Default for AiClient {
     }
 }
 
+fn sanitize_optional_text(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| {
+        if s.is_empty() {
+            return false;
+        }
+        let low = s.to_lowercase();
+        !matches!(low.as_str(), "null" | "none" | "n/a" | "na" | "-" | "нет")
+    })
+}
+
 fn parse_ai_verdict_json(
     content: &str,
     pre_score: Option<&crate::parser::LocalScoreReport>,
@@ -810,10 +820,7 @@ fn parse_ai_verdict_json(
         action,
         action_label: None,
         summary: parsed.summary.trim().to_string(),
-        craft_advice: parsed
-            .craft_advice
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        craft_advice: sanitize_optional_text(parsed.craft_advice),
         key_mods: parsed.key_mods.into_iter().take(3).collect(),
         highlights: pre_score
             .as_ref()
@@ -851,8 +858,8 @@ fn apply_ai_guardrails(
         .map(|est| est.median_exalted)
         .or_else(|| market_price.map(|p| p.exalted_value));
 
-    // Uniques and Corrupted items cannot be Exalt/Omen-crafted.
-    if item.rarity == ItemRarity::Unique || item.corrupted {
+    // Uniques, Corrupted, and Trash items cannot be Exalt/Omen-crafted.
+    if item.rarity == ItemRarity::Unique || item.corrupted || verdict.action == VerdictAction::Trash {
         verdict.craft_advice = None;
         if verdict.action == VerdictAction::Craft {
             verdict.action = if known_price.is_some_and(|p| p >= min_exalted) {
@@ -862,6 +869,26 @@ fn apply_ai_guardrails(
             } else {
                 VerdictAction::Trash
             };
+        }
+    }
+
+    // Discard hallucinated LLM craft advice that contradicts actual open Prefix/Suffix counts.
+    if let Some(advice) = &verdict.craft_advice {
+        let low = advice.to_lowercase();
+        let bad_prefix = item.open_prefixes == Some(0)
+            && (low.contains("add a prefix")
+                || low.contains("third prefix")
+                || low.contains("open prefix")
+                || low.contains("добавить префикс")
+                || low.contains("третий префикс"));
+        let bad_suffix = item.open_suffixes == Some(0)
+            && (low.contains("add a suffix")
+                || low.contains("third suffix")
+                || low.contains("open suffix")
+                || low.contains("добавить суффикс")
+                || low.contains("третий суффикс"));
+        if bad_prefix || bad_suffix {
+            verdict.craft_advice = None;
         }
     }
 
@@ -936,10 +963,21 @@ fn build_item_prompt_context(
         ));
     }
     if item.open_prefixes.is_some() || item.open_suffixes.is_some() {
-        lines.push(format!(
-            "Open Affixes: {:?} prefix(es), {:?} suffix(es)",
-            item.open_prefixes, item.open_suffixes
-        ));
+        let op = item.open_prefixes.unwrap_or(0);
+        let os = item.open_suffixes.unwrap_or(0);
+        let p_note = if op == 0 { "0 Prefixes (FULL)" } else { "" };
+        let s_note = if os == 0 { "0 Suffixes (FULL)" } else { "" };
+        let p_str = if p_note.is_empty() {
+            format!("{op} open Prefix(es)")
+        } else {
+            p_note.to_string()
+        };
+        let s_str = if s_note.is_empty() {
+            format!("{os} open Suffix(es)")
+        } else {
+            s_note.to_string()
+        };
+        lines.push(format!("Open Affixes: {p_str}, {s_str}"));
     }
     if matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
         if let Some(meta) = crate::parser::poe2db::build_ai_slot_meta(
@@ -1183,7 +1221,7 @@ fn unidentified_verdict(item: &ParsedItem, lang: &str) -> ItemVerdict {
     }
 }
 
-fn deterministic_fallback(
+pub(crate) fn deterministic_fallback(
     item: &ParsedItem,
     market_price: Option<&CachedPrice>,
     min_exalted: f64,
@@ -1475,6 +1513,7 @@ fn deterministic_fallback(
             || cls_low.contains("путев")
             || cls_low.contains("tablet")
             || cls_low.contains("скрижал")
+            || cls_low.contains("плитк")
             || cls_low.contains("relic")
             || cls_low.contains("реликв");
         if !is_map_like {
@@ -1528,7 +1567,14 @@ fn deterministic_fallback(
 
     // Non-gear items (Currency, Trial Keys, Uniques, Gems) without a cached static price
     // should NOT be scored by the rare-gear roll scorer (which would unfairly rate them 0/100 TRASH).
-    if !matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
+    let cls_low_check = item.item_class.to_lowercase();
+    let is_normal_tablet_or_waystone = item.rarity == ItemRarity::Normal
+        && (cls_low_check.contains("waystone")
+            || cls_low_check.contains("путев")
+            || cls_low_check.contains("tablet")
+            || cls_low_check.contains("скрижал")
+            || cls_low_check.contains("плитк"));
+    if !matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) && !is_normal_tablet_or_waystone {
         let ilvl_str = item
             .item_level
             .map(|lv| format!(" (ilvl {lv})"))

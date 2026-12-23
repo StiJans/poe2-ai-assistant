@@ -5,6 +5,11 @@ mod special;
 #[cfg(test)]
 mod tests;
 
+pub use craft::{
+    build_craft_plan, compute_craft_diff, CraftDiff, CraftPlan, CraftSnapshot, CraftStep,
+    CraftValueDelta,
+};
+
 use crate::parser::{ItemRarity, ModKind, ParsedItem};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +40,9 @@ pub struct ScoreFactor {
     pub quality: RollQuality,
     /// Optional tier marker captured from Ctrl+Alt+C (e.g. Some(1) -> "T1")
     pub tier: Option<u8>,
+    /// Affix slot/kind for badge rendering: "prefix" | "suffix" | "implicit" | "desecrated" | "fractured"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affix_kind: Option<String>,
     /// Cross-tier roll strength 0..=100 relative to the T1 ceiling for this stat.
     #[serde(default)]
     pub roll_pct: Option<u8>,
@@ -59,6 +67,7 @@ impl ScoreFactor {
             points,
             quality,
             tier,
+            affix_kind: None,
             roll_pct: None,
             min_value: None,
             max_value: None,
@@ -180,6 +189,39 @@ impl SlotContext {
             poe2db_slot: crate::parser::poe2db::item_class_to_slot(&item.item_class),
         }
     }
+}
+
+pub(crate) fn mod_affix_kind(m: &crate::parser::ItemMod) -> Option<String> {
+    if let Some(at) = m.affix_type {
+        return Some(match at {
+            crate::parser::AffixType::Prefix => "prefix".to_string(),
+            crate::parser::AffixType::Suffix => "suffix".to_string(),
+        });
+    }
+    match m.kind {
+        ModKind::Implicit => Some("implicit".to_string()),
+        ModKind::Desecrated => Some("desecrated".to_string()),
+        ModKind::Fractured => Some("fractured".to_string()),
+        _ => None,
+    }
+}
+
+fn is_notable_base_implicit(low: &str) -> bool {
+    low.contains("immune to ")
+        || low.contains("иммунитет к ")
+        || low.contains("to spirit")
+        || low.contains("к духу")
+        || low.contains("additional arrow")
+        || low.contains("дополнительный снаряд")
+        || low.contains("дополнительную стрелу")
+        || low.contains("all elemental resistances")
+        || low.contains("сопротивлению всем стихиям")
+        || (low.contains("chaos") && low.contains("resistance"))
+        || (low.contains("хаосу") && low.contains("сопротивлению"))
+        || low.contains("charm slot")
+        || (low.contains("ячейк") && low.contains("оберег"))
+        || low.contains("movement speed")
+        || low.contains("скорости передвижения")
 }
 
 /// Deterministic local scorer for PoE 2 gear and special items (EN and RU).
@@ -389,6 +431,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     let mut plus_skills: f64 = 0.0;
     let mut top_roll_count: u8 = 0;
     let mut strong_explicit_rolls: usize = 0;
+    let mut dead_explicit_mods: usize = 0;
 
     for m in &item.mods {
         if m.kind == ModKind::Rune {
@@ -398,12 +441,13 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         let is_belt_charm_slots = m.kind == ModKind::Implicit
             && (low.contains("charm slot")
                 || (low.contains("ячейк") && low.contains("оберег")));
-        if m.kind == ModKind::Implicit && !item.corrupted && !is_belt_charm_slots {
+        let is_notable_imp = m.kind == ModKind::Implicit && is_notable_base_implicit(&low);
+        if m.kind == ModKind::Implicit && !item.corrupted && !is_belt_charm_slots && !is_notable_imp {
             continue;
         }
 
         let mut eval = mods::evaluate_mod_roll(m, &slot, scale, base_es_scored);
-        if m.kind == ModKind::Implicit && item.corrupted && !is_belt_charm_slots {
+        if m.kind == ModKind::Implicit && !is_belt_charm_slots {
             eval.points = (eval.points / 2).min(10);
         }
         if is_belt_charm_slots && eval.points == 0 {
@@ -418,6 +462,27 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             && matches!(eval.quality, RollQuality::Top | RollQuality::Good)
         {
             strong_explicit_rolls += 1;
+        }
+        // Track zero-value dead affixes (Thorns, Light Radius, reduced Attr Req, Poison/Bleed Duration)
+        // excluding local weapon/armour mods that contribute to total DPS or total defences.
+        if m.kind != ModKind::Implicit
+            && eval.points == 0
+            && eval.quality == RollQuality::Weak
+            && !m.is_hybrid
+            && !(slot.is_weapon
+                && (low.contains("physical damage")
+                    || low.contains("adds ")
+                    || low.contains("добавляет ")
+                    || low.contains("физического урона")))
+            && !(slot.is_armour_slot
+                && (low.contains("armour")
+                    || low.contains("evasion")
+                    || low.contains("energy shield")
+                    || low.contains("брон")
+                    || low.contains("уклонен")
+                    || low.contains("энергетическ")))
+        {
+            dead_explicit_mods += 1;
         }
         total_res += eval.res_contrib;
         move_speed = move_speed.max(eval.ms_contrib);
@@ -434,6 +499,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             points: eval.points,
             quality: eval.quality,
             tier: m.tier,
+            affix_kind: mod_affix_kind(m),
             roll_pct: bar.roll_pct,
             min_value: bar.min_value,
             max_value: bar.max_value,
@@ -475,7 +541,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         .iter()
         .filter(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good))
         .count();
-    if good_or_top >= 4 {
+    if good_or_top >= 4 && top_roll_count >= 1 {
         raw_score += 10;
         highlights.push(format!("{good_or_top}× Strong Rolls"));
     } else if top_roll_count >= 2 {
@@ -517,72 +583,132 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         .map(|f| f.label.clone())
         .collect();
 
-    // Campaign gear (ilvl < 65) caps at Grade B (64/100) unless it carries endgame-liquid rolls
-    // (+2/+3 skills or 30%+ MS boots), avoiding misleading Grade A badges on leveling drops.
-    let has_liquid_low_ilvl_roll = plus_skills >= 2.0 || (slot.is_boots && move_speed >= 30.0);
-    let mut final_score = raw_score.clamp(0, 100) as u8;
-    if is_leveling && !has_liquid_low_ilvl_roll {
-        final_score = final_score.min(64);
-    }
-    let grade = grade_from_score(final_score);
-
     let open_p = item.open_prefixes.unwrap_or(0);
     let open_s = item.open_suffixes.unwrap_or(0);
     let has_open = (open_p > 0 || open_s > 0) && !item.corrupted;
     let weapon_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);
 
+    // 5b. Body Armour bricked-prefix check (0 open Prefixes + weak total defence + no strong Life)
+    // Prevents calling e.g. ES 209 / 0P 2S or AR 352 EV 321 / 0P 2S a "CRAFT / Rank A" chest.
+    let ar = item.defences.armour.unwrap_or(0);
+    let ev = item.defences.evasion.unwrap_or(0);
+    let es = item.defences.energy_shield.unwrap_or(0);
+    let body_low_def = slot.is_body
+        && es < 300
+        && ar < 700
+        && ev < 700
+        && (ar + ev) < 900
+        && (ar + es) < 650
+        && (ev + es) < 650;
+    let body_prefixes_bricked = slot.is_body
+        && !is_leveling
+        && item.open_prefixes == Some(0)
+        && body_low_def
+        && max_life < 120.0;
+    if body_prefixes_bricked {
+        let pen = -14;
+        raw_score += pen as i32;
+        let lbl = if item.locale == crate::parser::GameLocale::Ru {
+            "Слабая защита и 0 свободных префиксов".to_string()
+        } else {
+            "Low defence with 0 open Prefixes".to_string()
+        };
+        breakdown.push(ScoreFactor::plain(lbl, pen, RollQuality::Penalty, None));
+    }
+
+    // 5c. Full 6/6 item with >=2 dead explicit mods (Thorns/Light Radius/Attr Req/Duration):
+    // bricking open slots into dead rolls must lower the score, never inflate CRAFT -> VALUABLE.
+    if !is_leveling
+        && item.rarity == ItemRarity::Rare
+        && !has_open
+        && item.open_prefixes == Some(0)
+        && item.open_suffixes == Some(0)
+        && dead_explicit_mods >= 2
+    {
+        raw_score -= 8;
+    }
+
+    // Campaign gear (ilvl < 65) caps at Rank B (64/100) unless it carries endgame-liquid rolls
+    // (+2/+3 skills or 30%+ MS boots), avoiding misleading Rank A badges on leveling drops.
+    let has_liquid_low_ilvl_roll = plus_skills >= 2.0 || (slot.is_boots && move_speed >= 30.0);
+    let mut final_score = raw_score.clamp(0, 100) as u8;
+    if is_leveling && !has_liquid_low_ilvl_roll {
+        final_score = final_score.min(64);
+    }
+
     // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares
-    // with Grade B+ (score >= 48) and at least 2 strong explicit rolls.
+    // with Rank B+ (score >= 48), at least 2 strong explicit rolls, and unbricked core slots.
+    let boots_ms_gamble = slot.is_boots
+        && !item.corrupted
+        && item.rarity == ItemRarity::Rare
+        && ilvl >= 65
+        && move_speed < 10.0
+        && open_p >= 1
+        && strong_explicit_rolls >= 2
+        && final_score >= 28;
     let worth_crafting = has_open
         && item.rarity == ItemRarity::Rare
         && ilvl >= 70
         && final_score >= 48
         && strong_explicit_rolls >= 2
+        && !body_prefixes_bricked
         && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
+
+    // Small open-slot potential bump (+4) only when truly worth crafting so bricking into dead mods drops score.
+    if worth_crafting && !is_leveling {
+        final_score = (final_score.saturating_add(4)).min(100);
+    }
+    let grade = grade_from_score(final_score);
 
     let (suggested_action, summary_en, summary_ru) = if final_score >= 68 {
         if is_leveling {
             (
                 "keep",
-                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): strong leveling item, equip without spending Exalts."),
+                format!("Rank {grade} ({final_score}/100 for ilvl {ilvl}): strong leveling item, equip without spending Exalts."),
                 format!("Ранг {grade} ({final_score}/100 для ур. {ilvl}): сильный предмет на прокачку, можно надеть без траты Экзальтов."),
             )
         } else if worth_crafting {
             (
                 "craft",
-                format!("Grade {grade} ({final_score}/100): strong foundation with open slots. Exalt/Omen craft is justified."),
+                format!("Rank {grade} ({final_score}/100): strong foundation with open slots. Exalt/Omen craft is justified."),
                 format!("Ранг {grade} ({final_score}/100): сильная основа и свободные слоты. Докрафт Экзальтом оправдан."),
             )
         } else {
             (
                 "sell",
-                format!("Grade {grade} ({final_score}/100): strong mod combination with solid rolls, worth keeping or selling."),
+                format!("Rank {grade} ({final_score}/100): strong mod combination with solid rolls, worth keeping or selling."),
                 format!("Ранг {grade} ({final_score}/100): сильные моды и достойные роллы, ценный предмет."),
             )
         }
     } else if worth_crafting {
         (
             "craft",
-            format!("Grade {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls and open slots, good Exalt candidate."),
+            format!("Rank {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls and open slots, good Exalt candidate."),
             format!("Ранг {grade} ({final_score}/100): чистая база ур. {ilvl} с сильными роллами и открытыми слотами, оправдан Экзальт."),
+        )
+    } else if boots_ms_gamble {
+        (
+            "craft",
+            format!("Rank {grade} ({final_score}/100): missing Movement Speed, but strong rolls and an open Prefix: worth a 1-Exalt gamble for 25-35% MS."),
+            format!("Ранг {grade} ({final_score}/100): нет скорости бега, но сильные моды и свободный префикс: стоит рискнуть 1 Экзальтом ради 25-35% MS."),
         )
     } else if final_score >= 48 {
         if is_leveling {
             (
                 "keep",
-                format!("Grade {grade} ({final_score}/100 for ilvl {ilvl}): solid leveling upgrade, do not spend currency."),
+                format!("Rank {grade} ({final_score}/100 for ilvl {ilvl}): solid leveling upgrade, do not spend currency."),
                 format!("Ранг {grade} ({final_score}/100 для ур. {ilvl}): рабочий предмет на прокачку, тратить валюту не стоит."),
             )
         } else if has_open {
             (
                 "keep",
-                format!("Grade {grade} ({final_score}/100): usable temporary gear if better than equipped; not worth spending Exalts."),
+                format!("Rank {grade} ({final_score}/100): usable temporary gear if better than equipped; not worth spending Exalts."),
                 format!("Ранг {grade} ({final_score}/100): временный вариант для себя (если лучше текущего). Тратить Экзальты невыгодно."),
             )
         } else {
             (
                 "keep",
-                format!("Grade {grade} ({final_score}/100): solid mid-tier gear for self-use or budget sale."),
+                format!("Rank {grade} ({final_score}/100): solid mid-tier gear for self-use or budget sale."),
                 format!("Ранг {grade} ({final_score}/100): хороший рабочий предмет для себя или бюджетной продажи."),
             )
         }

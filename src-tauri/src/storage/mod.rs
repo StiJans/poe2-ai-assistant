@@ -32,6 +32,7 @@ pub struct AppSettings {
     pub ggg_client_id: String,      // optional GGG OAuth 2.1 public client_id
     pub ggg_character_name: String, // selected character for 1-click GGG refresh
     pub trade_tolerance_pct: u8,    // default 15% min-roll tolerance for Trade API search
+    pub trade_status: String,       // "securable" (Instant Buyout) | "available" (Buyout + In Person)
     pub ocr_vision_fallback: bool,  // fallback to Vision-LLM if native OS OCR fails/low confidence
     pub pob2_install_path: String,  // optional path to local PathOfBuilding-PoE2 for headless LuaJIT calc
     pub tree_json_path: String,     // optional path to custom PoE 2 tree.json
@@ -63,6 +64,7 @@ impl Default for AppSettings {
             ggg_client_id: String::new(),
             ggg_character_name: String::new(),
             trade_tolerance_pct: 15,
+            trade_status: "securable".to_string(),
             ocr_vision_fallback: false,
             pob2_install_path: String::new(),
             tree_json_path: String::new(),
@@ -228,6 +230,21 @@ impl Storage {
         conn.execute("DELETE FROM kv_store WHERE key = ?1", params![key])
             .map_err(|e| format!("SQLite KV delete error: {e}"))?;
         Ok(())
+    }
+
+    pub fn save_currency_icons(&self, icons: &std::collections::HashMap<String, String>) {
+        if icons.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(icons) {
+            let _ = self.set_kv("currency_icons_v1", &json);
+        }
+    }
+
+    pub fn load_currency_icons(&self) -> std::collections::HashMap<String, String> {
+        self.get_kv("currency_icons_v1")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
     }
 
     pub fn upsert_market_snapshot(

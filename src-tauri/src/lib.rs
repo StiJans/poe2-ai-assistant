@@ -59,6 +59,8 @@ pub struct AppState {
     pub ai: Arc<AiClient>,
     pub platform: Arc<Box<dyn PlatformAdapter>>,
     pub sent_anomalies: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub recent_crafts: Arc<std::sync::Mutex<std::collections::VecDeque<parser::scorer::CraftSnapshot>>>,
+    pub last_overlay_event: Arc<std::sync::Mutex<Option<OverlayEvent>>>,
     pub overlay_pinned: Arc<std::sync::atomic::AtomicBool>,
     pub overlay_dismiss_gen: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -104,6 +106,12 @@ pub struct CheckResult {
     pub divine_to_exalted: Option<f64>,
     pub verdict: ItemVerdict,
     pub build_fit: Option<BuildFitReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub craft_plan: Option<parser::scorer::CraftPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub craft_diff: Option<parser::scorer::CraftDiff>,
+    #[serde(default)]
+    pub trade_status: String,
     pub poe2db_url: String,
     pub latency_ms: u64,
 }
@@ -225,6 +233,37 @@ async fn run_item_evaluation(
     let poe2db_url = build_poe2db_url(&item, lang);
     let latency_ms = started.elapsed().as_millis() as u64;
 
+    // Build deterministic, ROI-aware CraftPlan with live poe.ninja prices & currency icons.
+    let icons = state.storage.load_currency_icons();
+    let league_ref = settings.league.as_str();
+    let price_lookup = |currency_name: &str| -> Option<f64> {
+        state
+            .storage
+            .lookup_price(league_ref, currency_name)
+            .map(|p| p.exalted_value)
+    };
+    let craft_plan = parser::scorer::build_craft_plan(
+        &item,
+        verdict.local_score,
+        &verdict.score_breakdown,
+        &price_lookup,
+        &icons,
+        lang,
+    );
+
+    // Automatic Craft Diff ("Before -> After") when re-checking the same item after Exalt/Chaos/Regal/Vaal.
+    let craft_diff = {
+        let mut hist = state.recent_crafts.lock().unwrap_or_else(|e| e.into_inner());
+        parser::scorer::compute_craft_diff(
+            &mut hist,
+            &item,
+            verdict.local_score,
+            verdict.score_grade.as_deref(),
+            &verdict.score_breakdown,
+            chrono::Utc::now().timestamp(),
+        )
+    };
+
     if settings.enable_eval_log {
         let log_entry = serde_json::json!({
             "kind": "eval",
@@ -313,13 +352,32 @@ async fn run_item_evaluation(
         divine_to_exalted: div_rate,
         verdict,
         build_fit,
+        craft_plan,
+        craft_diff,
+        trade_status: market::trade_api::normalize_trade_status(&settings.trade_status).to_string(),
         poe2db_url,
         latency_ms,
     })
 }
 
+fn emit_overlay_event(app: &AppHandle, payload: OverlayEvent) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.last_overlay_event.lock() {
+            *guard = Some(payload.clone());
+        }
+    }
+    let _ = app.emit_to("overlay", "overlay:event", payload);
+}
+
 fn position_and_show_overlay(app: &AppHandle, platform: &dyn PlatformAdapter) {
+    // Cancel any in-flight dismiss timer BEFORE showing so an old dismiss never leaves the window at opacity-0.
+    if let Some(state) = app.try_state::<AppState>() {
+        state
+            .overlay_dismiss_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.set_always_on_top(true);
         platform.apply_overlay_no_activate(&win);
 
         if let Some(pos) = platform.cursor_position() {
@@ -342,6 +400,7 @@ fn position_and_show_overlay(app: &AppHandle, platform: &dyn PlatformAdapter) {
             let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
         }
         let _ = win.show();
+        platform.apply_overlay_no_activate(&win);
         start_outside_click_watcher(app.clone());
     }
 }
@@ -485,12 +544,8 @@ fn trigger_hotkey_check(app: AppHandle) {
                     {
                         return;
                     }
+                    emit_overlay_event(&app, OverlayEvent::Error { message: err });
                     position_and_show_overlay(&app, state.platform.as_ref().as_ref());
-                    let _ = app.emit_to(
-                        "overlay",
-                        "overlay:event",
-                        OverlayEvent::Error { message: err },
-                    );
                     return;
                 }
             }
@@ -501,23 +556,21 @@ fn trigger_hotkey_check(app: AppHandle) {
         }
 
         let preview_name = parser::parse_item(&raw_text).ok().map(|i| i.name);
-        position_and_show_overlay(&app, state.platform.as_ref().as_ref());
-        let _ = app.emit_to(
-            "overlay",
-            "overlay:event",
+        emit_overlay_event(
+            &app,
             OverlayEvent::Loading {
                 item_name: preview_name,
             },
         );
+        position_and_show_overlay(&app, state.platform.as_ref().as_ref());
 
         match run_item_evaluation(&state, &raw_text).await {
             Ok(result) => {
                 if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                let _ = app.emit_to(
-                    "overlay",
-                    "overlay:event",
+                emit_overlay_event(
+                    &app,
                     OverlayEvent::Result {
                         result: Box::new(result),
                         auto_hide_seconds: settings.auto_hide_seconds,
@@ -530,11 +583,7 @@ fn trigger_hotkey_check(app: AppHandle) {
                 if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                let _ = app.emit_to(
-                    "overlay",
-                    "overlay:event",
-                    OverlayEvent::Error { message: err },
-                );
+                emit_overlay_event(&app, OverlayEvent::Error { message: err });
             }
         }
     });
@@ -830,8 +879,21 @@ async fn search_trade_similar(
     state: State<'_, AppState>,
     item: ParsedItem,
     selected_mods: Vec<String>,
+    status_option: Option<String>,
+    this_base_only: Option<bool>,
 ) -> Result<TradeEstimate, String> {
-    let settings = state.storage.load_settings();
+    let mut settings = state.storage.load_settings();
+    let effective_status = if let Some(ref st) = status_option {
+        let norm = market::trade_api::normalize_trade_status(st).to_string();
+        if settings.trade_status != norm {
+            settings.trade_status = norm.clone();
+            let _ = state.storage.save_settings(&settings);
+        }
+        norm
+    } else {
+        market::trade_api::normalize_trade_status(&settings.trade_status).to_string()
+    };
+    let base_only = this_base_only.unwrap_or(false);
     let div_rate = state
         .storage
         .market_meta(&settings.league)
@@ -847,6 +909,8 @@ async fn search_trade_similar(
             &selected_mods,
             settings.trade_tolerance_pct,
             div_rate,
+            &effective_status,
+            base_only,
         )
         .await;
 
@@ -1137,9 +1201,21 @@ fn hide_overlay(app: AppHandle, state: State<'_, AppState>) {
     state
         .overlay_dismiss_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut guard) = state.last_overlay_event.lock() {
+        *guard = None;
+    }
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = win.hide();
     }
+}
+
+#[tauri::command]
+fn get_last_overlay_event(state: State<'_, AppState>) -> Option<OverlayEvent> {
+    state
+        .last_overlay_event
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
 }
 
 #[tauri::command]
@@ -1330,6 +1406,8 @@ pub fn run() {
                 ai,
                 platform,
                 sent_anomalies: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                recent_crafts: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                last_overlay_event: Arc::new(std::sync::Mutex::new(None)),
                 overlay_pinned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 overlay_dismiss_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             });
@@ -1364,6 +1442,7 @@ pub fn run() {
             evaluate_passive_text,
             open_url,
             hide_overlay,
+            get_last_overlay_event,
             set_overlay_pinned,
             open_settings,
             get_app_version,

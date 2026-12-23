@@ -1,5 +1,861 @@
-use super::SlotContext;
-use crate::parser::{ModKind, ParsedItem};
+use super::{RollQuality, ScoreFactor, SlotContext};
+use crate::parser::{ItemRarity, ModKind, ParsedItem};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftStep {
+    pub currency_id: String,
+    pub currency_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_ex: Option<f64>,
+    pub tag: String,
+    pub text: String,
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CraftPlan {
+    pub primary: Vec<CraftStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advanced: Vec<CraftStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftValueDelta {
+    pub mod_text: String,
+    pub prev_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftDiff {
+    pub prev_score: u8,
+    pub cur_score: u8,
+    pub score_delta: i16,
+    pub prev_grade: String,
+    pub cur_grade: String,
+    pub added_mods: Vec<String>,
+    pub removed_mods: Vec<String>,
+    pub changed_mods: Vec<CraftValueDelta>,
+    pub became_corrupted: bool,
+    pub sockets_delta: i32,
+    /// "win" | "neutral" | "miss"
+    pub outcome: String,
+    pub summary_en: String,
+    pub summary_ru: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CraftSnapshot {
+    pub name: String,
+    pub base_type: String,
+    pub item_level: Option<u32>,
+    pub rarity: ItemRarity,
+    pub score: u8,
+    pub grade: String,
+    pub mods: Vec<String>,
+    pub corrupted: bool,
+    pub sockets: u32,
+    pub quality: u32,
+    pub ts: i64,
+}
+
+fn mod_value_template(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_num = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            if !in_num {
+                out.push('#');
+                in_num = true;
+            }
+        } else {
+            in_num = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Compares the newly evaluated item against the recent in-memory craft history (`VecDeque`)
+/// and updates the history. Tracks Exalt / Chaos / Regal / Essence / Annul / Divine / Vaal steps.
+pub fn compute_craft_diff(
+    history: &mut VecDeque<CraftSnapshot>,
+    item: &ParsedItem,
+    cur_score: Option<u8>,
+    cur_grade: Option<&str>,
+    breakdown: &[ScoreFactor],
+    now_ts: i64,
+) -> Option<CraftDiff> {
+    if !matches!(
+        item.rarity,
+        ItemRarity::Rare | ItemRarity::Magic | ItemRarity::Normal
+    ) || item.unidentified
+    {
+        return None;
+    }
+
+    // Expire snapshots older than 30 minutes
+    history.retain(|s| now_ts.saturating_sub(s.ts) < 1800);
+
+    let cur_mods: Vec<String> = item
+        .mods
+        .iter()
+        .filter(|m| !matches!(m.kind, ModKind::Implicit | ModKind::Rune))
+        .map(|m| m.text.clone())
+        .collect();
+    let score_val = cur_score.unwrap_or(0);
+    let grade_val = cur_grade.unwrap_or("C").to_string();
+
+    // 1. Exact match by (name, base_type, ilvl)
+    let mut matched_idx = history.iter().rposition(|s| {
+        s.name == item.name && s.base_type == item.base_type && s.item_level == item.item_level
+    });
+
+    // 2. Fallback for Magic -> Rare (Regal / Essence) or Normal -> Magic/Rare within 3 minutes.
+    // Magic items keep prefix/suffix words inside `base_type` (e.g. "Sprinter's Secutor Greaves"),
+    // so check substring containment against the Rare/Normal base ("Secutor Greaves").
+    if matched_idx.is_none() && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
+        matched_idx = history.iter().rposition(|s| {
+            let base_matches = !s.base_type.is_empty()
+                && !item.base_type.is_empty()
+                && (s.base_type == item.base_type
+                    || s.base_type.contains(&item.base_type)
+                    || item.base_type.contains(&s.base_type));
+            base_matches
+                && s.item_level == item.item_level
+                && now_ts.saturating_sub(s.ts) <= 180
+                && matches!(s.rarity, ItemRarity::Normal | ItemRarity::Magic)
+                && (s.mods.is_empty() || s.mods.iter().any(|pm| cur_mods.contains(pm)))
+        });
+    }
+
+    let new_snap = CraftSnapshot {
+        name: item.name.clone(),
+        base_type: item.base_type.clone(),
+        item_level: item.item_level,
+        rarity: item.rarity,
+        score: score_val,
+        grade: grade_val.clone(),
+        mods: cur_mods.clone(),
+        corrupted: item.corrupted,
+        sockets: item.sockets,
+        quality: item.quality.unwrap_or(0),
+        ts: now_ts,
+    };
+
+    let Some(idx) = matched_idx else {
+        history.push_back(new_snap);
+        while history.len() > 8 {
+            history.pop_front();
+        }
+        return None;
+    };
+
+    let prev = history[idx].clone();
+    // Compute multiset diff of mods
+    let mut prev_unmatched: Vec<String> = Vec::new();
+    let mut cur_used = vec![false; cur_mods.len()];
+    for pm in &prev.mods {
+        if let Some(pos) = cur_mods
+            .iter()
+            .enumerate()
+            .position(|(i, cm)| !cur_used[i] && cm == pm)
+        {
+            cur_used[pos] = true;
+        } else {
+            prev_unmatched.push(pm.clone());
+        }
+    }
+    let mut cur_unmatched: Vec<String> = cur_mods
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !cur_used[*i])
+        .map(|(_, cm)| cm.clone())
+        .collect();
+
+    // Pair same-template changed rolls (e.g. Divine Orb / Vaal overroll)
+    let mut changed_mods: Vec<CraftValueDelta> = Vec::new();
+    let mut removed_mods: Vec<String> = Vec::new();
+    for pm in prev_unmatched {
+        let ptpl = mod_value_template(&pm);
+        if let Some(pos) = cur_unmatched
+            .iter()
+            .position(|cm| mod_value_template(cm) == ptpl)
+        {
+            let cm = cur_unmatched.remove(pos);
+            changed_mods.push(CraftValueDelta {
+                mod_text: cm,
+                prev_text: pm,
+            });
+        } else {
+            removed_mods.push(pm);
+        }
+    }
+    let added_mods = cur_unmatched;
+    let became_corrupted = !prev.corrupted && item.corrupted;
+    let sockets_delta = (item.sockets as i32) - (prev.sockets as i32);
+
+    // No meaningful change (user just re-hovered the unchanged item) -> update ts and return None
+    if added_mods.is_empty()
+        && removed_mods.is_empty()
+        && changed_mods.is_empty()
+        && !became_corrupted
+        && sockets_delta == 0
+    {
+        history[idx].ts = now_ts;
+        return None;
+    }
+
+    // Replace stored snapshot with the updated state
+    history.remove(idx);
+    history.push_back(new_snap);
+
+    let score_delta = (score_val as i16) - (prev.score as i16);
+    let added_factors: Vec<&ScoreFactor> = added_mods
+        .iter()
+        .filter_map(|m| breakdown.iter().find(|f| f.label == *m))
+        .collect();
+    let added_good_count = added_factors
+        .iter()
+        .filter(|f| f.points >= 10 || matches!(f.quality, RollQuality::Top | RollQuality::Good))
+        .count();
+    let added_useful_low_roll = added_factors.iter().find(|f| {
+        f.points >= 4
+            && f.quality == RollQuality::Mid
+            && (f.roll_pct.is_some_and(|p| p <= 25) || f.tier.is_some_and(|t| t >= 4))
+    });
+    let added_dead_count = added_factors
+        .iter()
+        .filter(|f| f.points <= 2 && f.quality == RollQuality::Weak)
+        .count();
+
+    let (outcome, summary_en, summary_ru) = if score_delta >= 8
+        || (added_good_count > 0 && score_delta >= 0)
+        || sockets_delta > 0
+    {
+        let en = if sockets_delta > 0 && added_mods.is_empty() {
+            format!("+{sockets_delta} socket hit! Score {} -> {}", prev.score, score_val)
+        } else {
+            format!(
+                "Score {} -> {} ({:+}) · Nice roll!",
+                prev.score, score_val, score_delta
+            )
+        };
+        let ru = if sockets_delta > 0 && added_mods.is_empty() {
+            format!("Прокнуло +{sockets_delta} гнездо! Оценка {} -> {}", prev.score, score_val)
+        } else {
+            format!(
+                "Оценка {} -> {} ({:+}) · Удачный прок!",
+                prev.score, score_val, score_delta
+            )
+        };
+        ("win".to_string(), en, ru)
+    } else if let Some(low_f) = added_useful_low_roll {
+        let tier_tag = low_f
+            .tier
+            .map(|t| format!(" (T{t})"))
+            .unwrap_or_default();
+        let out_kind = if score_delta < 0 { "miss" } else { "neutral" };
+        (
+            out_kind.to_string(),
+            format!(
+                "Score {} -> {} ({:+}) · Useful stat, but low roll{tier_tag}",
+                prev.score, score_val, score_delta
+            ),
+            format!(
+                "Оценка {} -> {} ({:+}) · Нужный стат, но слабый ролл{tier_tag}",
+                prev.score, score_val, score_delta
+            ),
+        )
+    } else if score_delta <= -4 || (added_dead_count > 0 && added_good_count == 0) {
+        let en = if score_delta < 0 {
+            format!(
+                "Score {} -> {} ({:+}) · Missed: dead/weak mod",
+                prev.score, score_val, score_delta
+            )
+        } else {
+            format!(
+                "Score {} -> {} (0) · Missed: dead/weak mod",
+                prev.score, score_val
+            )
+        };
+        let ru = if score_delta < 0 {
+            format!(
+                "Оценка {} -> {} ({:+}) · Мимо: бесполезный мод",
+                prev.score, score_val, score_delta
+            )
+        } else {
+            format!(
+                "Оценка {} -> {} (0) · Мимо: бесполезный мод",
+                prev.score, score_val
+            )
+        };
+        ("miss".to_string(), en, ru)
+    } else {
+        (
+            "neutral".to_string(),
+            format!("Score {} -> {} ({:+}) · Modest roll", prev.score, score_val, score_delta),
+            format!("Оценка {} -> {} ({:+}) · Скромный прок", prev.score, score_val, score_delta),
+        )
+    };
+
+    Some(CraftDiff {
+        prev_score: prev.score,
+        cur_score: score_val,
+        score_delta,
+        prev_grade: prev.grade,
+        cur_grade: grade_val,
+        added_mods,
+        removed_mods,
+        changed_mods,
+        became_corrupted,
+        sockets_delta,
+        outcome,
+        summary_en,
+        summary_ru,
+    })
+}
+
+/// Builds a deterministic, ROI-aware CraftPlan with currency IDs, icons, and live prices.
+/// Never hallucinates open Prefix/Suffix slots or suggests expensive Omens on weak bases.
+#[allow(clippy::too_many_arguments)]
+pub fn build_craft_plan(
+    item: &ParsedItem,
+    local_score: Option<u8>,
+    breakdown: &[ScoreFactor],
+    price_lookup: &dyn Fn(&str) -> Option<f64>,
+    icons: &HashMap<String, String>,
+    lang: &str,
+) -> Option<CraftPlan> {
+    if item.corrupted || item.unidentified || matches!(item.rarity, ItemRarity::Unique | ItemRarity::Currency | ItemRarity::Gem | ItemRarity::Quest) {
+        return None;
+    }
+
+    let ru = lang == "ru";
+    let score = local_score.unwrap_or(0);
+    let ilvl = item.item_level.unwrap_or(75);
+    let cls_low = item.item_class.to_lowercase();
+    let base_low = item.base_type.to_lowercase();
+    let is_tablet = cls_low.contains("tablet") || cls_low.contains("скрижал") || cls_low.contains("плитк");
+    let is_waystone = cls_low.contains("waystone") || cls_low.contains("путев") || base_low.contains("waystone") || base_low.contains("путев");
+
+    let mk_step = |currency_id: &str,
+                   ninja_name: &str,
+                   label_en: &str,
+                   label_ru: &str,
+                   tag: &str,
+                   text_en: String,
+                   text_ru: String,
+                   tip_en: &str,
+                   tip_ru: &str|
+     -> CraftStep {
+        let icon_url = icons.get(&ninja_name.to_lowercase()).cloned();
+        let price_ex = price_lookup(ninja_name);
+        CraftStep {
+            currency_id: currency_id.to_string(),
+            currency_name: if ru { label_ru } else { label_en }.to_string(),
+            icon_url,
+            price_ex,
+            tag: tag.to_string(),
+            text: if ru { text_ru } else { text_en },
+            tooltip: if ru { tip_ru } else { tip_en }.to_string(),
+        }
+    };
+
+    let mut primary: Vec<CraftStep> = Vec::new();
+    let mut advanced: Vec<CraftStep> = Vec::new();
+
+    // 1. Normal/Magic Tablets & Waystones
+    if is_waystone {
+        if item.rarity == ItemRarity::Normal {
+            primary.push(mk_step(
+                "alchemy",
+                "Orb of Alchemy",
+                "Alchemy",
+                "Алхимия",
+                "A",
+                "Upgrade to Rare for loot & Waystone sustain".to_string(),
+                "Сделать редким для бонуса к луту и выпадению камней".to_string(),
+                "Upgrades a Normal Waystone directly to Rare (4 mods).",
+                "Превращает белый путевой камень сразу в редкий (4 мода).",
+            ));
+            return Some(CraftPlan { primary, advanced });
+        }
+        return None;
+    }
+
+    if is_tablet {
+        if item.rarity == ItemRarity::Normal {
+            primary.push(mk_step(
+                "transmute",
+                "Orb of Transmutation",
+                "Transmute + Augment",
+                "Превращение + Усиление",
+                "A",
+                "Roll Quant / Rarity / Rare Monsters before running".to_string(),
+                "Добавить моды (Редкость / Количество / Редкие монстры)".to_string(),
+                "Turns a Normal Tablet Magic and adds a 2nd mod cheaply.",
+                "Делает белую табличку синей и дёшево добавляет 2-й мод.",
+            ));
+            advanced.push(mk_step(
+                "alchemy",
+                "Orb of Alchemy",
+                "Alchemy",
+                "Алхимия",
+                "A",
+                "Upgrade directly to 4-mod Rare Tablet".to_string(),
+                "Сразу сделать редкую табличку на 4 мода".to_string(),
+                "Upgrades a Normal Tablet straight to Rare with 4 mods.",
+                "Сразу улучшает белую табличку до редкой с 4 модами.",
+            ));
+            return Some(CraftPlan { primary, advanced });
+        }
+        if item.rarity == ItemRarity::Magic {
+            let explicit_cnt = item
+                .mods
+                .iter()
+                .filter(|m| {
+                    let l = m.text.to_lowercase();
+                    m.kind != ModKind::Implicit
+                        && !l.contains("uses remaining")
+                        && !l.contains("осталось использован")
+                        && !l.starts_with("adds ")
+                        && !l.starts_with("добавляет ")
+                })
+                .count();
+            if explicit_cnt < 2 {
+                primary.push(mk_step(
+                    "augment",
+                    "Orb of Augmentation",
+                    "Augment",
+                    "Усиление",
+                    "A",
+                    "Add a 2nd mod (practically free)".to_string(),
+                    "Добавить 2-й мод (почти бесплатно)".to_string(),
+                    "Adds a second modifier to a 1-mod Magic Tablet.",
+                    "Добавляет второй мод на синюю табличку с 1 модом.",
+                ));
+                return Some(CraftPlan { primary, advanced });
+            }
+        }
+        return None;
+    }
+
+    // 2. Magic high-ilvl crafting base with T1/T2 anchor mod
+    let slot = SlotContext::from_item(item);
+    let open_p = item.open_prefixes.unwrap_or(0);
+    let open_s = item.open_suffixes.unwrap_or(0);
+    let has_open = open_p > 0 || open_s > 0;
+
+    if item.rarity == ItemRarity::Magic {
+        let has_t1_t2_top = breakdown.iter().any(|f| {
+            f.tier.is_some_and(|t| t <= 2) && matches!(f.quality, RollQuality::Top | RollQuality::Good)
+        });
+        if ilvl >= 78 && has_t1_t2_top && score >= 40 {
+            primary.push(mk_step(
+                "essence",
+                "Greater Essence of the Body",
+                "Greater Essence",
+                "Великая сущность",
+                "A",
+                "Upgrade to Rare with a guaranteed target mod (better than random Regal)".to_string(),
+                "Апгрейд в редкую с гарантированным нужным модом (лучше случайного Regal)".to_string(),
+                "Upgrades a Magic item to Rare while guaranteeing a specific stat family (Life, Speed, Phys, Res).",
+                "Превращает синюю вещь в редкую и гарантирует нужный стат (ХП, Скорость, Физ, Резист).",
+            ));
+            advanced.push(mk_step(
+                "greater_regal",
+                "Greater Regal Orb",
+                "Greater Regal",
+                "Великая сфера царей",
+                "A",
+                "Upgrade to Rare with a higher minimum mod tier".to_string(),
+                "Апгрейд в редкую с отсечением низких тиров".to_string(),
+                "Upgrades a Magic item to Rare, guaranteeing a higher minimum modifier level.",
+                "Улучшает синюю вещь до редкой, отсекая слабые низкие тиры.",
+            ));
+            return Some(CraftPlan { primary, advanced });
+        }
+        return None;
+    }
+
+    if item.rarity != ItemRarity::Rare {
+        return None;
+    }
+
+    let has_mod = |patterns: &[&str]| -> bool {
+        item.mods.iter().any(|m| {
+            let low = m.text.to_lowercase();
+            patterns.iter().any(|p| low.contains(p))
+        })
+    };
+
+    let strong_explicit = breakdown
+        .iter()
+        .filter(|f| {
+            f.affix_kind.as_deref() != Some("implicit")
+                && matches!(f.quality, RollQuality::Top | RollQuality::Good)
+        })
+        .count();
+
+    // Classic PoE 2 Boots 1-Exalt gamble: no Movement Speed yet (-20 penalty drops score to ~30),
+    // but strong T1/T2 rolls AND an open Prefix where 1 cheap Exalt can hit 25-35% MS.
+    let boots_no_ms = slot.is_boots && !has_mod(&["movement speed", "скорости передвижения"]);
+    if boots_no_ms && open_p >= 1 && ilvl >= 65 && score >= 28 && strong_explicit >= 2 {
+        primary.push(mk_step(
+            "exalt",
+            "Exalted Orb",
+            "Exalt",
+            "Сфера возвышения",
+            "P",
+            "1-Exalt gamble for 25-35% Movement Speed (vendor if miss)".to_string(),
+            "Рискнуть 1 Экзальтом ради 25-35% скорости бега (при промахе торговцу)".to_string(),
+            "Strong boots missing Movement Speed with an open Prefix: 1 Exalt can turn them into a valuable endgame pair.",
+            "Сильные сапоги без скорости бега со свободным префиксом: 1 дешёвый Экзальт может превратить их в дорогую вещь.",
+        ));
+        if open_s > 0 && ilvl >= 78 {
+            advanced.push(mk_step(
+                "sinistral_exalt",
+                "Omen of Sinistral Exaltation",
+                "Sinistral Exaltation",
+                "Предзнам. левого возв.",
+                "P",
+                "Guarantees the Exalt lands in the open Prefix (only if cheap)".to_string(),
+                "Гарантирует попадание в префикс (имеет смысл, только если омен дешёвый)".to_string(),
+                "Forces your next Exalt into the open Prefix slot instead of the open Suffix. Usually a plain 1-ex Exalt is better ROI unless the boots have multiple T1 mods.",
+                "Заставляет следующий Экзальт лечь именно в префикс вместо суффикса. Обычно обычный Экзальт за 1 ex выгоднее, если нет 2+ T1 модов.",
+            ));
+        }
+        return Some(CraftPlan { primary, advanced });
+    }
+
+    // Strict ROI guard: never suggest spending currency on low-score or prefix-bricked gear.
+    let body_bricked = breakdown.iter().any(|f| {
+        f.quality == RollQuality::Penalty
+            && (f.label.contains("0 open Prefixes") || f.label.contains("0 свободных префиксов"))
+    });
+    if score < 48 || body_bricked {
+        return None;
+    }
+    let weapon_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);
+    let worth_crafting = has_open
+        && ilvl >= 70
+        && score >= 48
+        && strong_explicit >= 2
+        && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
+
+    // 3. Quality projection (Whetstones / Armourer's Scraps)
+    if item.quality.unwrap_or(0) < 15 {
+        if let Some(ws) = &item.weapon_stats {
+            if ws.physical_dps >= 120.0 && score >= 48 {
+                let cur_q = item.quality.unwrap_or(0) as f64;
+                let mult = 1.20 / (1.0 + cur_q / 100.0);
+                let proj = (ws.physical_dps * mult + ws.elemental_dps).round();
+                if proj > ws.total_dps + 15.0 {
+                    primary.push(mk_step(
+                        "whetstone",
+                        "Blacksmith's Whetstone",
+                        "Whetstone",
+                        "Точильный камень",
+                        "Q",
+                        format!("+20% Quality -> {:.0} -> {:.0} DPS", ws.total_dps, proj),
+                        format!("+20% качества -> {:.0} -> {:.0} DPS", ws.total_dps, proj),
+                        "Raises weapon quality up to 20%, multiplying base physical damage (do this before Vaal).",
+                        "Поднимает качество оружия до 20%, умножая базовый физ. урон (делайте до сферы Ваал).",
+                    ));
+                }
+            }
+        } else if slot.is_armour_slot && score >= 58 {
+            let has_def = item.defences.armour.unwrap_or(0) >= 250
+                || item.defences.evasion.unwrap_or(0) >= 250
+                || item.defences.energy_shield.unwrap_or(0) >= 150;
+            if has_def {
+                primary.push(mk_step(
+                    "scrap",
+                    "Armourer's Scrap",
+                    "Armourer's Scrap",
+                    "Деталь доспеха",
+                    "Q",
+                    "+20% Quality -> +20% base defences".to_string(),
+                    "+20% качества -> +20% базовой защиты".to_string(),
+                    "Raises armour quality up to 20%, multiplying base AR/EV/ES (do this before Vaal).",
+                    "Поднимает качество брони до 20%, увеличивая базовые AR/EV/ES (делайте до сферы Ваал).",
+                ));
+            }
+        }
+    }
+
+    // 4. Open Prefix / Suffix targets with Exalted Orb + Omens / Greater-Perfect tiers
+    if worth_crafting {
+        let p_targets = if slot.is_attack_weapon {
+            ("Flat / % Damage", "Плоский / % урон")
+        } else if slot.is_caster {
+            ("% Spell Dmg · Extra Dmg · Spirit", "% Урон чар · Доп. урон · Дух")
+        } else if slot.is_quiver {
+            ("% Bow Dmg · Flat Dmg · Life", "% Урон лука · Плоский урон · ХП")
+        } else if slot.is_amulet {
+            ("Spirit · Max Life · ES", "Дух · ХП · ЭЩ")
+        } else if slot.is_ring {
+            ("Max Life · Mana · Flat Dmg", "ХП · Мана · Плоский урон")
+        } else if slot.is_boots {
+            ("Movement Speed · Life · Defences", "Скорость бега · ХП · Защита")
+        } else {
+            ("Max Life · % Defences / ES", "Макс. ХП · % Защиты / ЭЩ")
+        };
+
+        let s_targets = if slot.is_attack_weapon {
+            ("Attack Speed · Crit · +Skills", "Скорость атаки · Крит · +Уровни")
+        } else if slot.is_caster {
+            ("+Spell Lvls · Cast Speed · Crit", "+Уровни чар · Скор. каста · Крит")
+        } else if slot.is_quiver {
+            ("+Proj Lvls · Atk Speed · Crit", "+Уровни снарядов · Скор. атаки · Крит")
+        } else if slot.is_gloves {
+            ("Attack Speed · Resists · Crit", "Скорость атаки · Резисты · Крит")
+        } else if slot.is_amulet {
+            ("+Skill Lvls · Resists · Crit", "+Уровни умений · Резисты · Крит")
+        } else {
+            ("Ele / Chaos Res · Rarity (IIR)", "Резисты · Хаос-рез · Редкость")
+        };
+
+        if open_p > 0 {
+            primary.push(mk_step(
+                "exalt",
+                "Exalted Orb",
+                "Exalt",
+                "Сфера возвышения",
+                "P",
+                p_targets.0.to_string(),
+                p_targets.1.to_string(),
+                "Adds 1 random modifier into an open Prefix/Suffix slot.",
+                "Добавляет 1 случайный мод в свободный слот префикса/суффикса.",
+            ));
+        }
+        if open_s > 0 {
+            primary.push(mk_step(
+                "exalt",
+                "Exalted Orb",
+                "Exalt",
+                "Сфера возвышения",
+                "S",
+                s_targets.0.to_string(),
+                s_targets.1.to_string(),
+                "Adds 1 random modifier into an open Suffix slot.",
+                "Добавляет 1 случайный мод в свободный слот суффикса.",
+            ));
+        }
+
+        // Advanced craft options (only for genuinely strong endgame bases: score >= 65 && ilvl >= 78)
+        if score >= 65 && ilvl >= 78 {
+            advanced.push(mk_step(
+                "greater_exalt",
+                "Greater Exalted Orb",
+                "Greater Exalt",
+                "Великая сфера возв.",
+                "O",
+                "Higher floor: filters out low-tier junk rolls".to_string(),
+                "Выше пол тиров: отсекает слабые низкие моды".to_string(),
+                "Works like an Exalted Orb but guarantees minimum mod level 55+, avoiding T7-T10 bricks.",
+                "Работает как Экзальт, но гарантирует мин. уровень мода 55+, отсекая мусорные T7-T10.",
+            ));
+
+            if score >= 80 && ilvl >= 81 {
+                advanced.push(mk_step(
+                    "perfect_exalt",
+                    "Perfect Exalted Orb",
+                    "Perfect Exalt",
+                    "Безупречная сфера возв.",
+                    "O",
+                    "Endgame slam: minimum mod level 70+".to_string(),
+                    "Топ-слэм: гарантирует мин. уровень мода 70+".to_string(),
+                    "Premium Exalted Orb guaranteeing high-tier endgame rolls (worth it only on Grade S / multi-div bases).",
+                    "Элитный Экзальт с гарантией высоких тиров (окупается только на S-базах дороже пары дивайнов).",
+                ));
+            }
+
+            if open_p > 0 && open_s > 0 {
+                advanced.push(mk_step(
+                    "sinistral_exalt",
+                    "Omen of Sinistral Exaltation",
+                    "Sinistral Exaltation",
+                    "Предзнам. левого возв.",
+                    "P",
+                    "Force next Exalt to add a Prefix only".to_string(),
+                    "Следующий Экзальт добавит строго Префикс".to_string(),
+                    "Keep active in inventory: forces your next Exalted Orb to roll a Prefix (Damage / Life / ES / MS).",
+                    "Активируйте ПКМ в инвентаре: следующий Экзальт гарантированно добавит Префикс (урон / ХП / ЭЩ / MS).",
+                ));
+                advanced.push(mk_step(
+                    "dextral_exalt",
+                    "Omen of Dextral Exaltation",
+                    "Dextral Exaltation",
+                    "Предзнам. правого возв.",
+                    "S",
+                    "Force next Exalt to add a Suffix only".to_string(),
+                    "Следующий Экзальт добавит строго Суффикс".to_string(),
+                    "Keep active in inventory: forces your next Exalted Orb to roll a Suffix (Resists / Speed / Crit / +Skills).",
+                    "Активируйте ПКМ в инвентаре: следующий Экзальт гарантированно добавит Суффикс (резисты / скорость / крит).",
+                ));
+            }
+        }
+    }
+
+    // 5. Omen of Whittling exact lowest-ilvl target detector (Grade A/S endgame items with 1 obvious weak mod)
+    if score >= 68 && ilvl >= 78 {
+        let mut lowest: Option<(u32, &ScoreFactor)> = None;
+        for f in breakdown {
+            if f.affix_kind.as_deref() == Some("implicit")
+                || f.affix_kind.as_deref() == Some("fractured")
+                || f.tier_bands.is_empty()
+            {
+                continue;
+            }
+            let Some(tier_num) = f.tier else { continue };
+            let Some(band) = f.tier_bands.iter().find(|b| b.tier == tier_num) else {
+                continue;
+            };
+            if lowest.is_none_or(|(min_lv, _)| band.ilvl < min_lv) {
+                lowest = Some((band.ilvl, f));
+            }
+        }
+        if let Some((min_lv, target_f)) = lowest {
+            if target_f.points <= 6
+                && matches!(target_f.quality, RollQuality::Weak | RollQuality::Mid)
+            {
+                let short_lbl: String = target_f.label.chars().take(36).collect();
+                advanced.push(mk_step(
+                    "whittling",
+                    "Omen of Whittling",
+                    "Whittling + Chaos",
+                    "Отсечение + Хаос",
+                    "O",
+                    format!("Removes lowest-ilvl mod: \"{short_lbl}\" (req lv {min_lv})"),
+                    format!("Снимет самый слабый мод: \"{short_lbl}\" (ур. {min_lv})"),
+                    "Omen of Whittling makes your next Chaos Orb specifically remove the lowest-level modifier and add a new one. Only profitable on multi-divine items.",
+                    "Предзнаменование отсечения заставляет Сферу хаоса удалить именно мод с самым низким уровнем требования. Окупается только на вещах дороже пары дивайнов.",
+                ));
+            }
+        }
+    }
+
+    // 6. Fracturing Orb candidate (ilvl 82+, 4 explicit mods, T1 top anchor, not already fractured)
+    let is_fractured = item.mods.iter().any(|m| m.kind == ModKind::Fractured);
+    if !is_fractured
+        && ilvl >= 82
+        && score >= 65
+        && open_p.saturating_add(open_s) == 2
+        && breakdown
+            .iter()
+            .any(|f| f.tier == Some(1) && f.quality == RollQuality::Top)
+    {
+        if let Some(t1_mod) = breakdown
+            .iter()
+            .find(|f| f.tier == Some(1) && f.quality == RollQuality::Top)
+        {
+            let short_t1: String = t1_mod.label.chars().take(34).collect();
+            advanced.push(mk_step(
+                "fracturing",
+                "Fracturing Orb",
+                "Fracturing Orb",
+                "Сфера раскола",
+                "O",
+                format!("25% chance to permanently lock T1 \"{short_t1}\""),
+                format!("Шанс 25% навсегда зафиксировать T1 \"{short_t1}\""),
+                "Locks 1 of 4 modifiers permanently so Chaos/Annul cannot remove it.",
+                "Навсегда фиксирует 1 из 4 модов (Сферы хаоса и отмены его больше не удалят).",
+            ));
+        }
+    }
+
+    // 7. Pre-Vaal finishing checklist: Artificer sockets, Runes, Amulet Anoint, Vaal Orb
+    let max_expected_sockets: u32 =
+        if slot.is_body || slot.is_two_hand_attack || slot.poe2db_slot == Some("staff") {
+            2
+        } else if slot.is_armour_slot || slot.is_weapon {
+            1
+        } else {
+            0
+        };
+    let rune_count = item.mods.iter().filter(|m| m.kind == ModKind::Rune).count() as u32;
+    let needs_sockets = max_expected_sockets > 0 && item.sockets < max_expected_sockets && score >= 58;
+    if needs_sockets {
+        primary.push(mk_step(
+            "artificer",
+            "Artificer's Orb",
+            "Artificer's Orb",
+            "Сфера ремесленника",
+            "R",
+            format!("Add Rune socket ({}/{max_expected_sockets}) before Vaal", item.sockets),
+            format!("Пробить гнездо под руну ({}/{max_expected_sockets}) до Vaal", item.sockets),
+            "Adds a Rune/Soul Core socket to weapons or armour. Always do this before Vaal Orb.",
+            "Добавляет гнездо под Руну или Ядро души. Всегда делайте это ДО сферы Ваал.",
+        ));
+    } else if item.sockets > rune_count && score >= 55 {
+        let empty = item.sockets - rune_count;
+        let mut rune_step = mk_step(
+            "rune",
+            "Iron Rune",
+            "Runes / Soul Cores",
+            "Руны / Ядра душ",
+            "R",
+            format!("{empty} empty socket(s): resists, % phys, or defences"),
+            format!("Пустых гнёзд: {empty} (резисты, % физ. урон или защита)"),
+            "Fill empty sockets with Runes (Resists / % Phys / Defences) or Soul Cores.",
+            "Заполните пустые гнёзда Рунами (резисты / физ. урон / защита) или Ядрами душ.",
+        );
+        // Don't show a single specific rune's price since players choose any Rune/Soul Core.
+        rune_step.price_ex = None;
+        primary.push(rune_step);
+    }
+
+    let has_enchant = item.mods.iter().any(|m| m.kind == ModKind::Enchant);
+    if slot.is_amulet && !has_enchant && score >= 62 {
+        advanced.push(mk_step(
+            "anoint",
+            "Distilled Ire",
+            "Distilled Emotions",
+            "Эмоции (помазание)",
+            "A",
+            "Anoint a notable passive before Vaal Orb".to_string(),
+            "Нанести помазание пассивки до сферы Ваал".to_string(),
+            "Use 3 Distilled Emotions to anoint a passive skill on this Amulet (cannot be changed after Vaal).",
+            "Нанесите пассивку с помощью 3 Эмоций Делириума (после сферы Ваал поменять нельзя).",
+        ));
+    }
+
+    if item.open_prefixes == Some(0) && item.open_suffixes == Some(0) && score >= 68 {
+        let pre_vaal_note = if needs_sockets || (slot.is_amulet && !has_enchant) || item.quality.unwrap_or(0) < 15 {
+            (
+                "6/6 full: sell as-is, or finish Quality/Sockets before Vaal",
+                "Все 6 модов заняты: продажа или сфера Ваал (после качества/гнёзд)",
+            )
+        } else {
+            (
+                "6/6 full: sell as-is or Vaal for extra socket / overroll",
+                "Все 6 модов заняты: продажа или Ваал ради доп. гнезда / оверролла",
+            )
+        };
+        primary.push(mk_step(
+            "vaal",
+            "Vaal Orb",
+            "Vaal Orb",
+            "Сфера Ваал",
+            "F",
+            pre_vaal_note.0.to_string(),
+            pre_vaal_note.1.to_string(),
+            "Unpredictable final corruption: can add an extra socket, enchant, or overroll stats, or brick the item.",
+            "Финальное осквернение: может добавить доп. гнездо, зачарование или поднять статы сверх макс., либо испортить вещь.",
+        ));
+    }
+
+    if primary.is_empty() && advanced.is_empty() {
+        None
+    } else {
+        Some(CraftPlan { primary, advanced })
+    }
+}
 
 /// Generates compact, slot-aware zero-AI crafting, quality, anoint, and rune hints (`TAG|text` micro-rows).
 #[allow(clippy::too_many_arguments)]

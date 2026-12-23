@@ -111,6 +111,8 @@ struct NinjaExchangeItem {
     name: String,
     #[serde(default)]
     category: String,
+    #[serde(default)]
+    image: String,
 }
 
 impl MarketService {
@@ -196,6 +198,7 @@ impl MarketService {
     ) -> Result<MarketSyncInfo, String> {
         let encoded_league = url_encode_query(league);
         let mut all_prices: Vec<CachedPrice> = Vec::with_capacity(300);
+        let mut currency_icons: HashMap<String, String> = HashMap::with_capacity(200);
         let mut divine_to_exalted: f64 = 100.0;
         let mut divine_to_chaos: Option<f64> = None;
         let now = Utc::now().timestamp();
@@ -238,6 +241,26 @@ impl MarketService {
                 .items
                 .into_iter()
                 .map(|i| {
+                    if !i.image.is_empty() && !i.name.is_empty() {
+                        let raw_img = i.image.trim();
+                        let full_url = if raw_img.starts_with("https://web.poecdn.com/")
+                            || raw_img.starts_with("https://assets.poe.ninja/")
+                        {
+                            Some(raw_img.to_string())
+                        } else if !raw_img.contains("://") && !raw_img.starts_with("//") {
+                            let rel = raw_img.trim_start_matches('/');
+                            if rel.is_empty() {
+                                None
+                            } else {
+                                Some(format!("https://web.poecdn.com/{rel}"))
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(url) = full_url {
+                            currency_icons.insert(i.name.to_lowercase(), url);
+                        }
+                    }
                     let cat = if i.category.is_empty() {
                         category.to_string()
                     } else {
@@ -299,6 +322,8 @@ impl MarketService {
                 updated_at: now,
             });
         }
+
+        storage.save_currency_icons(&currency_icons);
 
         // Fetch PoE 2 Unique baseline prices from open-source poe2scout API (7 lightweight requests).
         // Best-effort: if poe2scout is unavailable, poe.ninja currency sync still succeeds.

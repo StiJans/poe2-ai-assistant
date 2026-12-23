@@ -481,7 +481,7 @@ async function handleCloudAi(request, env) {
     "5. Action rules (anchor on `Local Heuristic Baseline`, `Verified Market Price`, and `Live Trade Estimate`): `sell` = strong tradeable endgame item (Grade A/S at ilvl 65+, or verified/trade price >= min threshold); `keep` = usable self-use/leveling gear (Grade B or low ilvl) not worth trading; `craft` = clean ilvl 65+ rare/magic base with strong rolls AND open slots worth an Exalt/Omen; `trash` = weak rolls/base or cheap commodity. Never mark Grade A/S (score >= 65) as `trash` without a fatal flaw. NEVER output `craft` for Unique or Corrupted items; set `craft_advice` to `null` for `trash`, Unique, Corrupted, or full 0P/0S items.\n" +
     `6. HARD MARKET RULE: If \`Verified Market Price\` or \`Live Trade Estimate\` is present and BELOW ${minExalted.toFixed(1)} Exalted (with no Vaal overroll), NEVER output \`sell\` — output \`trash\` (or \`keep\` only if useful for leveling). If NO market/trade price is provided, NEVER mention the ${minExalted.toFixed(1)} ex threshold in \`summary\`.\n` +
     "7. WAYSTONES (Maps): When Class is Waystones / Путевые камни, evaluate map danger vs loot juice (Rarity/Pack/Maps/Revives), NOT gear prefixes/suffixes or crafting. Use `keep` for runnable maps, `sell` only for high-tier juiced T15+ maps, and `trash` for rippy/dangerous maps (e.g. -max res, less recovery, pen, stacked extra damage). Set `craft_advice` to `null`.\n" +
-    `8. Write 1-2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in \`summary\` matching your \`action\`: for \`trash\`, state clearly what is weak or missing (never praise a trash item as "good"); for \`sell\`/\`keep\`/\`craft\`, cite the 2-3 key mods/synergy. NEVER repeat item name/grade or write vague stubs. Keep \`craft_advice\` short and complete. ${langInstruction}\n` +
+    `8. Write 1-2 complete, natural sentences (up to ~170 chars, NEVER cut off mid-word) in \`summary\` matching your \`action\`: for \`trash\`, state clearly what is weak or missing (never praise a trash item as "good"); NEVER praise dead/junk mods (reduced Attribute Requirements, Thorns, Light Radius, reduced Poison/Bleed Duration). NEVER contradict \`Open Affixes\` (if 0 Prefixes, NEVER say "add a prefix"; Chaos Res is a Suffix). Keep \`craft_advice\` as JSON \`null\` (never the string "null") unless giving a concrete valid tip. ${langInstruction}\n` +
     '9. Output ONLY raw JSON (no markdown fences):\n{"action":"trash"|"sell"|"craft"|"keep","summary":"...","craft_advice":null|"...","key_mods":["..."],"estimated_tier":"vendor"|"low"|"mid"|"high"|"chase"}';
 
   const userContent = itemContext.slice(0, 3500);
@@ -597,6 +597,24 @@ async function handleCloudAi(request, env) {
       },
       503
     );
+  }
+
+  // Sanitize stringified "null"/"none" craft_advice from smaller models before returning to clients.
+  try {
+    const start = content.indexOf("{");
+    const end = content.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      const parsed = JSON.parse(content.slice(start, end + 1));
+      if (parsed && typeof parsed.craft_advice === "string") {
+        const low = parsed.craft_advice.trim().toLowerCase();
+        if (!low || low === "null" || low === "none" || low === "n/a" || low === "-") {
+          parsed.craft_advice = null;
+          content = JSON.stringify(parsed);
+        }
+      }
+    }
+  } catch {
+    // Keep original content for client-side extraction if model returned non-strict JSON.
   }
 
   // Persist user quota + aggregated daily stats (only 2 KV writes total per successful AI call)

@@ -1236,3 +1236,298 @@ Item Level: 67
     assert!(ws_rep.breakdown.iter().all(|f| f.tier.is_none()), "waystone mods should omit T1 noise");
     assert!(!ws_rep.summary_en.contains("0 warning"));
 }
+
+#[test]
+fn v016_craft_diff_tracks_exalt_miss_win_chaos_and_magic_to_rare() {
+    use std::collections::VecDeque;
+
+    let mut hist: VecDeque<CraftSnapshot> = VecDeque::new();
+
+    // 1. Magic boots -> Regal to Rare (name changes!)
+    let magic_raw = "\
+Item Class: Boots
+Rarity: Magic
+Sprinter's Secutor Greaves
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Sprinter's\" (Tier: 1) }
+35(35-35)% increased Movement Speed";
+    let magic_item = parse_item(magic_raw).unwrap();
+    let magic_rep = score_rare_item(&magic_item);
+    assert!(compute_craft_diff(
+        &mut hist,
+        &magic_item,
+        Some(magic_rep.score),
+        Some(&magic_rep.grade),
+        &magic_rep.breakdown,
+        1000
+    )
+    .is_none());
+
+    let regaled_raw = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Secutor Greaves
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Sprinter's\" (Tier: 1) }
+35(35-35)% increased Movement Speed
+{ Suffix Modifier \"of the Ice\" (Tier: 2) }
++39(36-40)% to Cold Resistance";
+    let regaled_item = parse_item(regaled_raw).unwrap();
+    let regaled_rep = score_rare_item(&regaled_item);
+    let diff1 = compute_craft_diff(
+        &mut hist,
+        &regaled_item,
+        Some(regaled_rep.score),
+        Some(&regaled_rep.grade),
+        &regaled_rep.breakdown,
+        1020,
+    )
+    .expect("Magic -> Rare Regal should emit CraftDiff");
+    assert_eq!(diff1.outcome, "win");
+    assert!(diff1.added_mods.iter().any(|m| m.contains("Cold Resistance")));
+    assert!(diff1.score_delta > 0);
+
+    // 2. Re-hover unchanged item -> must return None
+    assert!(compute_craft_diff(
+        &mut hist,
+        &regaled_item,
+        Some(regaled_rep.score),
+        Some(&regaled_rep.grade),
+        &regaled_rep.breakdown,
+        1030
+    )
+    .is_none());
+
+    // 3. Chaos swap: Cold Res removed, Light Radius added -> miss
+    let chaosed_raw = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Secutor Greaves
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Sprinter's\" (Tier: 1) }
+35(35-35)% increased Movement Speed
+{ Suffix Modifier \"of Radiance\" (Tier: 5) }
+10% increased Light Radius";
+    let chaosed_item = parse_item(chaosed_raw).unwrap();
+    let chaosed_rep = score_rare_item(&chaosed_item);
+    let diff2 = compute_craft_diff(
+        &mut hist,
+        &chaosed_item,
+        Some(chaosed_rep.score),
+        Some(&chaosed_rep.grade),
+        &chaosed_rep.breakdown,
+        1040,
+    )
+    .expect("Chaos swap should emit CraftDiff");
+    assert_eq!(diff2.outcome, "miss");
+    assert!(diff2.removed_mods.iter().any(|m| m.contains("Cold Resistance")));
+    assert!(diff2.added_mods.iter().any(|m| m.contains("Light Radius")));
+}
+
+#[test]
+fn v016_scorer_regressions_body_bricked_tablet_implicit_and_waystone_crit() {
+    // 1. Damnation Salvation: ES 209 Body Armour with 0P/2S and T6 Thorns -> NOT CRAFT, low score
+    let damnation_raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Damnation Salvation
+Havoc Raiment
+--------
+Energy Shield: 209 (augmented)
+--------
+Item Level: 78
+--------
+{ Prefix Modifier \"Duchess'\" (Tier: 5) }
++45(43-47) to Spirit
+{ Prefix Modifier \"Incandescent\" (Tier: 3) }
++78(68-82) to maximum Energy Shield
+{ Prefix Modifier \"Thorny\" (Tier: 6) }
+5(4-6) to 10(8-12) Physical Thorns damage
+{ Suffix Modifier \"of the Storm\" (Tier: 3) }
++35(31-35)% to Lightning Resistance";
+    let damn = parse_item(damnation_raw).unwrap();
+    let damn_rep = score_rare_item(&damn);
+    assert_ne!(
+        damn_rep.suggested_action, "craft",
+        "ES 209 Body Armour with 0 open Prefixes must NOT be marked CRAFT (got score {})",
+        damn_rep.score
+    );
+    assert!(
+        damn_rep.score < 48,
+        "Bricked-prefix ES 209 Body Armour should score < 48, got {}",
+        damn_rep.score
+    );
+
+    // 2. Adorned Coat: Bleed Immune base implicit is surfaced as affix_kind = "implicit"
+    let adorned_raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Rapture Suit
+Adorned Coat
+--------
+Evasion Rating: 555 (augmented)
+--------
+Item Level: 77
+--------
+{ Implicit Modifier }
+You are Immune to Bleeding
+--------
+{ Prefix Modifier \"Rapturous\" (Tier: 2) }
++201(200-224) to maximum Life
+{ Suffix Modifier \"of the Ice\" (Tier: 2) }
++39(36-40)% to Cold Resistance";
+    let adorned = parse_item(adorned_raw).unwrap();
+    let adorned_rep = score_rare_item(&adorned);
+    let bleed_imp = adorned_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Immune to Bleeding"))
+        .expect("Notable base implicit must be visible in breakdown");
+    assert_eq!(bleed_imp.affix_kind.as_deref(), Some("implicit"));
+    let life_f = adorned_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("maximum Life"))
+        .unwrap();
+    assert_eq!(life_f.affix_kind.as_deref(), Some("prefix"));
+
+    // 3. Tablet with "10 uses remaining" & fixed "Adds Vaal Beacons" -> chip in highlights, not rolled mod
+    let tab_raw = "\
+Item Class: Tablets
+Rarity: Magic
+Collector's Temple Tablet
+--------
+Item Level: 77
+--------
+10 uses remaining
+--------
+Adds Vaal Beacons to a Map
+{ Prefix Modifier (Tier: 1) }
+11(8-12)% increased Rarity of Items found in Map";
+    let tab = parse_item(tab_raw).unwrap();
+    let tab_rep = score_rare_item(&tab);
+    assert!(tab_rep.highlights.iter().any(|h| h == "Uses 10"));
+    assert!(!tab_rep.breakdown.iter().any(|f| f.label.contains("uses remaining")));
+    assert!(!tab_rep.summary_en.contains("Tower"));
+
+    // 4. Normal (white) Ritual Tablet -> scored cleanly with craft hint, never blank cache miss
+    let white_tab_raw = "\
+Item Class: Tablets
+Rarity: Normal
+Ritual Tablet
+--------
+Item Level: 78
+--------
+10 uses remaining";
+    let white_tab = parse_item(white_tab_raw).unwrap();
+    let white_v = crate::ai::deterministic_fallback(&white_tab, None, 2.0, "en");
+    assert_eq!(white_v.action, crate::ai::VerdictAction::Craft);
+    assert!(white_v.highlights.iter().any(|h| h == "Uses 10"));
+
+    // 5. Waystone hybrid Monster Crit (2 lines) -> counted as ONE dangerous mod, not 2
+    let crit_ws_raw = "\
+Item Class: Waystones
+Rarity: Rare
+Destiny Panorama
+Waystone (Tier 11)
+--------
+Item Level: 77
+--------
+{ Suffix Modifier \"of Deadliness\" (Tier: 1) }
+Monsters have 204% increased Critical Hit Chance
+Monsters have +24% Critical Damage Bonus
+{ Suffix Modifier \"of Exposure\" (Tier: 1) }
+-8% maximum Player Resistances";
+    let crit_ws = parse_item(crit_ws_raw).unwrap();
+    let crit_rep = score_rare_item(&crit_ws);
+    assert!(
+        crit_rep.summary_en.contains("2 dangerous mods"),
+        "Hybrid crit suffix must count as 1 dangerous mod (+ max res = 2), got: {}",
+        crit_rep.summary_en
+    );
+
+    // 6. Trade query options: default securable + optional this_base_only
+    let (q, base_filters) = crate::market::trade_api::build_trade2_query_with_options(
+        &adorned,
+        vec![],
+        vec![],
+        0.85,
+        "securable",
+        true,
+    );
+    assert_eq!(q["status"]["option"], "securable");
+    assert_eq!(q["type"], "Adorned Coat");
+    assert!(base_filters.iter().any(|b| b == "Adorned Coat"));
+
+    // 7. CraftPlan respects ROI guard and never emits Prefix step on 0P/2S
+    let empty_icons = std::collections::HashMap::new();
+    let no_prices = |_: &str| -> Option<f64> { Some(1.0) };
+    let damn_plan = build_craft_plan(&damn, Some(damn_rep.score), &damn_rep.breakdown, &no_prices, &empty_icons, "en");
+    assert!(damn_plan.is_none(), "Bricked ES 209 chest must not get a craft plan");
+
+    // 8. Boots without MS but strong T1/T2 rolls + 1 open Prefix -> 1-Exalt MS gamble CraftPlan!
+    let boots_raw = "\
+Item Class: Boots
+Rarity: Rare
+Doom Hoof
+Elaborate Sandals
+--------
+Energy Shield: 114 (augmented)
+--------
+Item Level: 79
+--------
+{ Prefix Modifier \"Rapturous\" (Tier: 1) }
++141(130-159) to maximum Life
+{ Prefix Modifier \"Incandescent\" (Tier: 1) }
++50(45-60) to maximum Energy Shield
+{ Suffix Modifier \"of the Storm\" (Tier: 2) }
++39(36-40)% to Lightning Resistance
+{ Suffix Modifier \"of the Worthy\" (Tier: 3) }
+25% reduced Attribute Requirements";
+    let boots = parse_item(boots_raw).unwrap();
+    let boots_rep = score_rare_item(&boots);
+    assert_eq!(boots_rep.suggested_action, "craft");
+    assert!(boots_rep.summary_en.contains("Movement Speed"));
+    let boots_plan = build_craft_plan(&boots, Some(boots_rep.score), &boots_rep.breakdown, &no_prices, &empty_icons, "ru")
+        .expect("Strong boots with 1 open prefix should suggest 1-Exalt MS gamble");
+    assert_eq!(boots_plan.primary[0].currency_id, "exalt");
+    assert!(boots_plan.primary[0].text.contains("скорости бега"));
+
+    // 9. Dire Grasp: filler-soup gloves (0 Life, 0 Res, 0 Attack Speed, only Mana + Mana on Kill + Armour-to-Ele + T5 flat)
+    // must NOT be inflated to Rank A / 69 CRAFT.
+    let dire_raw = "\
+Item Class: Gloves
+Rarity: Rare
+Dire Grasp
+Steelmail Gauntlets
+--------
+Armour: 120
+--------
+Item Level: 79
+--------
+{ Prefix Modifier (Tier: 2) }
++100(95-109) to maximum Mana
+{ Prefix Modifier (Tier: 5) }
+Adds 1(1-2) to 30(25-32) Lightning damage to Attacks
+{ Suffix Modifier (Tier: 2) }
++32(28-35)% of Armour also applies to Elemental Damage
+{ Suffix Modifier (Tier: 3) }
+Gain 24(20-26) Mana per enemy killed
+{ Suffix Modifier (Tier: 5) }
+11(10-14)% increased Critical Hit Chance";
+    let dire = parse_item(dire_raw).unwrap();
+    let dire_rep = score_rare_item(&dire);
+    assert!(
+        dire_rep.score < 50,
+        "Filler gloves with 0 Life / 0 Res / 0 Atk Speed must not inflate to Rank A, got {}",
+        dire_rep.score
+    );
+}

@@ -51,8 +51,18 @@ export const api = {
     invoke<GggCharacterSummary[]>("ggg_list_characters"),
   gggRefreshCharacter: (characterName: string) =>
     invoke<BuildContext>("ggg_refresh_character", { characterName }),
-  searchTradeSimilar: (item: ParsedItem, selectedMods: string[]) =>
-    invoke<TradeEstimate>("search_trade_similar", { item, selectedMods }),
+  searchTradeSimilar: (
+    item: ParsedItem,
+    selectedMods: string[],
+    statusOption?: string,
+    thisBaseOnly?: boolean
+  ) =>
+    invoke<TradeEstimate>("search_trade_similar", {
+      item,
+      selectedMods,
+      statusOption: statusOption ?? null,
+      thisBaseOnly: thisBaseOnly ?? false,
+    }),
   askAiForItem: (
     item: ParsedItem,
     marketPrice: CachedPrice | null,
@@ -86,6 +96,7 @@ export const api = {
     invoke<PassiveCheckResult>("evaluate_passive_text", { input, showOverlay }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   hideOverlay: () => invoke<void>("hide_overlay"),
+  getLastOverlayEvent: () => invoke<OverlayEvent | null>("get_last_overlay_event"),
   setOverlayPinned: (pinned: boolean) => invoke<void>("set_overlay_pinned", { pinned }),
   openSettings: () => invoke<void>("open_settings"),
   getAppVersion: () => invoke<string>("get_app_version"),

@@ -47,6 +47,7 @@ pub(crate) fn score_flask_or_charm(item: &ParsedItem) -> LocalScoreReport {
             points: pts,
             quality,
             tier: m.tier,
+            affix_kind: super::mod_affix_kind(m),
             roll_pct: m.roll_pct,
             min_value,
             max_value,
@@ -155,6 +156,7 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
             points: pts,
             quality,
             tier: m.tier,
+            affix_kind: super::mod_affix_kind(m),
             roll_pct: m.roll_pct,
             min_value,
             max_value,
@@ -201,14 +203,94 @@ pub(crate) fn score_relic(item: &ParsedItem) -> LocalScoreReport {
     }
 }
 
-/// Evaluates Precursor Tablets (Quantity, Rarity, Pack Size, Experience, Extra Mechanics).
+/// Evaluates Precursor Tablets (Quantity, Rarity, Pack Size, Experience, Extra Mechanics),
+/// including Normal (white) bases and `N uses remaining` header chips.
 pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
     let mut score: i32 = 30;
     let mut breakdown: Vec<ScoreFactor> = Vec::new();
     let mut highlights: Vec<String> = Vec::new();
+    let mut explicit_mod_count: usize = 0;
+
+    // Detect "N uses remaining" / "Осталось использований: N" from raw text or mods
+    for line in item.raw_text.lines() {
+        let low = line.to_lowercase();
+        if low.contains("uses remaining") || low.contains("осталось использован") {
+            let num: Option<u32> = line
+                .split_whitespace()
+                .find_map(|tok| tok.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok());
+            if let Some(n) = num {
+                highlights.push(format!("Uses {n}"));
+                break;
+            }
+        }
+    }
+
+    if item.rarity == crate::parser::ItemRarity::Normal {
+        let name_low = item.name.to_lowercase();
+        let is_premium_tablet = name_low.contains("ritual")
+            || name_low.contains("ритуал")
+            || name_low.contains("breach")
+            || name_low.contains("разлом")
+            || name_low.contains("delirium")
+            || name_low.contains("делириум")
+            || name_low.contains("overseer")
+            || name_low.contains("надзирател");
+        let (final_score, action, summary_en, summary_ru) = if is_premium_tablet {
+            (
+                52u8,
+                "craft",
+                "Normal high-demand Tablet base: roll with Transmute + Augment (or Alchemy) before running, or sell base on Trade.".to_string(),
+                "Белая востребованная скрижаль: прокиньте Сферу превращения + усиления (или Алхимию) перед запуском, либо проверьте цену базы на Trade.".to_string(),
+            )
+        } else {
+            (
+                36u8,
+                "keep",
+                "Normal Tablet base: roll with Transmute + Augment (or Alchemy) before slotting into maps.".to_string(),
+                "Белая скрижаль: добавьте моды Сферой превращения + усиления (или Алхимией) перед запуском карт.".to_string(),
+            )
+        };
+        let grade = grade_from_score(final_score);
+        return LocalScoreReport {
+            score: final_score,
+            grade,
+            breakdown,
+            highlights,
+            key_mods: vec![],
+            suggested_action: action,
+            summary_en,
+            summary_ru,
+            craft_en: Some("A|Transmute + Augment (or Alchemy) to roll Quant/Rarity/Rare Monsters".to_string()),
+            craft_ru: Some("A|Превращение + Усиление (или Алхимия), чтобы поймать Редкость/Количество/Редких монстров".to_string()),
+        };
+    }
 
     for m in &item.mods {
         let low = m.text.to_lowercase();
+        if low.contains("uses remaining") || low.contains("осталось использован") {
+            continue;
+        }
+        let is_fixed_tablet_line = m.kind == crate::parser::ModKind::Implicit
+            || low.starts_with("adds ")
+            || low.starts_with("добавляет ")
+            || low.contains("maps in range")
+            || low.contains("карт в радиусе");
+        if is_fixed_tablet_line {
+            breakdown.push(ScoreFactor {
+                label: m.text.clone(),
+                points: 0,
+                quality: RollQuality::Weak,
+                tier: None,
+                affix_kind: Some("implicit".to_string()),
+                roll_pct: None,
+                min_value: None,
+                max_value: None,
+                tier_bands: Vec::new(),
+                is_avg_bounds: false,
+            });
+            continue;
+        }
+        explicit_mod_count += 1;
         let val = m.values.first().copied().unwrap_or(0.0);
 
         let (pts, quality) = if low.contains("quantity of items")
@@ -251,6 +333,7 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
             points: pts,
             quality,
             tier: m.tier,
+            affix_kind: super::mod_affix_kind(m),
             roll_pct: m.roll_pct,
             min_value,
             max_value,
@@ -263,17 +346,26 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
     let final_score = score.clamp(0, 100) as u8;
     let grade = grade_from_score(final_score);
 
+    let (craft_en, craft_ru) = if item.rarity == crate::parser::ItemRarity::Magic && explicit_mod_count < 2 {
+        (
+            Some("A|Use Orb of Augmentation to add a 2nd mod (free upgrade)".to_string()),
+            Some("A|Киньте Сферу усиления (Augmentation), чтобы добавить 2-й мод".to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
     let (action, summary_en, summary_ru) = if final_score >= 68 {
         (
             "sell",
             format!("Rank {grade} ({final_score}/100): strong Precursor Tablet (Quant/Rarity/Pack Size)."),
-            format!("Ранг {grade} ({final_score}/100): сильная скрижаль предтеч, выгодна для фарма или продажи."),
+            format!("Ранг {grade} ({final_score}/100): сильная скрижаль, выгодна для фарма или продажи."),
         )
     } else if final_score >= 48 {
         (
             "keep",
-            format!("Rank {grade} ({final_score}/100): usable Precursor Tablet for Tower juicing."),
-            format!("Ранг {grade} ({final_score}/100): рабочая скрижаль для усиления башен Атласа."),
+            format!("Rank {grade} ({final_score}/100): usable Precursor Tablet for endgame map juicing."),
+            format!("Ранг {grade} ({final_score}/100): рабочая скрижаль для усиления эндгейм-карт."),
         )
     } else {
         (
@@ -292,8 +384,8 @@ pub(crate) fn score_tablet(item: &ParsedItem) -> LocalScoreReport {
         suggested_action: action,
         summary_en,
         summary_ru,
-        craft_en: None,
-        craft_ru: None,
+        craft_en,
+        craft_ru,
     }
 }
 
@@ -317,6 +409,22 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
     let mut breakdown: Vec<ScoreFactor> = Vec::new();
     let mut highlights: Vec<String> = Vec::new();
     let mut danger_count: u8 = 0;
+    let mut counted_monster_crit = false;
+
+    if item.rarity == crate::parser::ItemRarity::Normal {
+        return LocalScoreReport {
+            score: 50,
+            grade: "B".to_string(),
+            breakdown,
+            highlights,
+            key_mods: vec![],
+            suggested_action: "craft",
+            summary_en: "Normal Waystone: upgrade with Orb of Alchemy (or Transmute + Augment + Regal) for loot and sustain.".to_string(),
+            summary_ru: "Белый путевой камень: улучшите Сферой алхимии (или Превращение + Усиление + Царей) для бонуса к луту и выпадению камней.".to_string(),
+            craft_en: Some("A|Use Orb of Alchemy (or Transmute + Augment + Regal) before running".to_string()),
+            craft_ru: Some("A|Улучшите Сферой алхимии (или Превращение + Усиление + Царей) перед запуском".to_string()),
+        };
+    }
 
     // 1. Parse header juice metrics from raw clipboard text (PoE 2 puts Rarity/Pack/Maps/Revives above mods)
     for line in item.raw_text.lines() {
@@ -422,8 +530,17 @@ pub(crate) fn score_waystone(item: &ParsedItem) -> LocalScoreReport {
                 // Small 5-14% extra elemental damage on low/mid tier Waystones
                 (-5, RollQuality::Mid)
             }
-        } else if (low.contains("critical") && (low.contains("monster") || low.contains("монстр")))
-            || low.contains("temporal chains")
+        } else if low.contains("critical") && (low.contains("monster") || low.contains("монстр")) {
+            // PoE 2 spawns Monster Crit Chance + Crit Damage Bonus as a single hybrid suffix (2 lines).
+            // Count it as ONE dangerous mod instead of double-penalizing -28.
+            if !counted_monster_crit {
+                counted_monster_crit = true;
+                danger_count += 1;
+                (-16, RollQuality::Penalty)
+            } else {
+                (0, RollQuality::Mid)
+            }
+        } else if low.contains("temporal chains")
             || low.contains("путы времени")
             || low.contains("burning ground")
             || low.contains("горящая земля")
