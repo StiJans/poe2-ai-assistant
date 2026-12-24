@@ -670,16 +670,22 @@ export function SettingsWindow() {
       {/* Update Available Banner */}
       {updateInfo?.available && updateInfo.version && (
         <div className="flex items-center justify-between gap-3 border-b border-[#594a34] bg-[#211b10] px-6 py-2.5 text-[13px]">
-          <div className="flex items-center gap-2 text-[#f0d084]">
+          <div className="flex items-center gap-2.5 text-[#f0d084]">
             <Download className="h-4 w-4 shrink-0" />
             <span className="font-semibold">
               {t.updateAvailable}: v{updateInfo.version}
             </span>
-            {updateInfo.body && (
-              <span className="hidden truncate text-xs text-[#c7beae] sm:inline">
-                — {updateInfo.body.split("\n")[0]}
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={() =>
+                void api.openUrl(
+                  `https://github.com/StiJans/poe2-ai-assistant/releases/tag/v${updateInfo.version}`
+                )
+              }
+              className="text-xs text-[#c7beae] underline decoration-[#5a4e38] underline-offset-2 transition hover:text-[#f0d084]"
+            >
+              {lang === "ru" ? "Что нового" : "Changelog"}
+            </button>
           </div>
           <button
             onClick={() => void handleInstallUpdate()}

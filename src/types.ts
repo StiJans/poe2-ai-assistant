@@ -296,6 +296,7 @@ export interface CheckResult {
   item: ParsedItem;
   market_price: CachedPrice | null;
   divine_to_exalted: number | null;
+  chaos_to_exalted?: number | null;
   verdict: ItemVerdict;
   build_fit: BuildFitReport | null;
   craft_plan?: CraftPlan | null;

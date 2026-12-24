@@ -277,16 +277,29 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Weak;
         }
     }
-    // 7. Maximum Life (scaled by ilvl)
+    // 7. Maximum Life (scaled by ilvl; endgame Body Armour caps at 250 HP vs 159 on gloves/boots/helmets)
     else if lower.contains("maximum life") || lower.contains("максимуму здоровья") {
         out.life_contrib = val;
-        if val >= (90.0 * scale).max(38.0) {
+        let (top_t, good_t, mid_t) = if slot.is_body && scale >= 0.85 {
+            (
+                (175.0 * scale).max(60.0),
+                (130.0 * scale).max(45.0),
+                (85.0 * scale).max(30.0),
+            )
+        } else {
+            (
+                (90.0 * scale).max(38.0),
+                (65.0 * scale).max(26.0),
+                (40.0 * scale).max(16.0),
+            )
+        };
+        if val >= top_t {
             out.points = 20;
             out.quality = RollQuality::Top;
-        } else if val >= (65.0 * scale).max(26.0) {
+        } else if val >= good_t {
             out.points = 14;
             out.quality = RollQuality::Good;
-        } else if val >= (40.0 * scale).max(16.0) {
+        } else if val >= mid_t {
             out.points = 7;
             out.quality = RollQuality::Mid;
         } else {
@@ -620,11 +633,29 @@ pub(crate) fn evaluate_mod_roll(
         || lower.contains("mana regeneration")
         || lower.contains("регенерации маны")
     {
-        if val >= if slot.is_jewel { 12.0 } else { 35.0 } {
+        // Hybrid Mana Regen + Light Radius caps around 22% (not comparable to pure 40-70% Mana Regen)
+        if m.is_hybrid && (lower.contains("mana") || lower.contains("маны")) {
+            if val >= 10.0 {
+                out.points = 6;
+                out.quality = RollQuality::Mid;
+            }
+        } else if val >= if slot.is_jewel { 12.0 } else { 35.0 } {
             out.points = 14;
             out.quality = RollQuality::Good;
         } else if val >= 5.0 {
             out.points = 8;
+            out.quality = RollQuality::Mid;
+        }
+    }
+    // Physical Attack Life / Mana Leech (valuable sustain on Gloves, Rings, Attack Weapons)
+    else if (lower.contains("leech") && (lower.contains("as life") || lower.contains("as mana")))
+        || lower.contains("похищается")
+    {
+        if val >= 7.0 {
+            out.points = 10;
+            out.quality = RollQuality::Good;
+        } else if val >= 4.0 {
+            out.points = 6;
             out.quality = RollQuality::Mid;
         }
     }
@@ -685,6 +716,23 @@ pub(crate) fn evaluate_mod_roll(
             }
         }
     }
+    // 12b. Local Armour / Evasion rolls on armour pieces (already reflected in total AR/EV chip;
+    // mark T1-T3 as neutral Mid instead of Weak so Craft Diff never calls T2 "+260 Armour" a dead mod)
+    else if slot.is_armour_slot
+        && (lower.contains("armour")
+            || lower.contains("evasion")
+            || lower.contains("брон")
+            || lower.contains("уклонен"))
+        && !lower.contains("reduced")
+        && !lower.contains("уменьш")
+    {
+        out.points = 0;
+        out.quality = if m.tier.is_some_and(|t| t <= 3) {
+            RollQuality::Mid
+        } else {
+            RollQuality::Weak
+        };
+    }
     // 13. All Attributes / Single High Attribute
     else if lower.contains("all attributes") || lower.contains("всем характеристикам") {
         if val >= 18.0 {
@@ -724,19 +772,22 @@ pub(crate) fn evaluate_mod_roll(
 
     // Small tier boost when Ctrl+Alt+C confirms T1/T2 roll on a meaningful mod
     // (Skip on Jewels because every Jewel affix is single-tier "T1" in PoE 2.
-    // Only promote to gold Top when base points >= 11 so T1 utility filler like Life/Mana on Kill stays Mid/Good.)
+    // Skip Mid -> Good promotion on hybrid lines like T1 +44 Life / 20% Mana Regen so small hybrid caps aren't inflated.)
     if out.points > 0 && !slot.is_jewel {
         if m.tier == Some(1) {
             if out.points >= 11 {
                 out.points += 3;
                 out.quality = RollQuality::Top;
-            } else if out.points >= 6 {
+            } else if out.points >= 6 && !m.is_hybrid {
                 out.points += 2;
                 if out.quality == RollQuality::Mid {
                     out.quality = RollQuality::Good;
                 }
             }
-        } else if m.tier == Some(2) && matches!(out.quality, RollQuality::Mid | RollQuality::Good) {
+        } else if m.tier == Some(2)
+            && !m.is_hybrid
+            && matches!(out.quality, RollQuality::Mid | RollQuality::Good)
+        {
             out.points += 2;
             if out.quality == RollQuality::Mid && out.points >= 10 {
                 out.quality = RollQuality::Good;
@@ -1059,8 +1110,8 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
         Some((6.0, 25.0))
     } else if lower.contains("cooldown recovery") || lower.contains("восстановления перезарядки") {
         Some((10.0, 35.0))
-    } else if lower.contains("leeches") || lower.contains("похищается") {
-        Some((3.0, 9.0))
+    } else if lower.contains("leech") || lower.contains("похищается") {
+        Some((3.0, 9.9))
     } else if lower.contains("life on kill")
         || (lower.contains("life") && lower.contains("per enemy killed"))
         || (lower.contains("здоровья") && lower.contains("убитого"))
@@ -1177,8 +1228,8 @@ pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarM
         let pct = (lo + ((hi - lo) * within) / 100).clamp(4, 100) as u8;
         return RollBarMeta {
             roll_pct: Some(pct),
-            min_value: if t == 1 { range_lo } else { None },
-            max_value: if t == 1 { range_hi } else { None },
+            min_value: range_lo,
+            max_value: range_hi,
             ..Default::default()
         };
     }

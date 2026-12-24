@@ -1769,3 +1769,229 @@ Area has patches of Ignited Ground";
     assert_eq!(q["type"], "Omen of Amelioration");
     assert!(q["filters"]["type_filters"]["filters"].get("category").is_none());
 }
+
+#[test]
+fn v018_calibrations_craft_phases_and_diff_fixes() {
+    let empty_icons = std::collections::HashMap::new();
+    let sample_prices = |name: &str| -> Option<f64> {
+        match name {
+            "Exalted Orb" => Some(1.0),
+            "Armourer's Scrap" => Some(2.2),
+            "Artificer's Orb" => Some(0.93),
+            "Vaal Orb" => Some(5.5),
+            _ => None,
+        }
+    };
+
+    // 1. Body Armour T7 +119 HP (out of 250) scores Mid (not gold Top), and CRAFT phase hides Scraps/Sockets
+    let body_raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Raging Saviour
+Shadow Garb
+--------
+Evasion Rating: 240
+Energy Shield: 85
+--------
+Item Level: 79
+--------
+{ Prefix Modifier \"Vigorous\" (Tier: 7) }
++119(110-129) to maximum Life
+{ Suffix Modifier \"of the Storm\" (Tier: 2) }
++37(36-40)% to Lightning Resistance
+{ Suffix Modifier \"of the Walrus\" (Tier: 4) }
++28(26-30)% to Cold Resistance
+{ Suffix Modifier \"of Recharging\" (Tier: 3) }
+19(16-20)% faster start of Energy Shield Recharge";
+    let body = parse_item(body_raw).unwrap();
+    let b_rep = score_rare_item(&body);
+    let hp_f = b_rep.breakdown.iter().find(|f| f.label.contains("maximum Life")).unwrap();
+    assert_eq!(hp_f.quality, RollQuality::Mid, "Body Armour T7 +119 HP must be Mid, got {:?}", hp_f.quality);
+    if let Some(plan) = build_craft_plan(&body, Some(b_rep.score), &b_rep.breakdown, &sample_prices, &empty_icons, "en") {
+        assert!(
+            plan.primary.iter().all(|s| s.currency_id != "scrap" && s.currency_id != "artificer"),
+            "CRAFT phase must not suggest Scraps or Artificer before open slots are filled"
+        );
+    }
+
+    // 2. Physical Attack Life Leech T1 (9.36%) scores Good (never 0 pts Weak)
+    let gloves_raw = "\
+Item Class: Gloves
+Rarity: Rare
+Brimstone Grip
+Carved Bracers
+--------
+Evasion Rating: 234 (augmented)
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Flaring\" (Tier: 1) }
+Adds 12(12-19) to 29(22-32) Physical Damage to Attacks
+{ Prefix Modifier \"Vigorous\" (Tier: 3) }
++116(100-119) to maximum Life
+{ Suffix Modifier \"of the Vampire\" (Tier: 1) }
+Leech 9.36(9-9.9)% of Physical Attack Damage as Life";
+    let gloves = parse_item(gloves_raw).unwrap();
+    let g_rep = score_rare_item(&gloves);
+    let leech_f = g_rep.breakdown.iter().find(|f| f.label.contains("Leech")).unwrap();
+    assert!(leech_f.points >= 10, "T1 9.36% Life Leech must score Good/Top, got {}", leech_f.points);
+
+    // 3. Single-resist endgame Helmet (522 EV, 118 HP, 28% Fire Res) caps <= 60 (DECENT, not VALUABLE)
+    let helm_raw = "\
+Item Class: Helmets
+Rarity: Rare
+Massive Ward
+Peacock Hood
+--------
+Evasion Rating: 522 (augmented)
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Vigorous\" (Tier: 4) }
++118(100-119) to maximum Life
+{ Prefix Modifier \"Phantom\" (Tier: 2) }
+87(80-99)% increased Evasion Rating
+{ Prefix Modifier \"Deadly\" (Tier: 2) }
++389(350-420) to Accuracy Rating
+{ Suffix Modifier \"of the Kiln\" (Tier: 4) }
++28(26-30)% to Fire Resistance
+{ Suffix Modifier \"of the Genius\" (Tier: 4) }
++26(25-27) to Intelligence
+{ Suffix Modifier \"of Deflection\" (Tier: 3) }
+Gain Deflection Rating equal to 17(15-20)% of your Evasion Rating";
+    let helm = parse_item(helm_raw).unwrap();
+    let h_rep = score_rare_item(&helm);
+    assert!(h_rep.score <= 60, "Single-resist 522 EV helmet must cap <= 60, got {}", h_rep.score);
+    assert_ne!(h_rep.suggested_action, "sell");
+
+    // 4. Wand with 0 open Suffixes and no +Skills must NOT produce Exalt step in CraftPlan
+    let bricked_wand_raw = "\
+Item Class: Wands
+Rarity: Rare
+Doom Sign
+Withered Wand
+--------
+Item Level: 80
+--------
+{ Prefix Modifier \"Warlock's\" (Tier: 3) }
+42(42-46)% more Spell Damage
+{ Prefix Modifier \"Blue\" (Tier: 1) }
++150(150-164) to maximum Mana
+{ Suffix Modifier \"of Valour\" (Tier: 3) }
+Gain 47(41-53) Life per enemy killed
+{ Suffix Modifier \"of the Hearth\" (Tier: 1) }
+20(18-22)% increased Mana Regeneration Rate
+15% increased Light Radius
+{ Suffix Modifier \"of Splintering\" (Tier: 2) }
+Spell Skills have a 10(10-15)% chance to fire 2 additional Projectiles";
+    let b_wand = parse_item(bricked_wand_raw).unwrap();
+    let bw_rep = score_rare_item(&b_wand);
+    let bw_plan = build_craft_plan(&b_wand, Some(bw_rep.score), &bw_rep.breakdown, &sample_prices, &empty_icons, "ru");
+    assert!(bw_plan.is_none(), "Wand with 0S and no +Skills must not suggest Exalt in CraftPlan");
+    let regen_f = bw_rep.breakdown.iter().find(|f| f.label.contains("Mana Regeneration")).unwrap();
+    assert_eq!(regen_f.quality, RollQuality::Mid, "Hybrid 20% Mana Regen must stay Mid");
+    let splin_f = bw_rep.breakdown.iter().find(|f| f.label.contains("2 additional Projectiles")).unwrap();
+    assert_eq!(splin_f.min_value, Some(10.0));
+    assert_eq!(splin_f.max_value, Some(15.0));
+
+    // 5. Wand with +3 Fire Spell Skills and 0P / 2S must NOT list +Spell Lvls in Suffix targets
+    let good_wand_raw = "\
+Item Class: Wands
+Rarity: Rare
+Hate Branch
+Searing Wand
+--------
+Item Level: 80
+--------
+{ Prefix Modifier \"Pyromancer's\" (Tier: 2) }
++3 to Level of all Fire Spell Skills
+{ Prefix Modifier \"Sparking\" (Tier: 2) }
+Gain 26(25-30)% of Damage as Extra Lightning Damage
+{ Prefix Modifier \"Spellweaver's\" (Tier: 3) }
+21(20-24)% more Spell Damage
++34(30-40) to maximum Mana
+{ Suffix Modifier \"of Valour\" (Tier: 1) }
+Gain 82(75-84) Life per enemy killed";
+    let g_wand = parse_item(good_wand_raw).unwrap();
+    let gw_rep = score_rare_item(&g_wand);
+    let gw_plan = build_craft_plan(&g_wand, Some(gw_rep.score), &gw_rep.breakdown, &sample_prices, &empty_icons, "en")
+        .expect("good wand plan");
+    let suf_step = gw_plan.primary.iter().find(|s| s.tag == "S").expect("suffix exalt");
+    assert!(!suf_step.text.contains("+Spell Lvls"), "Wand Suffix must not list +Spell Lvls: {}", suf_step.text);
+
+    // 6. Craft Diff: Thorns is NEVER a useful stat; T2 +260 Armour is NEVER called a dead/weak mod
+    let mut hist = std::collections::VecDeque::new();
+    let chest_before = parse_item("\
+Класс предмета: Нательные доспехи
+Редкость: Редкий
+Вражеский покровитель
+Доспех поединщика
+--------
+Броня: 418
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Вечный\" (Уровень: 1) }
++226(225-250) к максимуму здоровья
+{ Суффикс \"тушения\" (Уровень: 2) }
+51(51-55)% уменьшение длительности поджога на вас
+{ Суффикс \"йети\" (Уровень: 5) }
++23(21-25)% к сопротивлению холоду
+{ Суффикс \"магмы\" (Уровень: 2) }
++39(36-40)% к сопротивлению огню").unwrap();
+    let cb_rep = score_rare_item(&chest_before);
+    assert!(compute_craft_diff(&mut hist, &chest_before, Some(cb_rep.score), Some(&cb_rep.grade), &cb_rep.breakdown, 100).is_none());
+
+    let chest_thorns = parse_item("\
+Класс предмета: Нательные доспехи
+Редкость: Редкий
+Вражеский покровитель
+Доспех поединщика
+--------
+Броня: 418
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Вечный\" (Уровень: 1) }
++226(225-250) к максимуму здоровья
+{ Префикс \"Шипастый\" (Уровень: 4) }
+От 32(30-40) до 53(50-60) физического урона шипами
+{ Суффикс \"тушения\" (Уровень: 2) }
+51(51-55)% уменьшение длительности поджога на вас
+{ Суффикс \"йети\" (Уровень: 5) }
++23(21-25)% к сопротивлению холоду
+{ Суффикс \"магмы\" (Уровень: 2) }
++39(36-40)% к сопротивлению огню").unwrap();
+    let ct_rep = score_rare_item(&chest_thorns);
+    let diff1 = compute_craft_diff(&mut hist, &chest_thorns, Some(ct_rep.score), Some(&ct_rep.grade), &ct_rep.breakdown, 110)
+        .expect("thorns diff");
+    assert_eq!(diff1.outcome, "miss");
+    assert!(!diff1.summary_ru.contains("Нужный стат"), "Thorns must not say Нужный стат: {}", diff1.summary_ru);
+
+    let chest_armour = parse_item("\
+Класс предмета: Нательные доспехи
+Редкость: Редкий
+Вражеский покровитель
+Доспех поединщика
+--------
+Броня: 678 (augmented)
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Вечный\" (Уровень: 1) }
++226(225-250) к максимуму здоровья
+{ Префикс \"Шипастый\" (Уровень: 4) }
+От 32(30-40) до 53(50-60) физического урона шипами
+{ Префикс \"Укреплённый\" (Уровень: 2) }
++260(220-270) к броне
+{ Суффикс \"тушения\" (Уровень: 2) }
+51(51-55)% уменьшение длительности поджога на вас
+{ Суффикс \"йети\" (Уровень: 5) }
++23(21-25)% к сопротивлению холоду
+{ Суффикс \"магмы\" (Уровень: 2) }
++39(36-40)% к сопротивлению огню").unwrap();
+    let ca_rep = score_rare_item(&chest_armour);
+    let diff2 = compute_craft_diff(&mut hist, &chest_armour, Some(ca_rep.score), Some(&ca_rep.grade), &ca_rep.breakdown, 120)
+        .expect("armour diff");
+    assert!(!diff2.summary_ru.contains("слабый/мёртвый мод"), "T2 +260 Armour must not say dead mod: {}", diff2.summary_ru);
+}

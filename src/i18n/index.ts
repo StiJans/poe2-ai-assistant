@@ -251,7 +251,7 @@ export const translations = {
     verdictTrash: "МУСОР",
     verdictSell: "ЦЕННОЕ",
     verdictCraft: "ПОД КРАФТ",
-    verdictKeep: "ГОДНОЕ",
+    verdictKeep: "ПРОХОДНОЕ",
     livePrice: "Рынок",
     threshold: "Порог",
     craftTip: "Крафт",

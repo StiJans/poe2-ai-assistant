@@ -69,7 +69,7 @@ jobs:
 
             - **Windows**: Download the `.exe` (NSIS) or `.msi` installer.
             - **Linux**: Download `.AppImage` or `.deb`.
-            - **macOS**: Download `.dmg` (Apple Silicon `aarch64` or Intel `x86_64`).
+            - **macOS**: Download `.dmg` (Apple Silicon `aarch64`).
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

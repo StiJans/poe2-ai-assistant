@@ -111,6 +111,8 @@ pub struct CheckResult {
     pub item: ParsedItem,
     pub market_price: Option<CachedPrice>,
     pub divine_to_exalted: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chaos_to_exalted: Option<f64>,
     pub verdict: ItemVerdict,
     pub build_fit: Option<BuildFitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +216,11 @@ async fn run_item_evaluation(
                 || (chrono::Utc::now().timestamp() - p.updated_at) < 1800
         });
     let div_rate = meta.as_ref().map(|m| m.divine_to_exalted);
+    let chaos_rate = state
+        .storage
+        .lookup_price(&settings.league, "Chaos Orb")
+        .map(|p| p.exalted_value)
+        .filter(|&v| v.is_finite() && v > 0.0);
 
     let api_key = load_api_key();
     let lang = resolve_response_lang(&settings, Some(item.locale));
@@ -400,6 +407,7 @@ async fn run_item_evaluation(
         item,
         market_price,
         divine_to_exalted: div_rate,
+        chaos_to_exalted: chaos_rate,
         verdict,
         build_fit,
         craft_plan,

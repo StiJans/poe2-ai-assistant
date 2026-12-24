@@ -516,11 +516,24 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // Hybrid Life bonus: when flat + hybrid Life split across 2 mods (e.g. +51 and +26 = +77 Life),
     // restore the missing points compared to evaluating the combined Life pool directly.
     if life_mod_count >= 2 {
-        let combined_life_pts: i32 = if max_life >= (90.0 * scale).max(38.0) {
+        let (top_l, good_l, mid_l) = if slot.is_body && scale >= 0.85 {
+            (
+                (175.0 * scale).max(60.0),
+                (130.0 * scale).max(45.0),
+                (85.0 * scale).max(30.0),
+            )
+        } else {
+            (
+                (90.0 * scale).max(38.0),
+                (65.0 * scale).max(26.0),
+                (40.0 * scale).max(16.0),
+            )
+        };
+        let combined_life_pts: i32 = if max_life >= top_l {
             20
-        } else if max_life >= (65.0 * scale).max(26.0) {
+        } else if max_life >= good_l {
             14
-        } else if max_life >= (40.0 * scale).max(16.0) {
+        } else if max_life >= mid_l {
             7
         } else {
             2
@@ -690,6 +703,35 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     {
         final_score = final_score.min(78);
     }
+    // Single-resist endgame armour (<45% total res) without Crit, IIR, Attack Speed, Spirit, +Skills,
+    // or high defence caps at Rank B (60/100) so 1-exalt helmets/gloves don't jump into VALUABLE (68).
+    let has_armour_chase_suffix = item.mods.iter().any(|m| {
+        let l = m.text.to_lowercase();
+        l.contains("attack speed")
+            || l.contains("скорости атаки")
+            || l.contains("critical")
+            || l.contains("критическ")
+            || l.contains("rarity of items")
+            || l.contains("редкости найденных")
+            || l.contains("adds ")
+            || l.contains("добавляет ")
+            || l.contains("chaos resistance")
+            || l.contains("сопротивлению хаосу")
+    });
+    if !is_leveling
+        && slot.is_armour_slot
+        && !slot.is_boots
+        && !has_spirit_roll
+        && !has_armour_chase_suffix
+        && plus_skills < 1.0
+        && total_res < 45.0
+        && top_roll_count < 3
+        && ar < 750
+        && ev < 750
+        && es < 280
+    {
+        final_score = final_score.min(60);
+    }
 
     // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares
     // with Rank B+ (score >= 48), at least 2 strong explicit rolls, and unbricked core slots.
@@ -762,14 +804,14 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         } else if has_open {
             (
                 "keep",
-                format!("Rank {grade} ({final_score}/100): usable temporary gear if better than equipped; not worth spending Exalts."),
-                format!("Ранг {grade} ({final_score}/100): временный вариант для себя (если лучше текущего). Тратить Экзальты невыгодно."),
+                format!("Rank {grade} ({final_score}/100): self-use or budget filler only. Unlikely to sell; not worth Exalts, disenchant if not an upgrade."),
+                format!("Ранг {grade} ({final_score}/100): проходная вещь для себя. На продажу слабое, Экзальты не окупятся; если не апгрейд, распыляй."),
             )
         } else {
             (
                 "keep",
-                format!("Rank {grade} ({final_score}/100): solid mid-tier gear for self-use or budget sale."),
-                format!("Ранг {grade} ({final_score}/100): хороший рабочий предмет для себя или бюджетной продажи."),
+                format!("Rank {grade} ({final_score}/100): mid-tier self-use or budget gear. Disenchant if not an upgrade."),
+                format!("Ранг {grade} ({final_score}/100): проходная вещь для себя или бюджетного слота. Если не апгрейд, распыляй."),
             )
         }
     } else {

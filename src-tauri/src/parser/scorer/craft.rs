@@ -228,6 +228,9 @@ pub fn compute_craft_diff(
         .count();
     let is_useful_stat_family = |label: &str| -> bool {
         let low = label.to_lowercase();
+        if low.contains("thorns") || low.contains("шипами") {
+            return false;
+        }
         [
             "maximum life",
             "максимуму здоровья",
@@ -245,6 +248,7 @@ pub fn compute_craft_diff(
             "уклонения",
             "armour",
             "брони",
+            "броне",
             "energy shield",
             "энергетического щита",
             "to spirit",
@@ -263,24 +267,28 @@ pub fn compute_craft_diff(
             "уровню всех",
             "rarity of items",
             "редкости найденных",
+            "leech",
+            "похищается",
         ]
         .iter()
         .any(|kw| low.contains(kw))
     };
     let added_useful_low_roll = added_factors.iter().find(|f| {
         !matches!(f.quality, RollQuality::Top | RollQuality::Good)
+            && f.tier.is_none_or(|t| t >= 3)
             && ((f.points >= 4
                 && f.quality == RollQuality::Mid
                 && (f.roll_pct.is_some_and(|p| p <= 25) || f.tier.is_some_and(|t| t >= 4)))
                 || (is_useful_stat_family(&f.label)
-                    && (f.tier.is_some_and(|t| t >= 4)
-                        || f.roll_pct.is_some_and(|p| p <= 35)
-                        || f.is_hybrid)))
+                    && (f.tier.is_some_and(|t| t >= 4) || f.roll_pct.is_some_and(|p| p <= 35))))
     });
     let added_dead_count = added_factors
         .iter()
         .filter(|f| f.points <= 2 && f.quality == RollQuality::Weak)
         .count();
+    let added_useful_high_tier = added_factors
+        .iter()
+        .any(|f| is_useful_stat_family(&f.label) && f.tier.is_some_and(|t| t <= 3));
 
     let (outcome, summary_en, summary_ru) = if score_delta >= 8
         || (added_good_count > 0 && score_delta >= 0)
@@ -317,6 +325,18 @@ pub fn compute_craft_diff(
             ),
             format!(
                 "Оценка {} -> {} ({:+}) · Нужный стат, но слабый ролл{tier_tag}",
+                prev.score, score_val, score_delta
+            ),
+        )
+    } else if score_delta <= -4 && added_dead_count == 0 && added_useful_high_tier {
+        (
+            "neutral".to_string(),
+            format!(
+                "Score {} -> {} ({:+}) · Slot filled, overall base stays weak",
+                prev.score, score_val, score_delta
+            ),
+            format!(
+                "Оценка {} -> {} ({:+}) · Слот закрыт, но база осталась слабой",
                 prev.score, score_val, score_delta
             ),
         )
@@ -651,16 +671,27 @@ pub fn build_craft_plan(
         return None;
     }
     let weapon_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);
+    let has_plus_skills = has_mod(&[
+        "level of all",
+        "уровню всех",
+        "уровню умений",
+        "уровню камней",
+    ]);
+    let caster_suffixes_bricked =
+        slot.is_caster && !slot.is_sceptre && !has_plus_skills && open_s == 0 && score < 65;
     let worth_crafting = has_open
         && ilvl >= 70
         && score >= 48
         && strong_explicit >= 2
+        && !caster_suffixes_bricked
         && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
 
     // 3. Quality projection (Whetstones / Armourer's Scraps)
-    if item.quality.unwrap_or(0) < 15 {
+    // Phase-gated: never recommend spending Quality currency while the item still has open crafting
+    // slots (CRAFT phase), and require genuinely strong Body Armour defences before spending Scraps.
+    if !worth_crafting && item.quality.unwrap_or(0) < 15 {
         if let Some(ws) = &item.weapon_stats {
-            if ws.physical_dps >= 120.0 && score >= 48 {
+            if ws.physical_dps >= 160.0 && score >= 62 {
                 let cur_q = item.quality.unwrap_or(0) as f64;
                 let mult = 1.20 / (1.0 + cur_q / 100.0);
                 let proj = (ws.physical_dps * mult + ws.elemental_dps).round();
@@ -678,10 +709,16 @@ pub fn build_craft_plan(
                     ));
                 }
             }
-        } else if slot.is_armour_slot && score >= 55 {
-            let has_def = item.defences.armour.unwrap_or(0) >= 200
-                || item.defences.evasion.unwrap_or(0) >= 200
-                || item.defences.energy_shield.unwrap_or(0) >= 120;
+        } else if slot.is_armour_slot && score >= 74 {
+            let has_def = if slot.is_body {
+                item.defences.armour.unwrap_or(0) >= 800
+                    || item.defences.evasion.unwrap_or(0) >= 800
+                    || item.defences.energy_shield.unwrap_or(0) >= 350
+            } else {
+                item.defences.armour.unwrap_or(0) >= 350
+                    || item.defences.evasion.unwrap_or(0) >= 350
+                    || item.defences.energy_shield.unwrap_or(0) >= 180
+            };
             if has_def {
                 primary.push(mk_step(
                     "scrap",
@@ -703,6 +740,7 @@ pub fn build_craft_plan(
         let has_life_mod = has_mod(&["to maximum life", "к максимуму здоровья"]);
         let has_ms_mod = has_mod(&["movement speed", "скорости передвижения"]);
         let has_spirit_mod = has_mod(&["to spirit", "к духу"]);
+        let is_focus = slot.poe2db_slot == Some("focus");
         let (def_en, def_ru) = match (
             item.defences.armour.unwrap_or(0) > 0,
             item.defences.evasion.unwrap_or(0) > 0,
@@ -719,11 +757,40 @@ pub fn build_craft_plan(
 
         let p_targets: (String, String) = if slot.is_attack_weapon {
             ("Flat / % Damage".to_string(), "Плоский / % урон".to_string())
+        } else if slot.is_sceptre {
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_spirit_mod {
+                en.push("Spirit");
+                rv.push("Дух");
+            }
+            en.push("Allies Dmg");
+            rv.push("Урон союзников");
+            en.push("Mana");
+            rv.push("Мана");
+            (en.join(" · "), rv.join(" · "))
+        } else if is_focus {
+            let mut en = vec!["Energy Shield"];
+            let mut rv = vec!["Энергощит"];
+            if !has_plus_skills {
+                en.push("+Spell Lvls");
+                rv.push("+Уровни чар");
+            }
+            en.push("Spell Dmg");
+            rv.push("Урон чар");
+            (en.join(" · "), rv.join(" · "))
         } else if slot.is_caster {
-            (
-                "Spell Dmg · Extra Dmg · Spirit".to_string(),
-                "Урон чар · Доп. урон · Дух".to_string(),
-            )
+            let mut en = Vec::new();
+            let mut rv = Vec::new();
+            if !has_plus_skills {
+                en.push("+Spell Lvls");
+                rv.push("+Уровни чар");
+            }
+            en.push("Spell Dmg");
+            rv.push("Урон чар");
+            en.push("Extra Dmg");
+            rv.push("Доп. урон");
+            (en.join(" · "), rv.join(" · "))
         } else if slot.is_quiver {
             (
                 "Bow Dmg · Flat Dmg · Life".to_string(),
@@ -799,8 +866,12 @@ pub fn build_craft_plan(
 
         let s_targets = if slot.is_attack_weapon {
             ("Attack Speed · Crit · +Skills", "Скорость атаки · Крит · +Уровни")
+        } else if slot.is_sceptre {
+            ("Allies Speed / Crit · +Minion Lvls", "Скор. / Крит союзников · +Приспешники")
+        } else if is_focus {
+            ("Cast Speed · Spell Crit · Resists", "Скор. каста · Крит чар · Резисты")
         } else if slot.is_caster {
-            ("+Spell Lvls · Cast Speed · Crit", "+Уровни чар · Скор. каста · Крит")
+            ("Cast Speed · Spell Crit · Mana Regen", "Скор. каста · Крит чар · Реген маны")
         } else if slot.is_quiver {
             ("+Proj Lvls · Atk Speed · Crit", "+Уровни снарядов · Скор. атаки · Крит")
         } else if slot.is_gloves {
@@ -821,13 +892,23 @@ pub fn build_craft_plan(
                 ("LightningDamage", 45.0),
                 ("IncreasedWeaponElementalDamagePercent", 50.0),
             ]
+        } else if is_focus {
+            &[
+                ("BaseLocalDefences", 40.0),
+                ("DefencesPercent", 50.0),
+                ("IncreaseSocketedGemLevel", 2.0),
+                ("WeaponCasterDamagePrefix", 30.0),
+            ]
         } else if slot.is_caster {
             &[
                 ("WeaponCasterDamagePrefix", 30.0),
                 ("SpellDamageAndMana", 15.0),
                 ("IncreaseSocketedGemLevel", 2.0),
+                ("FireDamage", 18.0),
+                ("ColdDamage", 18.0),
+                ("LightningDamage", 18.0),
                 ("BaseSpirit", 35.0),
-                ("IncreasedMana", 90.0),
+                ("IncreasedMana", 110.0),
             ]
         } else if slot.is_quiver {
             &[
@@ -888,9 +969,18 @@ pub fn build_craft_plan(
                 ("IncreaseSocketedGemLevel", 2.0),
                 ("AdditionalArrows", 1.0),
             ]
+        } else if is_focus {
+            &[
+                ("IncreasedCastSpeed", 14.0),
+                ("SpellCriticalStrikeChanceIncrease", 30.0),
+                ("CriticalStrikeMultiplier", 18.0),
+                ("FireResistance", 26.0),
+                ("ColdResistance", 26.0),
+                ("LightningResistance", 26.0),
+                ("ChaosResistance", 14.0),
+            ]
         } else if slot.is_caster {
             &[
-                ("IncreaseSocketedGemLevel", 2.0),
                 ("IncreasedCastSpeed", 16.0),
                 ("SpellCriticalStrikeChanceIncrease", 35.0),
                 ("CriticalStrikeMultiplier", 20.0),
@@ -1135,7 +1225,10 @@ pub fn build_craft_plan(
             0
         };
     let rune_count = item.mods.iter().filter(|m| m.kind == ModKind::Rune).count() as u32;
-    let needs_sockets = max_expected_sockets > 0 && item.sockets < max_expected_sockets && score >= 58;
+    let needs_sockets = !worth_crafting
+        && max_expected_sockets > 0
+        && item.sockets < max_expected_sockets
+        && score >= 74;
     if needs_sockets {
         primary.push(mk_step(
             "artificer",
@@ -1148,7 +1241,7 @@ pub fn build_craft_plan(
             "Adds a Rune/Soul Core socket to weapons or armour. Always do this before Vaal Orb.",
             "Добавляет гнездо под Руну или Ядро души. Всегда делайте это ДО сферы Ваал.",
         ));
-    } else if item.sockets > rune_count && score >= 55 {
+    } else if !worth_crafting && item.sockets > rune_count && score >= 68 {
         let empty = item.sockets - rune_count;
         let sock_en = if empty == 1 { "1 empty socket" } else { &format!("{empty} empty sockets") };
         let (hint_en, hint_ru) = if slot.is_weapon {
@@ -1179,7 +1272,7 @@ pub fn build_craft_plan(
     }
 
     let has_enchant = item.mods.iter().any(|m| m.kind == ModKind::Enchant);
-    let needs_anoint = slot.is_amulet && !has_enchant && score >= 62;
+    let needs_anoint = !worth_crafting && slot.is_amulet && !has_enchant && score >= 72;
     if needs_anoint {
         primary.push(mk_step(
             "anoint",
@@ -1196,7 +1289,7 @@ pub fn build_craft_plan(
 
     let can_have_std_quality = slot.is_weapon || slot.is_armour_slot;
     let needs_quality = can_have_std_quality && item.quality.unwrap_or(0) < 15;
-    if item.open_prefixes == Some(0) && item.open_suffixes == Some(0) && score >= 68 {
+    if item.open_prefixes == Some(0) && item.open_suffixes == Some(0) && score >= 80 {
         let pre_vaal_note = if needs_anoint {
             (
                 "6/6 full: Anoint with Distilled Emotions before Vaal, or sell as-is",

@@ -1480,6 +1480,7 @@ function ResultCard({
     item,
     market_price,
     divine_to_exalted,
+    chaos_to_exalted,
     verdict,
     build_fit,
     craft_plan,
@@ -1558,16 +1559,33 @@ function ResultCard({
         !isLocalArmourDefenceMod(f.label)
     );
     const isBoots = /boot|сапог|ботин/i.test(item.item_class);
+    const isBodyOrAmulet = /body|доспех|amulet|амулет/i.test(item.item_class);
+    const isCasterItem = /wand|жезл|staff|stave|посох|focus|foci|фокус/i.test(item.item_class);
     const strong = filterable.filter(
       (f) =>
         f.quality === "top" ||
         f.quality === "good" ||
-        (isBoots && /movement speed|скорости передвижения/i.test(f.label))
+        (isBoots && /movement speed|скорости передвижения/i.test(f.label)) ||
+        (isBodyOrAmulet &&
+          /to spirit|к духу/i.test(f.label) &&
+          (parseSingleNumberStat(f.label)?.value ?? 0) >= 35)
     );
     const hasDpsFilter = Boolean(item.weapon_stats && item.weapon_stats.total_dps >= 150);
     // On high-DPS weapons, Equipment DPS >= 85% already anchors the search; only auto-check truly
     // strong extra mods (+Skills, Crit, Arrows) instead of falling back to Mid utility like Life on Kill.
-    const pool = hasDpsFilter || strong.length >= 2 ? strong : filterable;
+    const rawPool = hasDpsFilter || strong.length >= 2 ? strong : filterable;
+    // On caster weapons/foci, prefer Cast Speed over single Attributes (+Int) when auto-selecting top 3 Trade filters.
+    const pool = isCasterItem
+      ? [...rawPool].sort((a, b) => {
+          const prio = (lbl: string) =>
+            /cast speed|скорости сотворения/i.test(lbl)
+              ? -1
+              : /to (intelligence|strength|dexterity)|к (интеллекту|силе|ловкости)/i.test(lbl)
+                ? 1
+                : 0;
+          return prio(a.label) - prio(b.label);
+        })
+      : rawPool;
     // Count all Elemental Resistances as ONE Trade filter slot (they merge into pseudo_total_elemental_resistance),
     // so triple-res gear auto-selects Life + all 3 resists on the first click!
     const chosen: string[] = [];
@@ -1652,10 +1670,37 @@ function ResultCard({
           ? `${Math.round(v)}`
           : v.toFixed(1);
 
+  const approxChaosRate =
+    chaos_to_exalted && chaos_to_exalted > 1 ? chaos_to_exalted : null;
+
+  // Smart Chaos display (Variant A): when Trade listings are predominantly priced in Chaos (>=50%)
+  // and the median sits between 1.5 chaos and 1 divine, display in Chaos (with ~ex equivalent below).
+  const preferChaosDisplay = Boolean(
+    approxChaosRate &&
+      tradeResult &&
+      tradeResult.listings.length > 0 &&
+      tradeResult.median_exalted >= approxChaosRate * 1.5 &&
+      (!approxDivRate || tradeResult.median_exalted < approxDivRate) &&
+      tradeResult.listings.filter((l) => l.price_currency.toLowerCase() === "chaos").length * 2 >=
+        tradeResult.listings.length
+  );
+
   const fmtAdaptivePrice = (ex: number) => {
     if (approxDivRate && approxDivRate > 1 && ex >= approxDivRate) {
       const d = ex / approxDivRate;
       return `~${d >= 10 ? d.toFixed(1) : d.toFixed(2)} div`;
+    }
+    return `~${fmtExNum(ex)} ex`;
+  };
+
+  const fmtTradePrice = (ex: number) => {
+    if (approxDivRate && approxDivRate > 1 && ex >= approxDivRate) {
+      const d = ex / approxDivRate;
+      return `~${d >= 10 ? d.toFixed(1) : d.toFixed(2)} div`;
+    }
+    if (preferChaosDisplay && approxChaosRate && ex >= approxChaosRate) {
+      const c = ex / approxChaosRate;
+      return `~${fmtExNum(c)} chaos`;
     }
     return `~${fmtExNum(ex)} ex`;
   };
@@ -1670,9 +1715,20 @@ function ResultCard({
     return src;
   };
 
+  // Guard against false golden Rank S promotion when an over-filtered search has <10 listings,
+  // a floor listing at or below threshold (e.g. 1 ex), and an extreme outlier spread (e.g. 1 ex -> 2 div).
+  const unreliableOverfiltered = Boolean(
+    tradeResult &&
+      tradeResult.total_matches < 10 &&
+      tradeResult.min_exalted > 0 &&
+      tradeResult.min_exalted <= minThreshold &&
+      tradeResult.max_exalted > tradeResult.min_exalted * 4.0
+  );
+
   // Sync verdict, rank emblem, and header price BOTH up and down when live Trade results arrive.
   const promotedToSell = Boolean(
     !item.unidentified &&
+      !unreliableOverfiltered &&
       tradeResult &&
       tradeResult.sample_count >= 1 &&
       tradeResult.median_exalted >= minThreshold
@@ -1695,7 +1751,10 @@ function ResultCard({
       : activeVerdict.action;
   const gradeRank: Record<string, number> = { D: 0, C: 1, B: 2, A: 3, S: 4 };
   const tradeImpliedGrade =
-    tradeResult && tradeResult.sample_count >= 3 && tradeResult.total_matches >= 5
+    tradeResult &&
+    !unreliableOverfiltered &&
+    tradeResult.sample_count >= 3 &&
+    tradeResult.total_matches >= 5
       ? approxDivRate && tradeResult.median_exalted >= approxDivRate
         ? "S"
         : tradeResult.median_exalted >= Math.max(20, minThreshold * 4)
@@ -1721,11 +1780,11 @@ function ResultCard({
     !activeVerdict.from_ai && tradeResult && (promotedToSell || demotedByCheapTrade)
       ? promotedToSell
         ? isUiRu
-          ? `Живой Trade подтверждает ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): не ниже порога продажи (${minThreshold} ex).`
-          : `Live Trade confirms ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} ${tradeResult.total_matches === 1 ? "listing" : "listings"}), meets your ${minThreshold} ex sell threshold.`
+          ? `Живой Trade подтверждает ${fmtTradePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): не ниже порога продажи (${minThreshold} ex).`
+          : `Live Trade confirms ${fmtTradePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} ${tradeResult.total_matches === 1 ? "listing" : "listings"}), meets your ${minThreshold} ex sell threshold.`
         : isUiRu
-          ? `Живой Trade показывает ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): ниже порога продажи (${minThreshold} ex).`
-          : `Live Trade shows ${fmtAdaptivePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} listings), below your ${minThreshold} ex sell threshold.`
+          ? `Живой Trade показывает ${fmtTradePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} лотов): ниже порога продажи (${minThreshold} ex).`
+          : `Live Trade shows ${fmtTradePrice(tradeResult.median_exalted)} (${tradeResult.total_matches} listings), below your ${minThreshold} ex sell threshold.`
       : null;
   const displayedSummary = liveTradeSummary ?? activeVerdict.summary;
   const effectiveLabel = promotedToSell
@@ -1840,7 +1899,7 @@ function ResultCard({
     if (item.base_type !== item.name) lines.push(item.base_type);
     const liveTradeSuffix =
       tradeResult && tradeResult.sample_count > 0
-        ? ` | Trade ${fmtAdaptivePrice(tradeResult.median_exalted)}`
+        ? ` | Trade ${fmtTradePrice(tradeResult.median_exalted)}`
         : market_price
           ? ` | ${market_price.exalted_value.toFixed(1)} ex`
           : "";
@@ -2188,10 +2247,11 @@ function ResultCard({
         {tradeResult && tradeResult.sample_count > 0 ? (
           <div className="text-right">
             <div className="text-base font-bold text-[#f0d084]">
-              {fmtAdaptivePrice(tradeResult.median_exalted)}
+              {fmtTradePrice(tradeResult.median_exalted)}
             </div>
             <div className="text-[11px] text-[#948c80]">
-              {approxDivRate && tradeResult.median_exalted >= approxDivRate
+              {(approxDivRate && tradeResult.median_exalted >= approxDivRate) ||
+              (preferChaosDisplay && approxChaosRate && tradeResult.median_exalted >= approxChaosRate)
                 ? `~${Math.round(tradeResult.median_exalted)} ex · `
                 : approxDivRate && tradeResult.median_exalted >= approxDivRate * 0.5
                   ? `~${(tradeResult.median_exalted / approxDivRate).toFixed(2)} div · `
@@ -2627,7 +2687,7 @@ function ResultCard({
                         fullRange: parts.map((p) => p.replace("-", "–")).join(" / "),
                       };
                     }
-                    const pairMatch = /^(-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)$/.exec(
+                    const pairMatch = /^([+-]?\d+(?:\.\d+)?)\s*[-–]\s*([+-]?\d+(?:\.\d+)?)$/.exec(
                       m.roll_range.trim()
                     );
                     const lo = pairMatch ? pairMatch[1] : undefined;
@@ -2709,11 +2769,12 @@ function ResultCard({
           const wideSpread =
             !fewListings &&
             tradeResult.min_exalted > 0 &&
-            tradeResult.max_exalted > tradeResult.min_exalted * 4.0;
+            tradeResult.max_exalted > tradeResult.min_exalted * 4.0 &&
+            tradeResult.max_exalted - tradeResult.min_exalted >= 15;
           const reliable = !fewListings && !wideSpread && tradeResult.min_exalted > 0;
-          const minPriceStr = fmtAdaptivePrice(tradeResult.min_exalted);
-          const medPriceStr = fmtAdaptivePrice(tradeResult.median_exalted);
-          const maxPriceStr = fmtAdaptivePrice(tradeResult.max_exalted);
+          const minPriceStr = fmtTradePrice(tradeResult.min_exalted);
+          const medPriceStr = fmtTradePrice(tradeResult.median_exalted);
+          const maxPriceStr = fmtTradePrice(tradeResult.max_exalted);
           const ru = isUiRu;
           const baseFilters = tradeResult.base_filters ?? [];
 
@@ -2955,9 +3016,31 @@ function ResultCard({
             if (effectiveAction === "trash") {
               return null;
             }
+            // Live-Trade ROI filter: hide expensive finishing steps (e.g. ~5.5 ex Vaal / ~2.2 ex Scraps)
+            // when live Trade confirms the whole item is worth too little to justify the currency cost.
+            const liveMed =
+              tradeResult && tradeResult.sample_count > 0 && tradeResult.median_exalted > 0
+                ? tradeResult.median_exalted
+                : null;
+            const keepStep = (step: CraftStep) => {
+              if (liveMed === null) return true;
+              const isFinishStep = ["Q", "R", "A", "F"].includes(step.tag);
+              if (isFinishStep && liveMed < Math.max(minThreshold * 2, 10)) {
+                return false;
+              }
+              if (step.price_ex && step.price_ex > liveMed * 0.4) {
+                return false;
+              }
+              return true;
+            };
+            const filteredPrimary = craft_plan.primary.filter(keepStep);
+            const filteredAdvanced = (craft_plan.advanced ?? []).filter(keepStep);
+            if (filteredPrimary.length === 0 && filteredAdvanced.length === 0) {
+              return null;
+            }
             return (
               <CraftPlanBlock
-                plan={craft_plan}
+                plan={{ primary: filteredPrimary, advanced: filteredAdvanced }}
                 ru={isUiRu}
                 fmtPrice={fmtAdaptivePrice}
               />
