@@ -544,8 +544,18 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     }
 
     // 5. Slot-specific sanity checks & synergies
+    let boots_no_ms_bricked = slot.is_boots
+        && !is_leveling
+        && move_speed < (10.0 * scale).max(5.0)
+        && item.open_prefixes == Some(0);
     if slot.is_boots && move_speed < (10.0 * scale).max(5.0) {
-        let pen = if is_leveling { -12 } else { -20 };
+        let pen = if is_leveling {
+            -12
+        } else if boots_no_ms_bricked {
+            -30
+        } else {
+            -20
+        };
         raw_score += pen as i32;
         let lbl = if item.locale == crate::parser::GameLocale::Ru {
             "Нет скорости передвижения на сапогах".to_string()
@@ -553,6 +563,58 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             "No Movement Speed on Boots".to_string()
         };
         breakdown.push(ScoreFactor::plain(lbl, pen, RollQuality::Penalty, None));
+    }
+
+    // 5a. Jewels (max 4 mods: 2P/2S): scale strong synergistic combos and penalize clashing archetypes
+    // (e.g. Minions + Daggers/Bows/Traps, or incompatible weapon classes on one jewel).
+    let mut jewel_archetype_clash = false;
+    let mut strong_jewel_mods: usize = 0;
+    if slot.is_jewel {
+        strong_jewel_mods = breakdown
+            .iter()
+            .filter(|f| f.points >= 10 && !f.label.starts_with("Base ilvl"))
+            .count();
+        let has_minion = item.mods.iter().any(|m| {
+            let l = m.text.to_lowercase();
+            l.contains("minion") || l.contains("приспешн") || l.contains("теней")
+        });
+        let has_attack_specific = item.mods.iter().any(|m| {
+            let l = m.text.to_lowercase();
+            l.contains("bow")
+                || l.contains("лук")
+                || l.contains("spear")
+                || l.contains("копь")
+                || l.contains("dagger")
+                || l.contains("кинжал")
+                || l.contains("crossbow")
+                || l.contains("арбалет")
+                || l.contains("attack speed")
+                || l.contains("скорости атаки")
+        });
+        let has_trap_or_spell_only = item.mods.iter().any(|m| {
+            let l = m.text.to_lowercase();
+            l.contains("trap")
+                || l.contains("ловуш")
+                || l.contains("cast speed")
+                || l.contains("скорости сотворения")
+                || l.contains("spell damage")
+                || l.contains("урона от чар")
+        });
+        jewel_archetype_clash =
+            (has_minion && (has_attack_specific || has_trap_or_spell_only))
+                || (has_attack_specific && has_trap_or_spell_only);
+        if jewel_archetype_clash {
+            raw_score -= 14;
+        } else if strong_jewel_mods >= 4 {
+            raw_score += 36;
+            highlights.push("4× Jewel Synergy".to_string());
+        } else if strong_jewel_mods == 3 {
+            raw_score += 24;
+            highlights.push("3× Jewel Synergy".to_string());
+        } else if strong_jewel_mods == 2 {
+            raw_score += 18;
+            highlights.push("2× Jewel Combo".to_string());
+        }
     }
 
     let good_or_top = breakdown
@@ -732,9 +794,58 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     {
         final_score = final_score.min(60);
     }
+    // Non-ES endgame armour (Armour/Evasion) with 0 Life, 0% Elemental Resists, and 0 open Prefixes
+    // is unsellable vendor trash unless it carries elite base defences or Gloves attack carry mods.
+    let has_ele_res = item.mods.iter().any(|m| {
+        let l = m.text.to_lowercase();
+        !l.contains("chaos")
+            && !l.contains("хаос")
+            && (l.contains("fire resistance")
+                || l.contains("cold resistance")
+                || l.contains("lightning resistance")
+                || l.contains("all elemental resistances")
+                || l.contains("сопротивлению огню")
+                || l.contains("сопротивлению холоду")
+                || l.contains("сопротивлению молнии")
+                || l.contains("сопротивлению всем стихиям"))
+    });
+    let has_gloves_attack_carry = slot.is_gloves
+        && item.mods.iter().any(|m| {
+            let l = m.text.to_lowercase();
+            l.contains("attack speed")
+                || l.contains("скорости атаки")
+                || l.contains("adds ")
+                || l.contains("добавляет ")
+        });
+    if !is_leveling
+        && slot.is_armour_slot
+        && !slot.has_base_es
+        && !slot.is_boots
+        && !has_spirit_roll
+        && !has_ele_res
+        && !has_gloves_attack_carry
+        && plus_skills < 1.0
+        && max_life < 10.0
+        && ar < 900
+        && ev < 900
+        && item.open_prefixes == Some(0)
+    {
+        final_score = final_score.min(42);
+    }
+    // Endgame Boots with 0% Movement Speed and 0 open Prefixes are permanently bricked (TRASH).
+    if boots_no_ms_bricked {
+        final_score = final_score.min(42);
+    }
 
     // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares
-    // with Rank B+ (score >= 48), at least 2 strong explicit rolls, and unbricked core slots.
+    // with Rank B+ (score >= 48), at least 2 strong explicit rolls, and unbricked core slots,
+    // OR on strong compatible 2-mod Magic Jewels (Regal Orb candidates).
+    let magic_jewel_regal = slot.is_jewel
+        && item.rarity == ItemRarity::Magic
+        && !item.corrupted
+        && !jewel_archetype_clash
+        && strong_jewel_mods >= 2
+        && final_score >= 46;
     let boots_ms_gamble = slot.is_boots
         && !item.corrupted
         && item.rarity == ItemRarity::Rare
@@ -747,14 +858,17 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // +Skills, Cast Speed, or Crit, so don't recommend Exalt-crafting weak 1P/0S bases.
     let caster_suffixes_bricked =
         slot.is_caster && !slot.is_sceptre && plus_skills < 1.0 && open_s == 0 && final_score < 65;
-    let worth_crafting = has_open
-        && item.rarity == ItemRarity::Rare
-        && ilvl >= 70
-        && final_score >= 48
-        && strong_explicit_rolls >= 2
-        && !body_prefixes_bricked
-        && !caster_suffixes_bricked
-        && (!slot.is_two_hand_attack || weapon_dps >= 280.0);
+    let worth_crafting = magic_jewel_regal
+        || (has_open
+            && item.rarity == ItemRarity::Rare
+            && ilvl >= 70
+            && final_score >= 48
+            && strong_explicit_rolls >= 2
+            && !body_prefixes_bricked
+            && !boots_no_ms_bricked
+            && !caster_suffixes_bricked
+            && !jewel_archetype_clash
+            && (!slot.is_two_hand_attack || weapon_dps >= 280.0));
 
     // Small open-slot potential bump (+4) only when truly worth crafting so bricking into dead mods drops score.
     if worth_crafting && !is_leveling {
@@ -783,11 +897,19 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             )
         }
     } else if worth_crafting {
-        (
-            "craft",
-            format!("Rank {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls and open slots, good Exalt candidate."),
-            format!("Ранг {grade} ({final_score}/100): чистая база ур. {ilvl} с сильными роллами и открытыми слотами, оправдан Экзальт."),
-        )
+        if magic_jewel_regal {
+            (
+                "craft",
+                format!("Rank {grade} ({final_score}/100): strong 2-mod Magic Jewel, worth a cheap Regal Orb to fish for a 3rd synergistic stat."),
+                format!("Ранг {grade} ({final_score}/100): сильный синий самоцвет с 2 синергичными модами, стоит кинуть Сферу царей (Regal)."),
+            )
+        } else {
+            (
+                "craft",
+                format!("Rank {grade} ({final_score}/100): clean ilvl {ilvl} base with strong rolls and open slots, good Exalt candidate."),
+                format!("Ранг {grade} ({final_score}/100): чистая база ур. {ilvl} с сильными роллами и открытыми слотами, оправдан Экзальт."),
+            )
+        }
     } else if boots_ms_gamble {
         (
             "craft",
@@ -804,14 +926,14 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         } else if has_open {
             (
                 "keep",
-                format!("Rank {grade} ({final_score}/100): self-use or budget filler only. Unlikely to sell; not worth Exalts, disenchant if not an upgrade."),
-                format!("Ранг {grade} ({final_score}/100): проходная вещь для себя. На продажу слабое, Экзальты не окупятся; если не апгрейд, распыляй."),
+                format!("Rank {grade} ({final_score}/100): filler gear for self-use. If not better than equipped, disenchant (not worth Exalts)."),
+                format!("Ранг {grade} ({final_score}/100): проходная вещь: если не лучше текущей экипировки, распыляй (Экзальты не окупятся)."),
             )
         } else {
             (
                 "keep",
-                format!("Rank {grade} ({final_score}/100): mid-tier self-use or budget gear. Disenchant if not an upgrade."),
-                format!("Ранг {grade} ({final_score}/100): проходная вещь для себя или бюджетного слота. Если не апгрейд, распыляй."),
+                format!("Rank {grade} ({final_score}/100): mid-tier filler gear. If not better than equipped, disenchant."),
+                format!("Ранг {grade} ({final_score}/100): проходная вещь: если не лучше текущей экипировки, можно распылить."),
             )
         }
     } else {

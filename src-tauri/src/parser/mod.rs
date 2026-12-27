@@ -521,6 +521,7 @@ fn non_explicit_header_kind(line: &str, spec: &LocaleSpec) -> Option<ModKind> {
     } else if t.contains(spec.enchant_header_marker)
         || t.contains("Enchant")
         || t.contains("Зачарование")
+        || t.contains("Улучшение")
     {
         Some(ModKind::Enchant)
     } else if t.contains("Rune") || t.contains("Руна") {

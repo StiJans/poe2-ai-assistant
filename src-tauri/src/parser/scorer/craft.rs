@@ -284,7 +284,11 @@ pub fn compute_craft_diff(
     });
     let added_dead_count = added_factors
         .iter()
-        .filter(|f| f.points <= 2 && f.quality == RollQuality::Weak)
+        .filter(|f| {
+            f.points <= 2
+                && f.quality == RollQuality::Weak
+                && !(f.is_hybrid && f.tier.is_some_and(|t| t <= 3))
+        })
         .count();
     let added_useful_high_tier = added_factors
         .iter()
@@ -312,22 +316,39 @@ pub fn compute_craft_diff(
         };
         ("win".to_string(), en, ru)
     } else if let Some(low_f) = added_useful_low_roll {
-        let tier_tag = low_f
-            .tier
-            .map(|t| format!(" (T{t})"))
-            .unwrap_or_default();
-        let out_kind = if score_delta < 0 { "miss" } else { "neutral" };
-        (
-            out_kind.to_string(),
-            format!(
-                "Score {} -> {} ({:+}) · Useful stat, but low roll{tier_tag}",
-                prev.score, score_val, score_delta
-            ),
-            format!(
-                "Оценка {} -> {} ({:+}) · Нужный стат, но слабый ролл{tier_tag}",
-                prev.score, score_val, score_delta
-            ),
-        )
+        let is_bottom_zero_roll =
+            low_f.points == 0 && low_f.roll_pct.is_some_and(|p| p <= 15) && score_delta <= -4;
+        if is_bottom_zero_roll {
+            (
+                "miss".to_string(),
+                format!(
+                    "Score {} -> {} ({:+}) · Miss: minimal roll",
+                    prev.score, score_val, score_delta
+                ),
+                format!(
+                    "Оценка {} -> {} ({:+}) · Мимо: минимальный ролл",
+                    prev.score, score_val, score_delta
+                ),
+            )
+        } else {
+            let tier_tag = low_f
+                .tier
+                .filter(|&t| t >= 4)
+                .map(|t| format!(" (T{t})"))
+                .unwrap_or_default();
+            let out_kind = if score_delta < 0 { "miss" } else { "neutral" };
+            (
+                out_kind.to_string(),
+                format!(
+                    "Score {} -> {} ({:+}) · Useful stat, but low roll{tier_tag}",
+                    prev.score, score_val, score_delta
+                ),
+                format!(
+                    "Оценка {} -> {} ({:+}) · Нужный стат, но слабый ролл{tier_tag}",
+                    prev.score, score_val, score_delta
+                ),
+            )
+        }
     } else if score_delta <= -4 && added_dead_count == 0 && added_useful_high_tier {
         (
             "neutral".to_string(),
@@ -340,29 +361,20 @@ pub fn compute_craft_diff(
                 prev.score, score_val, score_delta
             ),
         )
-    } else if score_delta <= -4 || (added_dead_count > 0 && added_good_count == 0) {
-        let en = if score_delta < 0 {
-            format!(
-                "Score {} -> {} ({:+}) · Missed: dead/weak mod",
-                prev.score, score_val, score_delta
-            )
+    } else if score_delta <= -4 || (added_dead_count > 0 && added_good_count == 0 && score_delta <= 0) {
+        let delta_str = if score_delta == 0 {
+            "0".to_string()
         } else {
-            format!(
-                "Score {} -> {} (0) · Missed: dead/weak mod",
-                prev.score, score_val
-            )
+            format!("{:+}", score_delta)
         };
-        let ru = if score_delta < 0 {
-            format!(
-                "Оценка {} -> {} ({:+}) · Мимо: слабый/мёртвый мод",
-                prev.score, score_val, score_delta
-            )
-        } else {
-            format!(
-                "Оценка {} -> {} (0) · Мимо: слабый/мёртвый мод",
-                prev.score, score_val
-            )
-        };
+        let en = format!(
+            "Score {} -> {} ({delta_str}) · Missed: dead/weak mod",
+            prev.score, score_val
+        );
+        let ru = format!(
+            "Оценка {} -> {} ({delta_str}) · Мимо: слабый/мёртвый мод",
+            prev.score, score_val
+        );
         ("miss".to_string(), en, ru)
     } else {
         (
@@ -523,6 +535,26 @@ pub fn build_craft_plan(
     let has_open = open_p > 0 || open_s > 0;
 
     if item.rarity == ItemRarity::Magic {
+        if slot.is_jewel && score >= 46 {
+            let strong_jewel = breakdown
+                .iter()
+                .filter(|f| f.points >= 10 && !f.label.starts_with("Base ilvl"))
+                .count();
+            if strong_jewel >= 2 {
+                primary.push(mk_step(
+                    "regal",
+                    "Regal Orb",
+                    "Regal Orb",
+                    "Сфера царей",
+                    "A",
+                    "Upgrade strong 2-mod Magic Jewel to Rare (then Exalt if 3rd hits)".to_string(),
+                    "Улучшить сильный синий самоцвет в редкий (дальше Экзальт при удачном 3-м моде)".to_string(),
+                    "Upgrades a 2-mod Magic Jewel to Rare, adding a 3rd modifier for a fraction of an Exalt.",
+                    "Улучшает синий самоцвет с 2 сильными модами до редкого (добавляет 3-й мод за копейки).",
+                ));
+                return Some(CraftPlan { primary, advanced });
+            }
+        }
         let has_t1_t2_top = breakdown.iter().any(|f| {
             f.tier.is_some_and(|t| t <= 2) && matches!(f.quality, RollQuality::Top | RollQuality::Good)
         });
@@ -662,12 +694,15 @@ pub fn build_craft_plan(
         return Some(CraftPlan { primary, advanced });
     }
 
-    // Strict ROI guard: never suggest spending currency on low-score or prefix-bricked gear.
+    // Strict ROI guard: never suggest spending currency on low-score, prefix-bricked, or 0P no-MS boots.
     let body_bricked = breakdown.iter().any(|f| {
         f.quality == RollQuality::Penalty
             && (f.label.contains("0 open Prefixes") || f.label.contains("0 свободных префиксов"))
     });
-    if score < 48 || body_bricked {
+    let boots_no_ms_bricked = slot.is_boots
+        && !has_mod(&["movement speed", "скорости передвижения"])
+        && item.open_prefixes == Some(0);
+    if score < 48 || body_bricked || boots_no_ms_bricked {
         return None;
     }
     let weapon_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);

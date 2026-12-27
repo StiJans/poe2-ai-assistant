@@ -368,14 +368,15 @@ pub(crate) fn evaluate_mod_roll(
                 out.quality = RollQuality::Mid;
             }
         } else if slot.is_jewel {
-            if val >= 5.0 {
+            // PoE 2 Jewels roll 2-4% Attack/Cast Speed: 4% is a 100% max roll.
+            if val >= 4.0 {
                 out.points = 16;
                 out.quality = RollQuality::Top;
             } else if val >= 3.0 {
-                out.points = 10;
+                out.points = 11;
                 out.quality = RollQuality::Good;
             } else if val >= 2.0 {
-                out.points = 5;
+                out.points = 6;
                 out.quality = RollQuality::Mid;
             }
         } else if slot.is_caster
@@ -562,29 +563,60 @@ pub(crate) fn evaluate_mod_roll(
             && !lower.contains("taken")
             && !lower.contains("получаем"))
     {
-        let (top_t, good_t) = if slot.is_jewel {
-            (14.0, 9.0)
-        } else if slot.is_two_hand_attack {
-            (95.0, 60.0)
-        } else if slot.is_weapon {
-            (75.0, 48.0)
-        } else if slot.is_caster {
-            (65.0, 38.0)
-        } else {
-            (35.0, 20.0)
-        };
-        if val >= top_t {
-            out.points = 18;
-            out.quality = RollQuality::Top;
-        } else if val >= good_t {
-            out.points = 13;
-            out.quality = RollQuality::Good;
-        } else if val >= (if slot.is_weapon { 30.0 } else { 4.0 }) {
-            out.points = 7;
+        let is_niche_jewel_dmg = slot.is_jewel
+            && [
+                "parry",
+                "парирован",
+                "warcry",
+                "боевыми кличами",
+                "banner",
+                "знамен",
+                "знамён",
+                "hazard",
+                "помех",
+                "fragment",
+                "фрагмент",
+                "shapeshifted",
+                "превращен",
+                "sand",
+                "песчан",
+                "totem",
+                "тотем",
+                "thorns",
+                "шипами",
+                "trap",
+                "ловуш",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw));
+        if is_niche_jewel_dmg {
+            out.points = 4;
             out.quality = RollQuality::Mid;
-        } else if slot.is_weapon {
-            out.points = 0;
-            out.quality = RollQuality::Weak;
+        } else {
+            let (top_t, good_t) = if slot.is_jewel {
+                (12.0, 8.0)
+            } else if slot.is_two_hand_attack {
+                (95.0, 60.0)
+            } else if slot.is_weapon {
+                (75.0, 48.0)
+            } else if slot.is_caster {
+                (65.0, 38.0)
+            } else {
+                (35.0, 20.0)
+            };
+            if val >= top_t {
+                out.points = if slot.is_jewel { 16 } else { 18 };
+                out.quality = RollQuality::Top;
+            } else if val >= good_t {
+                out.points = if slot.is_jewel && val < 10.0 { 10 } else { 13 };
+                out.quality = RollQuality::Good;
+            } else if val >= (if slot.is_weapon { 30.0 } else { 4.0 }) {
+                out.points = 7;
+                out.quality = RollQuality::Mid;
+            } else if slot.is_weapon {
+                out.points = 0;
+                out.quality = RollQuality::Weak;
+            }
         }
     }
     // 11b. Block chance / Mana Regeneration / Armour applies to Elemental Damage / Deflection / Cooldown / Projectile Speed
@@ -718,7 +750,8 @@ pub(crate) fn evaluate_mod_roll(
     }
     // 12b. Local Armour / Evasion rolls on armour pieces (already reflected in total AR/EV chip;
     // mark T1-T3 as neutral Mid instead of Weak so Craft Diff never calls T2 "+260 Armour" a dead mod)
-    else if slot.is_armour_slot
+    // and global % Armour / % Evasion rolls on Jewels (e.g. 17% increased Evasion Rating on Emerald).
+    else if (slot.is_armour_slot || slot.is_jewel)
         && (lower.contains("armour")
             || lower.contains("evasion")
             || lower.contains("брон")
@@ -726,12 +759,48 @@ pub(crate) fn evaluate_mod_roll(
         && !lower.contains("reduced")
         && !lower.contains("уменьш")
     {
-        out.points = 0;
-        out.quality = if m.tier.is_some_and(|t| t <= 3) {
-            RollQuality::Mid
+        if slot.is_jewel {
+            if val >= 15.0 {
+                out.points = 12;
+                out.quality = RollQuality::Good;
+            } else if val >= 9.0 {
+                out.points = 7;
+                out.quality = RollQuality::Mid;
+            }
         } else {
-            RollQuality::Weak
-        };
+            out.points = 0;
+            out.quality = if m.tier.is_some_and(|t| t <= 3) {
+                RollQuality::Mid
+            } else {
+                RollQuality::Weak
+            };
+        }
+    }
+    // 12c. Jewel offensive Ailment scaling (Shock magnitude/chance, Freeze/Electrocute buildup)
+    else if slot.is_jewel
+        && (lower.contains("magnitude of shock")
+            || lower.contains("силы накладываемого вами шока")
+            || lower.contains("силы шока"))
+    {
+        if val >= 12.0 {
+            out.points = 11;
+            out.quality = RollQuality::Good;
+        } else if val >= 8.0 {
+            out.points = 6;
+            out.quality = RollQuality::Mid;
+        }
+    } else if slot.is_jewel
+        && (lower.contains("chance to shock")
+            || lower.contains("шанса наложения шока")
+            || lower.contains("freeze buildup")
+            || lower.contains("накопления заморозки")
+            || lower.contains("electrocute buildup")
+            || lower.contains("накопления электризации"))
+    {
+        if val >= 12.0 {
+            out.points = 6;
+            out.quality = RollQuality::Mid;
+        }
     }
     // 13. All Attributes / Single High Attribute
     else if lower.contains("all attributes") || lower.contains("всем характеристикам") {
@@ -873,8 +942,8 @@ fn build_tier_bands(
 /// For dual-value flat damage (`Adds X to Y`), computes average damage against `poe2db` average bounds.
 /// On Jewels (all mods are single-tier T1), uses the exact `(min-max)` roll range directly.
 pub(crate) fn estimate_mod_roll_bar(m: &ItemMod, slot: &SlotContext) -> RollBarMeta {
-    // Jewels have single-tier mods in PoE 2: the Ctrl+Alt+C `(min-max)` range IS the full range.
-    if slot.is_jewel {
+    // Jewels and base Implicits have a single fixed roll range: the Ctrl+Alt+C `(min-max)` range IS the full range.
+    if slot.is_jewel || m.kind == crate::parser::ModKind::Implicit {
         let (lo, hi) = parse_roll_range_bounds(m.roll_range.as_deref());
         if m.roll_pct.is_some() || (lo.is_some() && hi.is_some()) {
             return RollBarMeta {

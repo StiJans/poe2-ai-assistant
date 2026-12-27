@@ -347,6 +347,7 @@ function CurrencyIcon({ id, url, alt }: { id: string; url?: string | null; alt: 
     whittling: { fill: "#381523", rim: "#e36b8b", glyph: "W" },
     fracturing: { fill: "#183336", rim: "#63d9e0", glyph: "F" },
     essence: { fill: "#162d3d", rim: "#66c7ff", glyph: "✦" },
+    regal: { fill: "#1a2845", rim: "#8ab8ff", glyph: "R" },
     greater_regal: { fill: "#1a2845", rim: "#8ab8ff", glyph: "R+" },
     alchemy: { fill: "#3b2e13", rim: "#e0b85c", glyph: "A" },
     augment: { fill: "#17293b", rim: "#72a8e3", glyph: "+" },
@@ -638,6 +639,23 @@ function AffixTierBadge({
             })}
           </div>
         </div>
+      </span>
+    );
+  }
+
+  if (affixKind === "enchant") {
+    return (
+      <span className="group/aff relative shrink-0 cursor-help">
+        <span className="inline-flex items-center rounded-[3px] border border-[#4b3863] bg-[#20182b] px-1 py-[1px] font-mono text-[9.5px] font-medium leading-none text-[#cca3f5]">
+          {ru ? "улуч." : "ench."}
+        </span>
+        <span
+          className={`pointer-events-none absolute left-0 z-50 w-max max-w-[200px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2 py-1 text-[11px] font-normal leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.92)] transition-opacity duration-150 group-hover/aff:opacity-100 ${
+            below ? "top-full mt-1" : "bottom-full mb-1"
+          }`}
+        >
+          {ru ? "Зачарование / Помазание" : "Enchant / Anoint modifier"}
+        </span>
       </span>
     );
   }
@@ -1768,11 +1786,15 @@ function ResultCard({
               : null
       : null;
   const baseGrade = activeVerdict.score_grade ?? verdict.score_grade;
+  const highConfidenceTrade = Boolean(
+    tradeResult && !unreliableOverfiltered && tradeResult.sample_count >= 5 && tradeResult.total_matches >= 20
+  );
   const effectiveGrade =
     tradeImpliedGrade &&
     (!baseGrade ||
       item.rarity === "unique" ||
       demotedByCheapTrade ||
+      highConfidenceTrade ||
       (gradeRank[tradeImpliedGrade] ?? 0) > (gradeRank[baseGrade] ?? 0))
       ? tradeImpliedGrade
       : baseGrade;
@@ -1932,7 +1954,7 @@ function ResultCard({
         lines.push(`• ${m.text}${tag}`);
       }
     }
-    if (activeVerdict.craft_advice) {
+    if (activeVerdict.from_ai && activeVerdict.craft_advice) {
       for (const line of activeVerdict.craft_advice.split("\n")) {
         lines.push(line.replace(/^[A-Z]\|/, "• "));
       }
@@ -2386,13 +2408,26 @@ function ResultCard({
 
         {/* Per-Mod Score Breakdown with Trade Filter Checkboxes */}
         {modListFactors.length > 0 && (() => {
-          const mergedRows = mergeDuplicateModFactors(modListFactors, itemModSet).slice(0, 7);
+          const allMerged = mergeDuplicateModFactors(modListFactors, itemModSet);
           const addedSet = new Set(!diffDismissed && craft_diff ? craft_diff.added_mods : []);
           const changedMap = new Map(
             !diffDismissed && craft_diff
               ? craft_diff.changed_mods.map((c) => [c.mod_text, c.prev_text])
               : []
           );
+          // Never clip Penalty rows or NEW/changed craft-diff rows behind the 7-row cap.
+          const pinnedRows = allMerged.filter(
+            (r) =>
+              r.factor.quality === "penalty" ||
+              r.allKeys.some((k) => addedSet.has(k) || changedMap.has(k))
+          );
+          const pinnedSet = new Set(pinnedRows);
+          const otherRows = allMerged.filter((r) => !pinnedSet.has(r));
+          const keptSet = new Set([
+            ...otherRows.slice(0, Math.max(1, 7 - pinnedRows.length)),
+            ...pinnedRows,
+          ]);
+          const mergedRows = allMerged.filter((r) => keptSet.has(r));
           const hasAnyCheckbox =
             !isWaystone &&
             mergedRows.some(({ factor: f, tradeKey }) => {
@@ -2410,7 +2445,8 @@ function ResultCard({
               f.tier !== null ||
               f.affix_kind === "prefix" ||
               f.affix_kind === "suffix" ||
-              f.affix_kind === "implicit"
+              f.affix_kind === "implicit" ||
+              f.affix_kind === "enchant"
           );
           return (
           <div className="space-y-1 border-t border-[#232026] pt-2">
@@ -2513,7 +2549,11 @@ function ResultCard({
                         ) : hasAnyCheckbox ? (
                           <span className="h-3.5 w-3.5 shrink-0" />
                         ) : null}
-                        {f.tier !== null || f.affix_kind === "prefix" || f.affix_kind === "suffix" || f.affix_kind === "implicit" ? (
+                        {f.tier !== null ||
+                        f.affix_kind === "prefix" ||
+                        f.affix_kind === "suffix" ||
+                        f.affix_kind === "implicit" ||
+                        f.affix_kind === "enchant" ? (
                           <AffixTierBadge
                             tier={f.tier}
                             affixKind={f.affix_kind}
@@ -2882,7 +2922,13 @@ function ResultCard({
                     })()}
                   </div>
                 ) : (
-                  <span className="text-[#a7a095]">{t.tradeNoMatches}</span>
+                  <span className="text-[#a7a095]">
+                    {tradeResult.total_matches > 0
+                      ? ru
+                        ? "Первые лоты уже выкуплены · Откройте Trade"
+                        : "Top listings just sold · Open Trade"
+                      : t.tradeNoMatches}
+                  </span>
                 )}
                 <div className="flex shrink-0 items-center gap-2">
                   {tradeFiltersDirty && (

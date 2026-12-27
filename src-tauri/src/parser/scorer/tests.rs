@@ -1995,3 +1995,229 @@ Gain 82(75-84) Life per enemy killed";
         .expect("armour diff");
     assert!(!diff2.summary_ru.contains("слабый/мёртвый мод"), "T2 +260 Armour must not say dead mod: {}", diff2.summary_ru);
 }
+
+#[test]
+fn v019_jewels_distorted_amulet_and_bricked_boots_fixes() {
+    use crate::ai::{deterministic_fallback, VerdictAction};
+
+    let sample_prices = |name: &str| -> Option<f64> {
+        match name {
+            "Exalted Orb" => Some(1.0),
+            "Regal Orb" => Some(0.35),
+            "Vaal Orb" => Some(0.5),
+            _ => None,
+        }
+    };
+    let empty_icons = std::collections::HashMap::new();
+
+    // 1. Russian Normal Distorted Amulet with `{ Улучшение }` parses both Enchant mods & routes to CHECK TRADE
+    let distorted_raw = "\
+Класс предмета: Амулеты
+Редкость: Обычный
+Искажённый амулет
+--------
+Уровень предмета: 79
+--------
+{ Улучшение }
+Активирует Гренадёр
+{ Улучшение }
+Активирует Мужество
+--------
+{ Собственное свойство }
+-1 допустимых свойств-суффиксов";
+    let distorted = parse_item(distorted_raw).unwrap();
+    let enchants: Vec<&str> = distorted
+        .mods
+        .iter()
+        .filter(|m| m.kind == ModKind::Enchant)
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(
+        enchants,
+        vec!["Активирует Гренадёр", "Активирует Мужество"],
+        "RU {{ Улучшение }} mods must parse as ModKind::Enchant"
+    );
+    let distorted_verdict = deterministic_fallback(&distorted, None, 2.0, "ru");
+    assert_eq!(distorted_verdict.action_label.as_deref(), Some("ПРОВЕРИТЬ"));
+    assert_eq!(distorted_verdict.action, VerdictAction::Keep);
+    let enchant_factors: Vec<_> = distorted_verdict
+        .score_breakdown
+        .iter()
+        .filter(|f| f.affix_kind.as_deref() == Some("enchant"))
+        .collect();
+    assert_eq!(enchant_factors.len(), 2, "Both enchant allocates must appear in score_breakdown");
+
+    // 2. Magic Emerald with 2 compatible strong mods (Projectile Dmg + Attack Speed) -> CRAFT + Regal Orb
+    let magic_jewel_raw = "\
+Класс предмета: Самоцветы
+Редкость: Волшебный
+Стрелковый Изумруд живости
+--------
+Уровень предмета: 76
+--------
+{ Префикс \"Стрелковый\" (Уровень: 1) — Урон }
+11(8-12)% увеличение урона снарядов
+{ Суффикс \"живости\" (Уровень: 1) — Атака, Скорость }
+4(2-4)% повышение скорости атаки";
+    let magic_jewel = parse_item(magic_jewel_raw).unwrap();
+    let mj_rep = score_rare_item(&magic_jewel);
+    assert!(
+        mj_rep.score >= 46,
+        "2-mod compatible Magic Emerald must score >= 46, got {}",
+        mj_rep.score
+    );
+    let mj_verdict = deterministic_fallback(&magic_jewel, None, 2.0, "ru");
+    assert_eq!(mj_verdict.action, VerdictAction::Craft);
+    let mj_plan = build_craft_plan(
+        &magic_jewel,
+        Some(mj_rep.score),
+        &mj_rep.breakdown,
+        &sample_prices,
+        &empty_icons,
+        "ru",
+    )
+    .expect("2-mod Magic Emerald must suggest Regal Orb");
+    assert!(
+        mj_plan.primary.iter().any(|s| s.currency_id == "regal"),
+        "Primary step must be Regal Orb"
+    );
+
+    // 3. Magic Emerald with Crit Dmg + % Evasion scores Evasion Good (>=10), and Parry Dmg stays Mid (4)
+    let ev_jewel_raw = "\
+Класс предмета: Самоцветы
+Редкость: Волшебный
+Уклончивый Изумруд мощи
+--------
+Уровень предмета: 76
+--------
+{ Префикс \"Уклончивый\" (Уровень: 1) }
+17(15-20)% увеличение уклонения
+{ Суффикс \"мощи\" (Уровень: 1) — Урон, Критический }
+16(12-18)% увеличение бонуса к критическому урону";
+    let ev_jewel = parse_item(ev_jewel_raw).unwrap();
+    let ev_rep = score_rare_item(&ev_jewel);
+    let ev_f = ev_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("уклонения"))
+        .expect("evasion factor");
+    assert!(
+        ev_f.points >= 10,
+        "17% Evasion on Jewel must score >= 10, got {}",
+        ev_f.points
+    );
+
+    let parry_jewel_raw = "\
+Класс предмета: Самоцветы
+Редкость: Редкий
+Дьявольская кровь
+Изумруд
+--------
+Уровень предмета: 76
+--------
+{ Префикс \"Парирующий\" (Уровень: 1) }
+16(12-18)% увеличение урона Парирования
+{ Префикс \"Стрелковый\" (Уровень: 1) }
+11(8-12)% увеличение урона снарядов";
+    let parry_jewel = parse_item(parry_jewel_raw).unwrap();
+    let pj_rep = score_rare_item(&parry_jewel);
+    let parry_f = pj_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("Парирования"))
+        .expect("parry factor");
+    assert_eq!(parry_f.points, 4, "Niche Parry damage on Jewel must score 4 (Mid), not 18");
+    assert_eq!(parry_f.quality, RollQuality::Mid);
+
+    // 4. Mixed-archetype Jewel (Daggers + Traps + Minions) gets penalized and stays TRASH
+    let mixed_jewel_raw = "\
+Класс предмета: Самоцветы
+Редкость: Редкий
+Фениксовый блеск
+Сапфир
+--------
+Уровень предмета: 76
+--------
+{ Префикс \"Летальный\" (Уровень: 1) }
+10(9-12)% увеличение урона кинжалами
+{ Префикс \"Западный\" (Уровень: 1) }
+10(9-12)% увеличение урона от ловушек
+{ Суффикс \"призыва\" (Уровень: 1) }
+Приспешники имеют 4(2-4)% повышение скорости атаки и сотворения чар";
+    let mixed_jewel = parse_item(mixed_jewel_raw).unwrap();
+    let mix_rep = score_rare_item(&mixed_jewel);
+    assert!(
+        mix_rep.score < 48,
+        "Mixed Daggers+Traps+Minions Jewel must stay TRASH (< 48), got {}",
+        mix_rep.score
+    );
+
+    // 5. Endgame Boots (ilvl 76) with 0% MS and 0P / 1S -> hard capped <= 42 (TRASH), no CraftPlan
+    let bricked_boots_raw = "\
+Класс предмета: Сапоги
+Редкость: Редкий
+Холодные ботфорты
+Пластинчатые поножи
+--------
+Броня: 350 (augmented)
+--------
+Уровень предмета: 76
+--------
+{ Префикс \"Массивный\" (Уровень: 2) }
++128(120-139) к максимуму здоровья
+{ Префикс \"Укреплённый\" (Уровень: 2) }
++105(90-115) к броне
+{ Префикс \"Тяжёлый\" (Уровень: 3) }
+72(68-79)% повышение брони
+{ Суффикс \"льда\" (Уровень: 2) }
++38(36-40)% к сопротивлению холоду
+{ Суффикс \"магмы\" (Уровень: 2) }
++37(36-40)% к сопротивлению огню";
+    let bricked_boots = parse_item(bricked_boots_raw).unwrap();
+    assert_eq!(bricked_boots.open_prefixes, Some(0));
+    let bb_rep = score_rare_item(&bricked_boots);
+    assert!(
+        bb_rep.score <= 42,
+        "Endgame Boots with 0% MS and 0 open prefixes must cap <= 42, got {}",
+        bb_rep.score
+    );
+    let bb_verdict = deterministic_fallback(&bricked_boots, None, 2.0, "ru");
+    assert_eq!(bb_verdict.action, VerdictAction::Trash);
+    assert!(
+        build_craft_plan(&bricked_boots, Some(bb_rep.score), &bb_rep.breakdown, &sample_prices, &empty_icons, "ru")
+            .is_none(),
+        "0P no-MS Boots must not suggest CraftPlan"
+    );
+
+    // 6. Non-ES Armour Helmet with 0 Life, 0% ele res, 0P / 0S -> hard capped <= 42 (TRASH)
+    let bricked_helm_raw = "\
+Класс предмета: Шлемы
+Редкость: Редкий
+Рунное забрало
+Большой шлем зачинщика
+--------
+Броня: 572 (augmented)
+--------
+Уровень предмета: 77
+--------
+{ Префикс \"Бугристый\" (Уровень: 5) — Броня }
+50(43-55)% повышение брони
+{ Префикс \"Охотничий\" (Уровень: 3) — Атака }
++329(237-346) к меткости
+{ Префикс \"Царский\" (Уровень: 4) — Мана, Броня }
+26(21-26)% повышение брони
++17(17-20) к максимуму маны
+{ Суффикс \"ссыльного\" (Уровень: 3) — Хаос, Сопротивление }
++16(16-19)% к сопротивлению хаосу
+{ Суффикс \"голиафа\" (Уровень: 3) — Характеристика }
++25(25-27) к силе
+{ Суффикс \"виртуоза\" (Уровень: 2) — Характеристика }
++33(31-33) к интеллекту";
+    let bricked_helm = parse_item(bricked_helm_raw).unwrap();
+    let bh_rep = score_rare_item(&bricked_helm);
+    assert!(
+        bh_rep.score <= 42,
+        "Non-ES Armour Helmet with 0 HP, 0 ele res, 0P must cap <= 42, got {}",
+        bh_rep.score
+    );
+}

@@ -1119,6 +1119,76 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
         });
     }
 
+    // Special endgame crafting / enchanted white bases (Distorted/Twisted Amulet with double-allocates,
+    // Breach Ring, Ritual Dusk/Gloam/Tenebrous Ring, or any Normal item carrying Enchant/Anoint mods).
+    let enchant_mods: Vec<&crate::parser::ItemMod> = item
+        .mods
+        .iter()
+        .filter(|m| m.kind == crate::parser::ModKind::Enchant)
+        .collect();
+    let is_special_craft_base = [
+        "distorted amulet",
+        "искажённый амулет",
+        "искаженный амулет",
+        "twisted amulet",
+        "искривлённый амулет",
+        "искривленный амулет",
+        "breach ring",
+        "кольцо разлома",
+        "dusk ring",
+        "gloam ring",
+        "tenebrous ring",
+    ]
+    .iter()
+    .any(|kw| base_low.contains(kw) || raw_base_low.contains(kw));
+    if !enchant_mods.is_empty() || is_special_craft_base {
+        let breakdown: Vec<ScoreFactor> = enchant_mods
+            .iter()
+            .map(|m| ScoreFactor {
+                label: m.text.clone(),
+                points: 10,
+                quality: crate::parser::RollQuality::Good,
+                tier: None,
+                affix_kind: Some("enchant".to_string()),
+                is_hybrid: false,
+                roll_pct: None,
+                min_value: None,
+                max_value: None,
+                tier_bands: Vec::new(),
+                is_avg_bounds: false,
+            })
+            .collect();
+        let key_mods: Vec<String> = enchant_mods.iter().map(|m| m.text.clone()).collect();
+        return Some(ItemVerdict {
+            action: VerdictAction::Keep,
+            action_label: Some(if ru { "ПРОВЕРИТЬ" } else { "CHECK TRADE" }.to_string()),
+            summary: if !enchant_mods.is_empty() {
+                if ru {
+                    "Особая база с зачарованием/пассивками: цена зависит от комбинации пассивок, проверьте через Trade.".to_string()
+                } else {
+                    "Special enchanted base: price depends on allocated passives, click Trade to check live listings.".to_string()
+                }
+            } else if ru {
+                "Особая крафт-база (Ритуал / Разлом): проверьте цену через Trade перед продажей или крафтом.".to_string()
+            } else {
+                "Special endgame crafting base (Ritual / Breach): click Trade to check base value.".to_string()
+            },
+            craft_advice: None,
+            key_mods,
+            highlights: vec![if !enchant_mods.is_empty() {
+                "Enchanted Base".to_string()
+            } else {
+                "Special Base".to_string()
+            }],
+            local_score: None,
+            score_grade: None,
+            score_breakdown: breakdown,
+            estimated_tier: "mid".to_string(),
+            model_used: "special-base".to_string(),
+            from_ai: false,
+        });
+    }
+
     if item.item_level.unwrap_or(0) >= 82 {
         let ilvl = item.item_level.unwrap_or(82);
         return Some(ItemVerdict {

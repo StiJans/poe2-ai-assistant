@@ -105,7 +105,7 @@ struct TradeFetchItemDetails {
     #[serde(default)]
     sockets: Option<Vec<Value>>,
     #[serde(default, rename = "enchantMods")]
-    enchant_mods: Option<Vec<String>>,
+    enchant_mods: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,8 +397,8 @@ impl TradeApiClient {
         locale: GameLocale,
     ) -> Result<HashMap<String, Vec<String>>, String> {
         let cache_key = match locale {
-            GameLocale::En => "trade2_stats_v2_en",
-            GameLocale::Ru => "trade2_stats_v2_ru",
+            GameLocale::En => "trade2_stats_v4_en",
+            GameLocale::Ru => "trade2_stats_v4_ru",
         };
 
         if let Some(raw) = storage.get_kv(cache_key) {
@@ -442,7 +442,7 @@ impl TradeApiClient {
                 return;
             }
             let list = map.entry(key).or_default();
-            if list.len() < 4 && !list.iter().any(|existing| existing == id) {
+            if list.len() < 6 && !list.iter().any(|existing| existing == id) {
                 list.push(id.to_string());
             }
         };
@@ -492,9 +492,33 @@ impl TradeApiClient {
             }
         }
 
-        // Pass 3: Remaining groups (pseudo, fractured, enchant, rune, desecrated, etc.) only if unmapped
+        // Pass 2b: Enchant stats stored under `enc:` prefix (e.g. `Allocates <Notable>` on
+        // Distorted/Anointed Amulets where `explicit` already claims the same text for Megalomaniac)
         for group in &parsed.result {
-            if group.id == "explicit" || group.id == "implicit" {
+            if group.id != "enchant" {
+                continue;
+            }
+            for entry in &group.entries {
+                let norm = normalize_mod_template(&entry.text);
+                let alt = strip_leading_plus(&norm);
+                push_id(&mut entries, format!("enc:{norm}"), &entry.id);
+                if alt != norm {
+                    push_id(&mut entries, format!("enc:{alt}"), &entry.id);
+                }
+                entries
+                    .entry(norm.clone())
+                    .or_insert_with(|| vec![entry.id.clone()]);
+                if alt != norm {
+                    entries
+                        .entry(alt)
+                        .or_insert_with(|| vec![entry.id.clone()]);
+                }
+            }
+        }
+
+        // Pass 3: Remaining groups (pseudo, fractured, rune, desecrated, etc.) only if unmapped
+        for group in &parsed.result {
+            if group.id == "explicit" || group.id == "implicit" || group.id == "enchant" {
                 continue;
             }
             for entry in &group.entries {
@@ -597,7 +621,13 @@ impl TradeApiClient {
                 .mods
                 .iter()
                 .any(|m| m.kind == crate::parser::ModKind::Implicit && m.text == *mod_text);
-            if let Some(stat_ids) = lookup_stat_ids(&stat_map, mod_text, is_implicit_mod) {
+            let is_enchant_mod = item
+                .mods
+                .iter()
+                .any(|m| m.kind == crate::parser::ModKind::Enchant && m.text == *mod_text);
+            if let Some(stat_ids) =
+                lookup_stat_ids_with_kind(&stat_map, mod_text, is_implicit_mod, is_enchant_mod)
+            {
                 let dedup_key = stat_ids.join("|");
                 if !seen_stat_keys.insert(dedup_key) {
                     // Already summed into the combined filter for this stat ID; mark as matched.
@@ -792,113 +822,129 @@ impl TradeApiClient {
             });
         }
 
-        // Fetch the first 10 listings in a single request (retry once on transient body decode error).
-        let ids: Vec<&str> = search.result.iter().take(10).map(String::as_str).collect();
-        let fetch_url = format!(
-            "{host}/api/trade2/fetch/{}?query={}&realm=poe2",
-            ids.join(","),
-            search.id
-        );
+        // Fetch the first 10 listings; if all 10 were just sniped (`null`) and more exist, retry batch 10..20.
+        let rates = CurrencyRates::from_storage(storage, league, divine_to_exalted);
+        let mut listings: Vec<TradeListingSummary> = Vec::new();
+        let batch_starts: &[usize] = if search.result.len() > 10 { &[0, 10] } else { &[0] };
 
-        let mut fetch_body_opt: Option<String> = None;
-        let mut last_body_err = String::new();
-        for attempt in 0..2 {
-            self.wait_rate_limit(item.locale).await?;
-            let fetch_resp = self
-                .http
-                .get(&fetch_url)
-                .send()
-                .await
-                .map_err(|e| format!("PoE 2 Trade fetch failed: {e}"))?;
-            let fetch_429 = fetch_resp.status().as_u16() == 429;
-            self.record_rate_limit_headers(fetch_resp.headers(), fetch_429, false);
-
-            if !fetch_resp.status().is_success() {
-                if fetch_429 {
-                    let rem = self.active_cooldown_secs().unwrap_or(20);
-                    return Err(match item.locale {
-                        GameLocale::Ru => format!("Лимит запросов PoE Trade (429): подождите {rem} сек."),
-                        GameLocale::En => format!("PoE Trade rate limit (429): wait {rem}s."),
-                    });
-                }
-                return Err(format!("PoE 2 Trade fetch HTTP {}", fetch_resp.status()));
+        for &start in batch_starts {
+            let ids: Vec<&str> = search
+                .result
+                .iter()
+                .skip(start)
+                .take(10)
+                .map(String::as_str)
+                .collect();
+            if ids.is_empty() {
+                break;
             }
+            let fetch_url = format!(
+                "{host}/api/trade2/fetch/{}?query={}&realm=poe2",
+                ids.join(","),
+                search.id
+            );
 
-            match fetch_resp.text().await {
-                Ok(text) => {
-                    fetch_body_opt = Some(text);
-                    break;
+            let mut fetch_body_opt: Option<String> = None;
+            let mut last_body_err = String::new();
+            for attempt in 0..2 {
+                self.wait_rate_limit(item.locale).await?;
+                let fetch_resp = self
+                    .http
+                    .get(&fetch_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("PoE 2 Trade fetch failed: {e}"))?;
+                let fetch_429 = fetch_resp.status().as_u16() == 429;
+                self.record_rate_limit_headers(fetch_resp.headers(), fetch_429, false);
+
+                if !fetch_resp.status().is_success() {
+                    if fetch_429 {
+                        let rem = self.active_cooldown_secs().unwrap_or(20);
+                        return Err(match item.locale {
+                            GameLocale::Ru => format!("Лимит запросов PoE Trade (429): подождите {rem} сек."),
+                            GameLocale::En => format!("PoE Trade rate limit (429): wait {rem}s."),
+                        });
+                    }
+                    return Err(format!("PoE 2 Trade fetch HTTP {}", fetch_resp.status()));
                 }
-                Err(e) => {
-                    last_body_err = format!("PoE 2 Trade fetch body read error: {e}");
-                    if attempt == 0 {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
+
+                match fetch_resp.text().await {
+                    Ok(text) => {
+                        fetch_body_opt = Some(text);
+                        break;
+                    }
+                    Err(e) => {
+                        last_body_err = format!("PoE 2 Trade fetch body read error: {e}");
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
                     }
                 }
             }
-        }
-        let fetch_body = fetch_body_opt.ok_or(last_body_err)?;
+            let fetch_body = fetch_body_opt.ok_or(last_body_err)?;
 
-        // Parse leniently: GGG occasionally returns `null` entries for just-sold listings
-        // or unusual account/online shapes; skip malformed entries instead of aborting.
-        let raw_fetch: Value = serde_json::from_str(&fetch_body)
-            .map_err(|e| format!("Invalid trade fetch JSON: {e}"))?;
-        let fetched_items: Vec<TradeFetchItem> = raw_fetch
-            .get("result")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter(|v| !v.is_null())
-                    .filter_map(|v| serde_json::from_value::<TradeFetchItem>(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+            // Parse leniently: GGG occasionally returns `null` entries for just-sold listings
+            // or unusual account/online shapes; skip malformed entries instead of aborting.
+            let raw_fetch: Value = serde_json::from_str(&fetch_body)
+                .map_err(|e| format!("Invalid trade fetch JSON: {e}"))?;
+            let fetched_items: Vec<TradeFetchItem> = raw_fetch
+                .get("result")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|v| !v.is_null())
+                        .filter_map(|v| serde_json::from_value::<TradeFetchItem>(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
 
-        let rates = CurrencyRates::from_storage(storage, league, divine_to_exalted);
+            for entry in fetched_items {
+                let Some(l) = entry.listing else { continue };
+                let Some(p) = l.price else { continue };
+                let ex_eq = convert_to_exalted(p.amount, &p.currency, &rates);
+                if ex_eq <= 0.0 {
+                    continue;
+                }
+                let status = if l.fee.is_some() {
+                    "instant".to_string()
+                } else if l
+                    .account
+                    .and_then(|a| a.online)
+                    .and_then(|o| o.get("status").and_then(Value::as_str).map(String::from))
+                    .as_deref()
+                    == Some("afk")
+                {
+                    "afk".to_string()
+                } else {
+                    "online".to_string()
+                };
 
-        let mut listings: Vec<TradeListingSummary> = Vec::new();
-        for entry in fetched_items {
-            let Some(l) = entry.listing else { continue };
-            let Some(p) = l.price else { continue };
-            let ex_eq = convert_to_exalted(p.amount, &p.currency, &rates);
-            if ex_eq <= 0.0 {
-                continue;
+                let (ilvl, corrupted, sockets, has_enchant) = match entry.item {
+                    Some(it) => (
+                        it.ilvl.filter(|&v| v > 0),
+                        it.corrupted.unwrap_or(false),
+                        it.sockets.map(|v| v.len() as u32).unwrap_or(0),
+                        it.enchant_mods.map(|v| !v.is_empty()).unwrap_or(false),
+                    ),
+                    None => (None, false, 0, false),
+                };
+
+                listings.push(TradeListingSummary {
+                    price_amount: p.amount,
+                    price_currency: p.currency,
+                    exalted_equivalent: round2(ex_eq),
+                    indexed: l.indexed.unwrap_or_default(),
+                    status,
+                    ilvl,
+                    corrupted,
+                    sockets,
+                    has_enchant,
+                });
             }
-            let status = if l.fee.is_some() {
-                "instant".to_string()
-            } else if l
-                .account
-                .and_then(|a| a.online)
-                .and_then(|o| o.get("status").and_then(Value::as_str).map(String::from))
-                .as_deref()
-                == Some("afk")
-            {
-                "afk".to_string()
-            } else {
-                "online".to_string()
-            };
 
-            let (ilvl, corrupted, sockets, has_enchant) = match entry.item {
-                Some(it) => (
-                    it.ilvl.filter(|&v| v > 0),
-                    it.corrupted.unwrap_or(false),
-                    it.sockets.map(|v| v.len() as u32).unwrap_or(0),
-                    it.enchant_mods.map(|v| !v.is_empty()).unwrap_or(false),
-                ),
-                None => (None, false, 0, false),
-            };
-
-            listings.push(TradeListingSummary {
-                price_amount: p.amount,
-                price_currency: p.currency,
-                exalted_equivalent: round2(ex_eq),
-                indexed: l.indexed.unwrap_or_default(),
-                status,
-                ilvl,
-                corrupted,
-                sockets,
-                has_enchant,
-            });
+            if listings.len() >= 3 {
+                break;
+            }
         }
 
         listings.sort_by(|a, b| {
@@ -1055,20 +1101,24 @@ pub fn build_trade2_query_with_options(
             }
         }
         ItemRarity::Normal => {
-            type_filters.insert("rarity".to_string(), json!({ "option": "normal" }));
+            let has_enchant = item.mods.iter().any(|m| m.kind == crate::parser::ModKind::Enchant);
+            type_filters.insert(
+                "rarity".to_string(),
+                json!({ "option": if has_enchant { "nonunique" } else { "normal" } }),
+            );
             if !item.base_type.is_empty() {
                 query["type"] = json!(item.base_type);
             }
             if let Some(ilvl) = item.item_level {
-                if ilvl >= 80 {
+                if ilvl >= 80 && !has_enchant {
                     type_filters.insert("ilvl".to_string(), json!({ "min": ilvl }));
                     base_filters.push(format!("ilvl ≥ {ilvl}"));
                 }
             }
         }
-        ItemRarity::Currency if !item.name.is_empty() => {
-            // Currency/Omens/Essences are priced by exact `type`; remove `category` so sub-category
-            // mismatches (e.g. Omen vs Currency) never zero out search results.
+        ItemRarity::Currency | ItemRarity::Gem if !item.name.is_empty() => {
+            // Currency/Omens/Essences/Gems (including Lineage Support Gems like "Мятеж Зарока")
+            // are priced by exact `type`; remove `category` so sub-category mismatches never zero results.
             type_filters.remove("category");
             query["type"] = json!(item.name);
         }
@@ -1336,7 +1386,13 @@ pub fn item_class_to_trade2_category(item_class: &str) -> Option<&'static str> {
         Some("currency.rune")
     } else if low.contains("augment") || low.contains("socketable") || low.contains("усилител") {
         Some("currency.socketable")
-    } else if low.contains("uncut") || low.contains("неогранённ") || low.contains("неограненн") {
+    } else if low.contains("uncut")
+        || low.contains("неогранённ")
+        || low.contains("неограненн")
+        || low.contains("gem")
+        || low.contains("камн")
+        || low.contains("камен")
+    {
         Some("gem")
     } else if low.contains("currency") || low.contains("валют") || low.contains("essence") || low.contains("сущност") {
         Some("currency")
@@ -1390,14 +1446,46 @@ pub fn build_poe2db_url(item: &ParsedItem, ui_lang: &str) -> String {
 }
 
 fn strip_local_suffix(s: &str) -> Option<&str> {
-    s.strip_suffix(" (local)")
-        .or_else(|| s.strip_suffix(" (локальное)"))
+    const SUFFIXES: &[&str] = &[
+        " (local)",
+        " (global)",
+        " (armour)",
+        " (weapons)",
+        " (jewellery)",
+        " (jewel)",
+        " (charm)",
+        " (flask)",
+        " (на предмете)",
+        " (локальное)",
+        " (общее)",
+        " (доспехи)",
+        " (оружие)",
+        " (бижутерия)",
+        " (самоцвет)",
+        " (оберег)",
+        " (флакон)",
+    ];
+    for suf in SUFFIXES {
+        if let Some(stripped) = s.strip_suffix(suf) {
+            return Some(stripped);
+        }
+    }
+    None
 }
 
 pub fn lookup_stat_ids<'a>(
     stat_map: &'a HashMap<String, Vec<String>>,
     mod_text: &str,
     prefer_implicit: bool,
+) -> Option<&'a Vec<String>> {
+    lookup_stat_ids_with_kind(stat_map, mod_text, prefer_implicit, false)
+}
+
+pub fn lookup_stat_ids_with_kind<'a>(
+    stat_map: &'a HashMap<String, Vec<String>>,
+    mod_text: &str,
+    prefer_implicit: bool,
+    prefer_enchant: bool,
 ) -> Option<&'a Vec<String>> {
     let norm = normalize_mod_template(mod_text);
     let mut candidates: Vec<String> = Vec::with_capacity(6);
@@ -1426,6 +1514,15 @@ pub fn lookup_stat_ids<'a>(
         );
     }
 
+    if prefer_enchant {
+        for cand in &candidates {
+            if let Some(ids) = stat_map.get(&format!("enc:{cand}")) {
+                if !ids.is_empty() {
+                    return Some(ids);
+                }
+            }
+        }
+    }
     if prefer_implicit {
         for cand in &candidates {
             if let Some(ids) = stat_map.get(&format!("imp:{cand}")) {
@@ -1839,5 +1936,104 @@ mod tests {
         assert_eq!(details.corrupted, Some(true));
         assert_eq!(details.sockets.unwrap().len(), 2);
         assert_eq!(details.enchant_mods.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn v019_parses_poe2_object_enchant_mods_and_prefers_enc_stat_lookup() {
+        let fetch_json = r#"{
+            "listing": {
+                "indexed": "2026-12-27T11:30:00Z",
+                "price": { "amount": 1, "currency": "exalted" },
+                "fee": 1
+            },
+            "item": {
+                "ilvl": 79,
+                "corrupted": false,
+                "enchantMods": [
+                    {
+                        "description": "Активирует Гренадёр",
+                        "domain": "enchant",
+                        "hash": "stat.enchant.stat_2954116742|12345",
+                        "mods": ["Grenadier"]
+                    },
+                    {
+                        "description": "Активирует Мужество",
+                        "domain": "enchant",
+                        "hash": "stat.enchant.stat_2954116742|67890",
+                        "mods": ["Mettle"]
+                    }
+                ]
+            }
+        }"#;
+        let parsed: TradeFetchItem =
+            serde_json::from_str(fetch_json).expect("PoE 2 object enchantMods must deserialize");
+        let details = parsed.item.expect("item details present");
+        assert_eq!(details.ilvl, Some(79));
+        assert_eq!(details.enchant_mods.unwrap().len(), 2);
+
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        map.insert(
+            "активирует гренадёр".to_string(),
+            vec!["explicit.stat_2954116742|12345".to_string()],
+        );
+        map.insert(
+            "enc:активирует гренадёр".to_string(),
+            vec!["enchant.stat_2954116742|12345".to_string()],
+        );
+        assert_eq!(
+            lookup_stat_ids_with_kind(&map, "Активирует Гренадёр", false, true)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("enchant.stat_2954116742|12345")
+        );
+        assert_eq!(
+            lookup_stat_ids_with_kind(&map, "Активирует Гренадёр", false, false)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("explicit.stat_2954116742|12345")
+        );
+
+        // Gem (Lineage Support Gem like "Мятеж Зарока") must set query.type and omit category
+        let gem = crate::parser::parse_item(
+            "Класс предмета: Камни поддержки\nРедкость: Камень\nМятеж Зарока\n--------\nУровень: 1",
+        )
+        .unwrap();
+        let (gq, _) = build_trade2_query_with_options(&gem, vec![], vec![], 0.85, "securable", false);
+        assert_eq!(gq["type"], "Мятеж Зарока");
+        assert!(gq["filters"]["type_filters"]["filters"].get("category").is_none());
+
+        // Normal Distorted Amulet with Enchants uses `nonunique` so crafted copies match too
+        let dist = crate::parser::parse_item(
+            "Класс предмета: Амулеты\nРедкость: Обычный\nИскажённый амулет\n--------\nУровень предмета: 79\n--------\n{ Улучшение }\nАктивирует Гренадёр",
+        )
+        .unwrap();
+        let (dq, _) = build_trade2_query_with_options(&dist, vec![], vec![], 0.85, "securable", false);
+        assert_eq!(dq["type"], "Искажённый амулет");
+        assert_eq!(
+            dq["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "nonunique"
+        );
+
+        // RU/EN PoE 2 scope suffixes (`(На предмете)`, `(Доспехи)`, `(Бижутерия)`, `(Local)`, `(Jewellery)`)
+        assert_eq!(
+            strip_local_suffix("#% повышение брони (на предмете)"),
+            Some("#% повышение брони")
+        );
+        assert_eq!(
+            strip_local_suffix("#% повышение брони (доспехи)"),
+            Some("#% повышение брони")
+        );
+        assert_eq!(
+            strip_local_suffix("+# к максимуму здоровья (бижутерия)"),
+            Some("+# к максимуму здоровья")
+        );
+        assert_eq!(
+            strip_local_suffix("#% increased armour (local)"),
+            Some("#% increased armour")
+        );
+        assert_eq!(
+            strip_local_suffix("#% increased attack speed (weapons)"),
+            Some("#% increased attack speed")
+        );
     }
 }
