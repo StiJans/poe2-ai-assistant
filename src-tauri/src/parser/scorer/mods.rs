@@ -40,7 +40,25 @@ pub(crate) fn evaluate_mod_roll(
             && (lower.contains("умени") || lower.contains("чар") || lower.contains("навык")))
     {
         out.skill_contrib = val;
-        if slot.is_caster {
+        if slot.poe2db_slot == Some("staff") && scale >= 0.85 {
+            // 2H Staves roll up to +6/+7 Spell Skills in endgame; +3 is mid-tier (1 ex on Trade), +5+ is Top.
+            if val >= 5.0 {
+                out.points = 32;
+                out.quality = RollQuality::Top;
+            } else if val >= 4.0 {
+                out.points = 22;
+                out.quality = RollQuality::Good;
+            } else if val >= 3.0 {
+                out.points = 15;
+                out.quality = RollQuality::Good;
+            } else if val >= 2.0 {
+                out.points = 9;
+                out.quality = RollQuality::Mid;
+            } else {
+                out.points = 4;
+                out.quality = RollQuality::Mid;
+            }
+        } else if slot.is_caster {
             // Wands/Staves roll up to +4/+5 skills in endgame; +3+ is Top (+32), while +2 at ilvl 75+ is Good (+18).
             if val >= 3.0 {
                 out.points = 32;
@@ -63,12 +81,16 @@ pub(crate) fn evaluate_mod_roll(
         } else if val >= 2.0 {
             out.points = 28;
             out.quality = RollQuality::Top;
+        } else if slot.poe2db_slot == Some("helmet") && scale >= 0.85 {
+            // +1 Minion Skills on endgame Helmets is the floor roll (1-2); useful, not chase (+2)
+            out.points = 12;
+            out.quality = RollQuality::Good;
         } else {
             out.points = 17;
             out.quality = RollQuality::Good;
         }
     }
-    // 2. Movement Speed (mandatory on boots; 15% MS is already great in early acts)
+    // 2. Movement Speed (mandatory on boots; 15% MS is great in early acts, but filler in endgame)
     else if lower.contains("movement speed") || lower.contains("скорости передвижения") {
         out.ms_contrib = val;
         if val >= (30.0 * scale).max(15.0) {
@@ -77,11 +99,14 @@ pub(crate) fn evaluate_mod_roll(
         } else if val >= (25.0 * scale).max(10.0) {
             out.points = 20;
             out.quality = RollQuality::Good;
-        } else if val >= 10.0 {
+        } else if val >= 20.0 || (scale < 0.85 && val >= 10.0) {
             out.points = 11;
             out.quality = RollQuality::Mid;
+        } else if val >= 15.0 {
+            out.points = 5;
+            out.quality = RollQuality::Mid;
         } else {
-            out.points = 3;
+            out.points = 2;
             out.quality = RollQuality::Weak;
         }
     }
@@ -312,7 +337,7 @@ pub(crate) fn evaluate_mod_roll(
     else if (lower.contains("maximum mana") || lower.contains("максимуму маны"))
         && (slot.is_ring || slot.is_amulet || slot.is_caster || slot.is_armour_slot)
     {
-        if slot.is_armour_slot && !slot.has_base_es {
+        if (slot.is_armour_slot && !slot.has_base_es) || slot.is_sceptre {
             if val >= (90.0 * scale).max(40.0) {
                 out.points = 5;
                 out.quality = RollQuality::Mid;
@@ -348,7 +373,7 @@ pub(crate) fn evaluate_mod_roll(
         } else if val >= 15.0 {
             out.points = 12;
             out.quality = RollQuality::Good;
-        } else if val >= 9.0 {
+        } else if val >= 7.0 {
             out.points = 5;
             out.quality = RollQuality::Mid;
         }
@@ -382,14 +407,19 @@ pub(crate) fn evaluate_mod_roll(
         } else if slot.is_caster
             && (lower.contains("cast speed") || lower.contains("скорости сотворения"))
         {
-            // Wands/Staves roll 9-34% Cast Speed; T7 12% is low, not Good.
-            if val >= 25.0 {
+            // 2H Staves roll up to ~52% Cast Speed (30% is T4); 1H Wands/Foci roll 9-34%.
+            let (top_cs, good_cs, mid_cs) = if slot.poe2db_slot == Some("staff") {
+                (42.0, 32.0, 22.0)
+            } else {
+                (25.0, 18.0, 12.0)
+            };
+            if val >= top_cs {
                 out.points = 19;
                 out.quality = RollQuality::Top;
-            } else if val >= 18.0 {
+            } else if val >= good_cs {
                 out.points = 13;
                 out.quality = RollQuality::Good;
-            } else if val >= 12.0 {
+            } else if val >= mid_cs {
                 out.points = 6;
                 out.quality = RollQuality::Mid;
             } else if val >= 6.0 {
@@ -426,8 +456,24 @@ pub(crate) fn evaluate_mod_roll(
         && !lower.contains("taken")
     {
         let is_base_crit = lower.contains('+') && val <= 5.0;
+        let is_spell_crit_chance = (lower.contains("for spells") || lower.contains("для чар"))
+            && (lower.contains("chance") || lower.contains("шанс"));
+        let is_spell_crit_bonus = (lower.contains("for spells") || lower.contains("для чар"))
+            && (lower.contains("bonus") || lower.contains("бонус"));
         let (top_t, good_t) = if slot.is_jewel {
             (14.0, 9.0)
+        } else if is_spell_crit_chance && slot.poe2db_slot == Some("staff") {
+            // 2H Staff Spell Crit Chance rolls up to 109% (T1 90-109, T2 80-89, T3 70-79)
+            (80.0, 58.0)
+        } else if is_spell_crit_bonus && slot.poe2db_slot == Some("staff") {
+            // 2H Staff Spell Crit Damage Bonus rolls up to 68% (T1 55-68, T2 46-54, T3 37-45, T4 30-36)
+            (48.0, 34.0)
+        } else if is_spell_crit_chance && slot.poe2db_slot == Some("wand") {
+            // Wand Spell Crit Chance rolls up to 73% (T1 60-73, T2 54-59, T3 47-53, T4 40-46, T5 34-39)
+            (54.0, 40.0)
+        } else if is_spell_crit_chance && slot.poe2db_slot == Some("focus") {
+            // Focus Spell Crit Chance rolls up to 60% (T1 54-60, T2 47-53, T3 40-46)
+            (47.0, 36.0)
         } else {
             (28.0, 15.0)
         };
@@ -473,12 +519,14 @@ pub(crate) fn evaluate_mod_roll(
         }
     }
     // 10c. Gain #% of Damage as Extra Fire/Cold/Lightning/Chaos (premier PoE 2 caster & weapon stat;
-    // Wands/Staves roll 13-30%, so T5 16% is Mid, while 20-24% is Good and 25%+ is Top)
+    // 2H Staves roll up to ~65%, while 1H Wands roll 13-30%).
     else if (lower.contains("gain") && lower.contains("as extra"))
         || lower.contains("в виде дополнительного урона")
     {
         let (top_t, good_t, mid_t) = if slot.is_jewel {
             (8.0, 5.0, 3.0)
+        } else if slot.poe2db_slot == Some("staff") {
+            (55.0, 42.0, 25.0)
         } else {
             (25.0, 20.0, 12.0)
         };
@@ -662,20 +710,27 @@ pub(crate) fn evaluate_mod_roll(
     } else if lower.contains("block chance")
         || lower.contains("шанса блока")
         || lower.contains("шансу блока")
-        || lower.contains("mana regeneration")
-        || lower.contains("регенерации маны")
     {
-        // Hybrid Mana Regen + Light Radius caps around 22% (not comparable to pure 40-70% Mana Regen)
-        if m.is_hybrid && (lower.contains("mana") || lower.contains("маны")) {
-            if val >= 10.0 {
-                out.points = 6;
-                out.quality = RollQuality::Mid;
-            }
-        } else if val >= if slot.is_jewel { 12.0 } else { 35.0 } {
+        if val >= if slot.is_jewel { 12.0 } else { 35.0 } {
             out.points = 14;
             out.quality = RollQuality::Good;
         } else if val >= 5.0 {
             out.points = 8;
+            out.quality = RollQuality::Mid;
+        }
+    } else if lower.contains("mana regeneration") || lower.contains("регенерации маны") {
+        // Hybrid Mana Regen + Light Radius caps around 22%; on Sceptres Mana Regen is secondary to Minion/Spirit/Allies.
+        // On Amulets/Rings/Caster gear, Mana Regen is a utility suffix (max +10 Good, not a +16 chase driver).
+        if m.is_hybrid || slot.is_sceptre {
+            if val >= 10.0 {
+                out.points = 6;
+                out.quality = RollQuality::Mid;
+            }
+        } else if val >= if slot.is_jewel { 12.0 } else { 45.0 } {
+            out.points = 10;
+            out.quality = RollQuality::Good;
+        } else if val >= if slot.is_jewel { 6.0 } else { 20.0 } {
+            out.points = 6;
             out.quality = RollQuality::Mid;
         }
     }
@@ -804,11 +859,11 @@ pub(crate) fn evaluate_mod_roll(
     }
     // 13. All Attributes / Single High Attribute
     else if lower.contains("all attributes") || lower.contains("всем характеристикам") {
-        if val >= 18.0 {
+        if val >= 21.0 {
             out.points = 16;
             out.quality = RollQuality::Top;
-        } else if val >= 11.0 {
-            out.points = 10;
+        } else if val >= 14.0 {
+            out.points = 11;
             out.quality = RollQuality::Good;
         } else {
             out.points = 5;
@@ -821,7 +876,12 @@ pub(crate) fn evaluate_mod_roll(
         || lower.contains("к ловкости")
         || lower.contains("к интеллекту")
     {
-        if val >= 30.0 {
+        if slot.is_sceptre {
+            if val >= 25.0 {
+                out.points = 5;
+                out.quality = RollQuality::Mid;
+            }
+        } else if val >= 30.0 {
             out.points = 12;
             out.quality = RollQuality::Good;
         } else if val >= 18.0 {

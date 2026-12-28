@@ -1080,10 +1080,16 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
     {
         Some(("Astramentis", "Астраментис (Astramentis)"))
     } else if base_low.contains("heavy belt")
+        || raw_base_low.contains("тяжёлый ремень")
+        || raw_base_low.contains("тяжелый ремень")
         || raw_base_low.contains("тяжёлый пояс")
         || raw_base_low.contains("тяжелый пояс")
     {
         Some(("Headhunter", "Охотник за головами (Headhunter)"))
+    } else if base_low.contains("utility belt")
+        || raw_base_low.contains("практичный ремень")
+    {
+        Some(("Mageblood", "Волшебная кровь (Mageblood)"))
     } else if base_low.contains("sapphire ring") || raw_base_low.contains("кольцо с сапфиром") {
         Some(("Dream Fragments", "Фрагменты сновидений (Dream Fragments)"))
     } else {
@@ -1136,8 +1142,21 @@ fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
         "breach ring",
         "кольцо разлома",
         "dusk ring",
+        "сумеречное кольцо",
         "gloam ring",
+        "мглистое кольцо",
+        "penumbra ring",
+        "кольцо полутени",
         "tenebrous ring",
+        "тусклое кольцо",
+        "dusk amulet",
+        "сумеречный амулет",
+        "gloam amulet",
+        "мглистый амулет",
+        "penumbra amulet",
+        "амулет полутени",
+        "tenebrous amulet",
+        "тусклый амулет",
     ]
     .iter()
     .any(|kw| base_low.contains(kw) || raw_base_low.contains(kw));
@@ -1337,7 +1356,19 @@ pub(crate) fn deterministic_fallback(
             && ((is_body_or_2h && item.sockets >= 3) || (!is_body_or_2h && item.sockets >= 2));
         let has_corrupted_enchant = is_unique
             && item.corrupted
-            && item.mods.iter().any(|m| m.kind == ModKind::Enchant);
+            && item.mods.iter().any(|m| {
+                if m.kind != ModKind::Enchant {
+                    return false;
+                }
+                let l = m.text.to_lowercase();
+                // Ignore filler Vaal enchants (attribute reqs, light radius, minor stun/regen) on 1 ex uniques.
+                !(l.contains("attribute requirements")
+                    || l.contains("требований к характеристикам")
+                    || l.contains("light radius")
+                    || l.contains("радиуса обзора")
+                    || l.contains("stun threshold")
+                    || l.contains("порогу оглушения"))
+            });
         let has_corrupted_upside =
             is_unique && (item.has_overroll || has_extra_vaal_socket || has_corrupted_enchant);
 
@@ -1968,5 +1999,29 @@ Corrupted";
 Уровень предмета: 69";
         let ru_ring = parse_item(ru_ring_raw).unwrap();
         assert_eq!(ru_ring.canonical_lookup_name, "Whisper of the Brotherhood");
+
+        // 5. RU Normal Heavy Belt ("Тяжёлый ремень") & Utility Belt ("Практичный ремень") -> Chance Orb Base
+        let ru_heavy_belt = parse_item("\
+Класс предмета: Пояса
+Редкость: Обычный
+Тяжёлый ремень
+--------
+Уровень предмета: 78").unwrap();
+        assert_eq!(ru_heavy_belt.canonical_lookup_name, "Heavy Belt");
+        let v_hb = deterministic_fallback(&ru_heavy_belt, None, 2.0, "ru");
+        assert_eq!(v_hb.action, VerdictAction::Sell);
+        assert_eq!(v_hb.action_label.as_deref(), Some("БАЗА"));
+        assert!(v_hb.summary.contains("Headhunter"));
+
+        let ru_util_belt = parse_item("\
+Класс предмета: Пояса
+Редкость: Обычный
+Практичный ремень
+--------
+Уровень предмета: 80").unwrap();
+        assert_eq!(ru_util_belt.canonical_lookup_name, "Utility Belt");
+        let v_ub = deterministic_fallback(&ru_util_belt, None, 2.0, "ru");
+        assert_eq!(v_ub.action, VerdictAction::Sell);
+        assert!(v_ub.summary.contains("Mageblood"));
     }
 }

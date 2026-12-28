@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Check, Copy, ExternalLink, Flag, Pin, Search, Sparkles, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Flag, Pin, RotateCcw, Search, Sparkles, X } from "lucide-react";
 import { api } from "../lib/tauri";
 import { resolveUiLang, translations, type Lang } from "../i18n";
 import type {
@@ -321,8 +321,18 @@ function sanitizeCraftText(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
+function extractCraftStepCaption(summary: string): string {
+  return summary
+    .replace(/^(?:Score|Оценка)\s+\d+\s*->\s*\d+\s*\([^)]*\)\s*·\s*/i, "")
+    .replace(/\s*·?\s*(?:Score|Оценка)\s+\d+\s*->\s*\d+(?:\s*\([^)]*\))?\s*$/i, "")
+    .trim();
+}
+
 function CurrencyIcon({ id, url, alt }: { id: string; url?: string | null; alt: string }) {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [url]);
   if (url && !imgFailed) {
     return (
       <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] border border-[#383126] bg-[#1c1914] p-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
@@ -349,6 +359,9 @@ function CurrencyIcon({ id, url, alt }: { id: string; url?: string | null; alt: 
     essence: { fill: "#162d3d", rim: "#66c7ff", glyph: "✦" },
     regal: { fill: "#1a2845", rim: "#8ab8ff", glyph: "R" },
     greater_regal: { fill: "#1a2845", rim: "#8ab8ff", glyph: "R+" },
+    chaos: { fill: "#362519", rim: "#e39864", glyph: "C" },
+    annul: { fill: "#2e1a2e", rim: "#d48ee6", glyph: "×" },
+    divine: { fill: "#3d3316", rim: "#f5df8a", glyph: "D" },
     alchemy: { fill: "#3b2e13", rim: "#e0b85c", glyph: "A" },
     augment: { fill: "#17293b", rim: "#72a8e3", glyph: "+" },
     transmute: { fill: "#17293b", rim: "#72a8e3", glyph: "T" },
@@ -571,14 +584,14 @@ function AffixTierBadge({
       n == null ? undefined : avg ? `~${Math.round(n)}` : Number.isInteger(n) ? `${n}` : `${Math.round(n * 10) / 10}`;
 
     return (
-      <span className="group/aff relative shrink-0 cursor-help">
+      <span className="group/aff relative inline-flex shrink-0 items-center cursor-help">
         <span
-          className={`inline-flex items-center overflow-hidden rounded-[3px] border ${borderCls} bg-[#1c1a20] font-mono text-[9.5px] font-bold tabular-nums leading-none`}
+          className={`inline-flex h-[16px] items-center overflow-hidden rounded-[3px] border ${borderCls} bg-[#1c1a20] font-mono text-[9.5px] font-bold tabular-nums leading-none`}
         >
           {sideLabel && (
-            <span className={`px-1 py-[2px] ${leftCls}`}>{sideLabel}</span>
+            <span className={`inline-flex h-full items-center px-1 ${leftCls}`}>{sideLabel}</span>
           )}
-          <span className={`${sideLabel ? `border-l ${divCls}` : ""} px-1 py-[2px] text-[#e3dcd0]`}>
+          <span className={`${sideLabel ? `border-l ${divCls}` : ""} inline-flex h-full items-center px-1 text-[#e3dcd0]`}>
             {tiersText}
           </span>
         </span>
@@ -645,8 +658,8 @@ function AffixTierBadge({
 
   if (affixKind === "enchant") {
     return (
-      <span className="group/aff relative shrink-0 cursor-help">
-        <span className="inline-flex items-center rounded-[3px] border border-[#4b3863] bg-[#20182b] px-1 py-[1px] font-mono text-[9.5px] font-medium leading-none text-[#cca3f5]">
+      <span className="group/aff relative inline-flex shrink-0 items-center cursor-help">
+        <span className="inline-flex h-[16px] items-center rounded-[3px] border border-[#4b3863] bg-[#20182b] px-1 font-mono text-[9.5px] font-medium leading-none text-[#cca3f5]">
           {ru ? "улуч." : "ench."}
         </span>
         <span
@@ -662,8 +675,8 @@ function AffixTierBadge({
 
   if (affixKind === "implicit") {
     return (
-      <span className="group/aff relative shrink-0 cursor-help">
-        <span className="inline-flex items-center rounded-[3px] border border-[#3a3642] bg-[#1e1c24] px-1 py-[1px] font-mono text-[9.5px] font-medium leading-none text-[#a8a196]">
+      <span className="group/aff relative inline-flex shrink-0 items-center cursor-help">
+        <span className="inline-flex h-[16px] items-center rounded-[3px] border border-[#3a3642] bg-[#1e1c24] px-1 font-mono text-[9.5px] font-medium leading-none text-[#a8a196]">
           {ru ? "собств." : "impl."}
         </span>
         <span
@@ -708,13 +721,13 @@ function AffixTierBadge({
       : "bg-[#152436] text-[#8bc2f5]";
     const divCls = isPrefix ? "border-[#5c4a2a]" : "border-[#2f4b6b]";
     return (
-      <span className="group/aff relative shrink-0 cursor-help">
+      <span className="group/aff relative inline-flex shrink-0 items-center cursor-help">
         <span
-          className={`inline-flex items-center overflow-hidden rounded-[3px] border ${borderCls} bg-[#1c1a20] font-mono text-[10px] font-bold tabular-nums leading-none`}
+          className={`inline-flex h-[16px] items-center overflow-hidden rounded-[3px] border ${borderCls} bg-[#1c1a20] font-mono text-[10px] font-bold tabular-nums leading-none`}
         >
-          <span className={`px-1 py-[2px] ${leftCls}`}>{isPrefix ? "P" : "S"}</span>
+          <span className={`inline-flex h-full items-center px-1 ${leftCls}`}>{isPrefix ? "P" : "S"}</span>
           {tier !== null && (
-            <span className={`border-l ${divCls} px-1 py-[2px] text-[#e3dcd0]`}>T{tier}</span>
+            <span className={`inline-flex h-full items-center border-l ${divCls} px-1 text-[#e3dcd0]`}>T{tier}</span>
           )}
         </span>
         <span
@@ -994,11 +1007,15 @@ export function OverlayWindow() {
       setLang(resolveUiLang(p.settings.ui_language));
     });
 
+    let disposed = false;
     let unlistenEvent: (() => void) | null = null;
     let unlistenDismiss: (() => void) | null = null;
     let unlistenMouseMoved: (() => void) | null = null;
+    let unlistenCacheCleared: (() => void) | null = null;
+    let unlistenCraftLogUpdated: (() => void) | null = null;
 
     const applyIncomingEvent = (payload: OverlayEvent) => {
+      if (disposed) return;
       lastEventAtRef.current = Date.now();
       clearFadeTimer();
       setClosing(false);
@@ -1009,6 +1026,7 @@ export function OverlayWindow() {
       setEvent(payload);
       if (payload.status === "result" || payload.status === "passive") {
         void api.getSettings().then((p) => {
+          if (disposed) return;
           if (p.settings.ui_language === "auto" && payload.status === "result") {
             setLang(payload.result.item.locale === "ru" ? "ru" : "en");
           } else {
@@ -1021,10 +1039,14 @@ export function OverlayWindow() {
     void api
       .onOverlayEvent(applyIncomingEvent)
       .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
         unlistenEvent = fn;
         // Hydrate if an event was emitted right before the WebView finished attaching listeners.
         void api.getLastOverlayEvent().then((cached) => {
-          if (cached && lastEventAtRef.current === 0) {
+          if (!disposed && cached && lastEventAtRef.current === 0) {
             applyIncomingEvent(cached);
           }
         });
@@ -1032,6 +1054,7 @@ export function OverlayWindow() {
 
     void api
       .onOverlayDismiss(() => {
+        if (disposed) return;
         // Ignore stale dismiss events racing with a freshly opened overlay.
         if (Date.now() - lastEventAtRef.current < 220) {
           return;
@@ -1041,15 +1064,77 @@ export function OverlayWindow() {
         }
       })
       .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
         unlistenDismiss = fn;
       });
 
     void api
       .onOverlayMouseMoved(() => {
-        setMouseMoved(true);
+        if (!disposed) setMouseMoved(true);
       })
       .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
         unlistenMouseMoved = fn;
+      });
+
+    void api
+      .onCacheCleared(() => {
+        if (disposed) return;
+        aiSessionCache.clear();
+        tradeSessionCache.clear();
+        setEventSeq((n) => n + 1);
+        setEvent((prev) =>
+          prev && prev.status === "result"
+            ? {
+                ...prev,
+                result: {
+                  ...prev.result,
+                  craft_diff: null,
+                  craft_steps: [],
+                },
+              }
+            : prev
+        );
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenCacheCleared = fn;
+      });
+
+    void api
+      .onCraftLogUpdated(() => {
+        if (disposed) return;
+        void api.getCraftLog().then((sessions) => {
+          if (disposed || sessions.length > 0) return;
+          setEvent((prev) =>
+            prev && prev.status === "result"
+              ? {
+                  ...prev,
+                  result: {
+                    ...prev.result,
+                    craft_diff: null,
+                    craft_steps: [],
+                  },
+                }
+              : prev
+          );
+        }).catch(() => {});
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenCraftLogUpdated = fn;
       });
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1060,11 +1145,14 @@ export function OverlayWindow() {
     window.addEventListener("keydown", onKeyDown);
 
     return () => {
+      disposed = true;
       clearFadeTimer();
       window.removeEventListener("keydown", onKeyDown);
       if (unlistenEvent) unlistenEvent();
       if (unlistenDismiss) unlistenDismiss();
       if (unlistenMouseMoved) unlistenMouseMoved();
+      if (unlistenCacheCleared) unlistenCacheCleared();
+      if (unlistenCraftLogUpdated) unlistenCraftLogUpdated();
     };
   }, []);
 
@@ -1503,6 +1591,7 @@ function ResultCard({
     build_fit,
     craft_plan,
     craft_diff,
+    craft_steps,
     possible_uniques,
     trade_status: initialTradeStatus,
     poe2db_url,
@@ -1563,11 +1652,88 @@ function ResultCard({
         label
       ));
 
-  const initialCachedTrade = getSessionCache(tradeSessionCache, item.raw_text);
-  const [selectedMods, setSelectedMods] = useState<string[]>(() => {
-    if (initialCachedTrade) {
-      return initialCachedTrade.mods;
+  const isUniqueJewel =
+    item.rarity === "unique" && /jewel|самоцвет/i.test(item.item_class);
+  const isStaticUniqueJewelMod = (text: string): boolean => {
+    const t = text.trim();
+    if (
+      /^passives in radius can be allocated\b/i.test(t) ||
+      /^пассивные умения в радиусе могут быть выбраны\b/i.test(t) ||
+      /small passive skills in radius grant nothing|малые пассивные умения в радиусе ничего не дают/i.test(t)
+    ) {
+      return true;
     }
+    if (
+      /\b\d{3,5}\b/.test(t) &&
+      /conquered|заво[её]ван|remembranc|увековеч|воспоминан|in the name of|во имя/i.test(t)
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const isVariableUniqueJewelMod = (text: string): boolean => {
+    const t = text.trim();
+    return (
+      /to level of all .+ skills|к уровню всех умений\s+/i.test(t) ||
+      /(?:small|notable) passive skills in radius also grant|(?:малые|значимые) пассивные умения в радиусе также/i.test(
+        t
+      ) ||
+      /only affects passives in .+ ring|влияет только на пассивные умения внутри .+ кольца/i.test(
+        t
+      ) ||
+      /passives in radius of .+ can be allocated|пассивные умения в радиусе .+ могут быть выбраны/i.test(
+        t
+      ) ||
+      /^(?:allocates|активирует)\s+/i.test(t)
+    );
+  };
+  const isUniqueModFilterable = (m: (typeof item.mods)[number]): boolean =>
+    m.roll_pct !== null || (isUniqueJewel && m.kind !== "rune" && !isStaticUniqueJewelMod(m.text));
+
+  const initialCachedTrade = getSessionCache(tradeSessionCache, item.raw_text);
+  const defaultSelectedMods = useMemo<string[]>(() => {
+    if (isUniqueJewel) {
+      const explicitMods = item.mods.filter(
+        (m) => m.kind === "explicit" && !isStaticUniqueJewelMod(m.text)
+      );
+      // 1. Variable chase jewel mods (Prism of Belief, Against the Darkness,
+      //    Controlled Metamorphosis ring size, From Nothing keystone, Megalomaniac notables)
+      const variableMods = explicitMods
+        .filter((m) => isVariableUniqueJewelMod(m.text))
+        .map((m) => m.text)
+        .slice(0, 3);
+      if (variableMods.length > 0) return variableMods;
+
+      // 2. Heart of the Well: 4 random explicit mods define the entire price
+      const canonical = (item.canonical_lookup_name ?? item.name).toLowerCase();
+      if (canonical === "heart of the well" || /сердце колодца/i.test(item.name)) {
+        const prio = (txt: string) =>
+          /extra .*damage|дополнительн.*урон|crit|крит|speed|скорост|maximum life|максимуму здоровья|energy shield|энергетического щита/i.test(
+            txt
+          )
+            ? 0
+            : 1;
+        return [...explicitMods]
+          .filter((m) => !m.text.trim().startsWith("-"))
+          .sort((a, b) => prio(a.text) - prio(b.text))
+          .slice(0, 3)
+          .map((m) => m.text);
+      }
+
+      // 3. Roll-driven unique jewels (e.g. The Adorned or high-roll jewels >= 80%)
+      const isAdorned = canonical === "the adorned" || /украшенный/i.test(item.name);
+      const minRoll = isAdorned ? 50 : 80;
+      return explicitMods
+        .filter(
+          (m) =>
+            m.roll_pct !== null &&
+            !m.text.trim().startsWith("-") &&
+            (m.is_overroll || m.roll_pct >= minRoll)
+        )
+        .slice(0, 2)
+        .map((m) => m.text);
+    }
+
     const filterable = verdict.score_breakdown.filter(
       (f) =>
         f.points > 0 &&
@@ -1586,14 +1752,17 @@ function ResultCard({
         (isBoots && /movement speed|скорости передвижения/i.test(f.label)) ||
         (isBodyOrAmulet &&
           /to spirit|к духу/i.test(f.label) &&
-          (parseSingleNumberStat(f.label)?.value ?? 0) >= 35)
+          (parseSingleNumberStat(f.label)?.value ?? 0) >= 30)
     );
     const hasDpsFilter = Boolean(item.weapon_stats && item.weapon_stats.total_dps >= 150);
     // On high-DPS weapons, Equipment DPS >= 85% already anchors the search; only auto-check truly
     // strong extra mods (+Skills, Crit, Arrows) instead of falling back to Mid utility like Life on Kill.
     const rawPool = hasDpsFilter || strong.length >= 2 ? strong : filterable;
-    // On caster weapons/foci, prefer Cast Speed over single Attributes (+Int) when auto-selecting top 3 Trade filters.
-    const pool = isCasterItem
+    // Slot-aware priority for top 3 auto-selected Trade filters:
+    // - Caster gear: prefer Cast Speed over single Attributes (+Int).
+    // - Amulets / Body Armour: ALWAYS prioritize +Level to Skills and +Spirit (>= 30) first,
+    //   since Spirit on an Amulet with +Skills is a 10x+ price multiplier.
+    const poolSorted = isCasterItem
       ? [...rawPool].sort((a, b) => {
           const prio = (lbl: string) =>
             /cast speed|скорости сотворения/i.test(lbl)
@@ -1603,35 +1772,89 @@ function ResultCard({
                 : 0;
           return prio(a.label) - prio(b.label);
         })
-      : rawPool;
+      : isBodyOrAmulet
+        ? [...rawPool].sort((a, b) => {
+            const prio = (lbl: string) =>
+              /to level of all|к уровню всех|к уровню умений/i.test(lbl)
+                ? -2
+                : /to spirit|к духу/i.test(lbl) &&
+                    (parseSingleNumberStat(lbl)?.value ?? 0) >= 30
+                  ? -1
+                  : 0;
+            return prio(a.label) - prio(b.label);
+          })
+        : rawPool;
+    // Prefer non-hybrid mod labels over hybrid labels for the same stat template so `defaultSelectedMods`
+    // matches `mergeDuplicateModFactors`'s `tradeKey` and keeps `isCustomSelection` accurate after toggles.
+    const pool = [...poolSorted].sort((a, b) => {
+      const sa = parseSingleNumberStat(a.label);
+      const sb = parseSingleNumberStat(b.label);
+      if (sa && sb && sa.template === sb.template) {
+        return Number(Boolean(a.is_hybrid)) - Number(Boolean(b.is_hybrid));
+      }
+      return 0;
+    });
     // Count all Elemental Resistances as ONE Trade filter slot (they merge into pseudo_total_elemental_resistance),
     // so triple-res gear auto-selects Life + all 3 resists on the first click!
     const chosen: string[] = [];
     const seenTemplates = new Set<string>();
     let slotsUsed = 0;
     let eleResSlotUsed = false;
+    let singleElePctDmgUsed = false;
+    const isRingOrAmulet = /ring|кольц|amulet|амулет/i.test(item.item_class);
+    const isSingleElementPctDmg = (lbl: string): boolean =>
+      /(?:increased|увеличение).*(?:fire|cold|lightning|огн|холод|молн).*(?:damage|урон)|(?:увеличение урона от (?:огня|холода|молнии))/i.test(
+        lbl
+      ) && !/elemental|стихий|adds |добавляет |resistance|сопротивлен/i.test(lbl);
     for (const f of pool) {
       const single = parseSingleNumberStat(f.label);
       if (single && seenTemplates.has(single.template)) {
         continue;
       }
+      if (isRingOrAmulet && isSingleElementPctDmg(f.label)) {
+        if (singleElePctDmgUsed) continue;
+        singleElePctDmgUsed = true;
+      }
       const isEle = isEleResFilterLabel(f.label);
+      // Allow a 4th auto-selected Trade filter slot ONLY for genuine Top-tier chase mods
+      // (e.g. 4x T1/T2 Rank S rings/amulets with All Res + Life + Chaos Dmg + Chaos Res).
+      const slotLimit = f.quality === "top" ? 4 : 3;
       if (isEle) {
         if (!eleResSlotUsed) {
-          if (slotsUsed >= 3) continue;
+          if (slotsUsed >= slotLimit) continue;
           eleResSlotUsed = true;
           slotsUsed += 1;
         }
       } else {
-        if (slotsUsed >= 3) continue;
+        if (slotsUsed >= slotLimit) continue;
         slotsUsed += 1;
       }
       if (single) seenTemplates.add(single.template);
       chosen.push(f.label);
     }
+    // If Elemental Resistance is already part of the selected filter set, include any remaining
+    // Mid+ (>= 15% / points >= 5) elemental resists on the item too: they all merge into the
+    // single `pseudo_total_elemental_resistance` filter instead of under-counting total resists.
+    if (eleResSlotUsed) {
+      for (const f of filterable) {
+        if (
+          f.points >= 5 &&
+          isEleResFilterLabel(f.label) &&
+          !chosen.includes(f.label)
+        ) {
+          chosen.push(f.label);
+        }
+      }
+    }
     if (chosen.length > 0 || hasDpsFilter) return chosen;
     return verdict.key_mods.filter((m) => itemModSet.has(m)).slice(0, 3);
-  });
+  }, [item.raw_text]);
+  const [selectedMods, setSelectedMods] = useState<string[]>(() =>
+    initialCachedTrade ? initialCachedTrade.mods : defaultSelectedMods
+  );
+  const isCustomSelection =
+    selectedMods.length !== defaultSelectedMods.length ||
+    selectedMods.some((m) => !defaultSelectedMods.includes(m));
   const [lastSearchedMods, setLastSearchedMods] = useState<string[] | null>(
     () => initialCachedTrade?.mods ?? null
   );
@@ -1643,6 +1866,7 @@ function ResultCard({
     () => Boolean(initialCachedTrade?.est.this_base_only)
   );
   const [diffDismissed, setDiffDismissed] = useState(false);
+  const [overlayTab, setOverlayTab] = useState<"overview" | "craft_log">("overview");
   const [tradeLoading, setTradeLoading] = useState(false);
   const [tradeResult, setTradeResult] = useState<TradeEstimate | null>(
     () => initialCachedTrade?.est ?? null
@@ -1733,14 +1957,23 @@ function ResultCard({
     return src;
   };
 
-  // Guard against false golden Rank S promotion when an over-filtered search has <10 listings,
-  // a floor listing at or below threshold (e.g. 1 ex), and an extreme outlier spread (e.g. 1 ex -> 2 div).
+  // Guard against false promotion when an over-filtered search has <=20 listings with an extreme
+  // outlier spread (e.g. 1 ex -> 20 div), OR <=5 listings while filtering on Weak (0-pt) filler mods.
+  const searchedModsList = lastSearchedMods ?? selectedMods;
+  const searchedWeakMod = searchedModsList.some((m) =>
+    verdict.score_breakdown.some(
+      (f) => f.label === m && f.points <= 0 && f.quality === "weak"
+    )
+  );
   const unreliableOverfiltered = Boolean(
     tradeResult &&
-      tradeResult.total_matches < 10 &&
-      tradeResult.min_exalted > 0 &&
-      tradeResult.min_exalted <= minThreshold &&
-      tradeResult.max_exalted > tradeResult.min_exalted * 4.0
+      ((tradeResult.total_matches <= 20 &&
+        tradeResult.min_exalted > 0 &&
+        tradeResult.min_exalted <= minThreshold &&
+        tradeResult.max_exalted > tradeResult.min_exalted * 4.0) ||
+        (searchedWeakMod &&
+          tradeResult.total_matches <= 5 &&
+          (verdict.local_score ?? 100) < 60))
   );
 
   // Sync verdict, rank emblem, and header price BOTH up and down when live Trade results arrive.
@@ -1798,6 +2031,9 @@ function ResultCard({
       (gradeRank[tradeImpliedGrade] ?? 0) > (gradeRank[baseGrade] ?? 0))
       ? tradeImpliedGrade
       : baseGrade;
+  const gradeOverriddenByTrade = Boolean(
+    tradeImpliedGrade && baseGrade && effectiveGrade && effectiveGrade !== baseGrade
+  );
   const liveTradeSummary =
     !activeVerdict.from_ai && tradeResult && (promotedToSell || demotedByCheapTrade)
       ? promotedToSell
@@ -1852,6 +2088,14 @@ function ResultCard({
       item.mods.some((m) => m.kind === "fractured" || m.kind === "desecrated") ||
       (/jewel|самоцвет/i.test(item.item_class) && (activeVerdict.local_score ?? 0) >= 35));
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const handleAskAi = async () => {
     if (aiLoading) return;
     setAiLoading(true);
@@ -1865,12 +2109,14 @@ function ResultCard({
         tradeResult
       );
       setSessionCache(aiSessionCache, item.raw_text, res);
-      setAiOverride(res);
+      if (mountedRef.current) setAiOverride(res);
     } catch (e) {
-      setAiError(String(e));
+      if (mountedRef.current) setAiError(String(e));
     } finally {
-      setAiLoading(false);
-      onTradeBusyChange(false);
+      if (mountedRef.current) {
+        setAiLoading(false);
+        onTradeBusyChange(false);
+      }
     }
   };
 
@@ -1927,7 +2173,9 @@ function ResultCard({
           : "";
     if (effectiveGrade && verdict.local_score !== null) {
       lines.push(
-        `${effectiveLabel} | Rank ${effectiveGrade} (${verdict.local_score}/100)${liveTradeSuffix}`
+        gradeOverriddenByTrade
+          ? `${effectiveLabel} | Rank ${effectiveGrade} (${isUiRu ? "статы" : "mods"} ${verdict.local_score}/100)${liveTradeSuffix}`
+          : `${effectiveLabel} | Rank ${effectiveGrade} (${verdict.local_score}/100)${liveTradeSuffix}`
       );
     } else if (liveTradeSuffix) {
       lines.push(`${effectiveLabel}${liveTradeSuffix}`);
@@ -1996,14 +2244,22 @@ function ResultCard({
     try {
       const est = await api.searchTradeSimilar(item, modsToUse, statusToUse, baseOnlyToUse);
       setSessionCache(tradeSessionCache, item.raw_text, { est, mods: [...modsToUse] });
-      setLastSearchedMods([...modsToUse]);
-      setTradeResult(est);
+      if (mountedRef.current) {
+        setLastSearchedMods([...modsToUse]);
+        setTradeResult(est);
+      }
     } catch (e) {
-      setTradeError(String(e));
-      void api.getTradeCooldownSecs().then(setTradeCooldown).catch(() => {});
+      if (mountedRef.current) {
+        setTradeError(String(e));
+        void api.getTradeCooldownSecs().then((s) => {
+          if (mountedRef.current) setTradeCooldown(s);
+        }).catch(() => {});
+      }
     } finally {
-      setTradeLoading(false);
-      onTradeBusyChange(false);
+      if (mountedRef.current) {
+        setTradeLoading(false);
+        onTradeBusyChange(false);
+      }
     }
   };
 
@@ -2214,16 +2470,27 @@ function ResultCard({
             </div>
             {verdict.local_score !== null && (
               <div className="group relative mt-1 flex cursor-help items-center gap-2">
-                <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[#242229]">
-                  <div
-                    className={`h-full rounded-full ${effStyle.bar}`}
-                    style={{ width: `${verdict.local_score}%` }}
-                  />
-                </div>
-                <span className="text-xs font-bold text-[#ece7dc] underline decoration-[#5a544c] decoration-dotted underline-offset-2">
-                  {verdict.local_score}
-                  <span className="font-normal text-[#857e73]">/100</span>
-                </span>
+                {gradeOverriddenByTrade ? (
+                  <span className="text-[11.5px] text-[#9c958a] underline decoration-[#5a544c] decoration-dotted underline-offset-2">
+                    {isUiRu ? "Статы" : "Mod score"}{" "}
+                    <span className="font-semibold text-[#d4cec3]">{verdict.local_score}</span>/100
+                    {" · "}
+                    {isUiRu ? "ранг по рынку" : "rank by Trade"}
+                  </span>
+                ) : (
+                  <>
+                    <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[#242229]">
+                      <div
+                        className={`h-full rounded-full ${effStyle.bar}`}
+                        style={{ width: `${verdict.local_score}%` }}
+                      />
+                    </div>
+                    <span className="text-xs font-bold text-[#ece7dc] underline decoration-[#5a544c] decoration-dotted underline-offset-2">
+                      {verdict.local_score}
+                      <span className="font-normal text-[#857e73]">/100</span>
+                    </span>
+                  </>
+                )}
                 {verdict.score_breakdown.length > 0 && (
                   <div className="pointer-events-none absolute left-0 top-full z-50 mt-2 w-[310px] rounded-[4px] border border-[#3d3745] bg-[#141319] p-2.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_12px_32px_rgba(0,0,0,0.95)] transition-opacity duration-150 group-hover:opacity-100">
                     <div className="mb-1.5 flex items-center justify-between border-b border-[#272430] pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#9c958a]">
@@ -2314,7 +2581,310 @@ function ResultCard({
         )}
       </div>
 
+      {/* Conditional Overlay Tabs: only shown once this item has >= 1 recorded craft step */}
+      {craft_steps && craft_steps.length > 0 && (
+        <div className="flex items-center gap-1 border-b border-[#242128] bg-[#101014] px-3.5 py-1">
+          <button
+            type="button"
+            onClick={() => setOverlayTab("overview")}
+            className={`rounded-[3px] px-2.5 py-1 text-[11.5px] font-semibold transition ${
+              overlayTab === "overview"
+                ? "bg-[#232028] text-[#f0eae0]"
+                : "text-[#8a8378] hover:text-[#dbd5ca]"
+            }`}
+          >
+            {isUiRu ? "Обзор" : "Overview"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setOverlayTab("craft_log")}
+            className={`inline-flex items-center gap-1.5 rounded-[3px] px-2.5 py-1 text-[11.5px] font-semibold transition ${
+              overlayTab === "craft_log"
+                ? "bg-[#232028] text-[#f0d084]"
+                : "text-[#8a8378] hover:text-[#dbd5ca]"
+            }`}
+          >
+            <span>{isUiRu ? "Лог крафта" : "Craft Log"}</span>
+            <span className="rounded-full bg-[#382d1b] px-1.5 py-[0.5px] font-mono text-[10px] font-bold text-[#f0d084]">
+              {craft_steps.length}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Scrollable Body */}
+      {overlayTab === "craft_log" && craft_steps && craft_steps.length > 0 ? (() => {
+        const startScore = craft_steps[0].prev_score;
+        const endScore = craft_steps[craft_steps.length - 1].cur_score;
+        const totalDelta = endScore - startScore;
+        const totalDeltaStr =
+          totalDelta > 0 ? `+${totalDelta}` : totalDelta < 0 ? `${totalDelta}` : "0";
+        const totalDeltaCls =
+          totalDelta > 0
+            ? "border-[#2e6346] bg-[#12261b] text-[#83ebad]"
+            : totalDelta < 0
+              ? "border-[#6b3036] bg-[#241214] text-[#f29b9b]"
+              : "border-[#3c3947] bg-[#191820] text-[#cfc9be]";
+
+        return (
+        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5">
+          {/* Top Trajectory Strip */}
+          <div className="flex items-center justify-between gap-2 rounded-[4px] border border-[#26232e] bg-[#131218] px-2.5 py-1.5 text-[11px]">
+            <div className="flex items-center gap-1.5 font-mono">
+              <span className="text-[#8f887d]">
+                {isUiRu ? "Итог:" : "Total:"}
+              </span>
+              <span className="text-[#b8b1a5]">{startScore}</span>
+              <span className="text-[#69635a]">→</span>
+              <span className="font-semibold text-[#f0dfba]">{endScore}</span>
+              <span className={`rounded border px-1.5 py-[0.5px] text-[10.5px] font-semibold ${totalDeltaCls}`}>
+                {totalDeltaStr}
+              </span>
+            </div>
+            <span className="text-[10.5px] text-[#7c766c]">
+              {isUiRu
+                ? `${craft_steps.length} ${
+                    craft_steps.length % 10 === 1 && craft_steps.length % 100 !== 11
+                      ? "шаг"
+                      : craft_steps.length % 10 >= 2 &&
+                          craft_steps.length % 10 <= 4 &&
+                          (craft_steps.length % 100 < 10 || craft_steps.length % 100 >= 20)
+                        ? "шага"
+                        : "шагов"
+                  } · 60 мин`
+                : `${craft_steps.length} ${craft_steps.length === 1 ? "step" : "steps"} · 60m`}
+            </span>
+          </div>
+
+          {/* Vertical Craft Timeline */}
+          <div className="relative">
+            {/* Origin Node: Starting State before first orb */}
+            <div className="relative flex items-center gap-2.5 pb-2.5">
+              <div className="relative flex w-7 shrink-0 justify-center">
+                <span className="absolute top-3 bottom-[-18px] left-1/2 w-[1.5px] -translate-x-1/2 bg-[#2c2836]" />
+                <span className="relative z-10 flex h-3 w-3 items-center justify-center rounded-full border border-[#5b5469] bg-[#18161f]">
+                  <span className="h-1 w-1 rounded-full bg-[#a8a0b5]" />
+                </span>
+              </div>
+              <div className="flex min-w-0 flex-1 items-center justify-between gap-2 text-[11px] text-[#8f887d]">
+                <span>{isUiRu ? "Исходный предмет" : "Initial item"}</span>
+                <span className="font-mono text-[#aba498]">
+                  {isUiRu ? `Оценка ${startScore}/100` : `Score ${startScore}/100`}
+                </span>
+              </div>
+            </div>
+
+            {craft_steps.map((st, stepIdx) => {
+              const isLast = stepIdx === craft_steps.length - 1;
+              const dStr =
+                st.score_delta > 0
+                  ? `+${st.score_delta}`
+                  : st.score_delta < 0
+                    ? `${st.score_delta}`
+                    : "0";
+              const deltaPillCls =
+                st.outcome === "win"
+                  ? "border-[#2e6346] bg-[#12261b] text-[#83ebad]"
+                  : st.outcome === "miss"
+                    ? "border-[#6b3036] bg-[#241214] text-[#f29b9b]"
+                    : "border-[#3c3947] bg-[#191820] text-[#cfc9be]";
+              const nodeRingCls =
+                st.outcome === "win"
+                  ? "ring-[#39805a]"
+                  : st.outcome === "miss"
+                    ? "ring-[#7c373f]"
+                    : "ring-[#4a4358]";
+              const railLineCls =
+                st.outcome === "win"
+                  ? "bg-[#2a543d]"
+                  : st.outcome === "miss"
+                    ? "bg-[#4f262b]"
+                    : "bg-[#2e2a38]";
+              const cardBorder =
+                st.outcome === "win"
+                  ? "border-[#244533]"
+                  : st.outcome === "miss"
+                    ? "border-[#462328]"
+                    : "border-[#292633]";
+              const verdictTextCls =
+                st.outcome === "win"
+                  ? "text-[#8ee0af]"
+                  : st.outcome === "miss"
+                    ? "text-[#e39696]"
+                    : "text-[#b8b1a5]";
+              const slotsStr =
+                st.open_prefixes !== null && st.open_suffixes !== null
+                  ? `${st.open_prefixes}P/${st.open_suffixes}S`
+                  : null;
+              const ageMins = Math.max(0, Math.floor((Date.now() / 1000 - st.ts) / 60));
+              const ageStr =
+                ageMins < 1
+                  ? isUiRu
+                    ? "только что"
+                    : "just now"
+                  : isUiRu
+                    ? `${ageMins}м`
+                    : `${ageMins}m`;
+              const orbLabel = isUiRu
+                ? st.orb_name_ru || "Крафт"
+                : st.orb_name_en || "Craft";
+              const shortText = extractCraftStepCaption(isUiRu ? st.summary_ru : st.summary_en);
+              const factors = st.added_factors ?? [];
+              const factorLabels = new Set(factors.map((f) => f.label));
+              const fallbackAdded = st.added_mods.filter((m) => !factorLabels.has(m));
+
+              return (
+                <div
+                  key={`${st.step_num}-${stepIdx}`}
+                  className={`relative flex items-stretch gap-2.5 ${isLast ? "" : "pb-2.5"}`}
+                >
+                  {/* Left Timeline Rail + Orb Node */}
+                  <div className="relative flex w-7 shrink-0 flex-col items-center">
+                    {!isLast && (
+                      <span
+                        className={`absolute top-7 bottom-[-12px] left-1/2 w-[1.5px] -translate-x-1/2 ${railLineCls}`}
+                      />
+                    )}
+                    <div
+                      className={`relative z-10 rounded-[5px] ring-1 ${nodeRingCls}`}
+                      title={`#${st.step_num} ${orbLabel}`}
+                    >
+                      <CurrencyIcon
+                        id={st.orb_id || "exalt"}
+                        url={st.orb_icon_url}
+                        alt={orbLabel}
+                      />
+                      <span className="absolute -right-1 -bottom-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full border border-[#2a2733] bg-[#121118] px-0.5 font-mono text-[8.5px] font-bold text-[#c7c0b4]">
+                        {st.step_num}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Right Step Card */}
+                  <div
+                    className={`min-w-0 flex-1 rounded-[4px] border ${cardBorder} ${
+                      isLast ? "bg-[#17161f]" : "bg-[#131219]"
+                    } px-2.5 py-2 text-[12px] space-y-1.5`}
+                  >
+                    {/* Header: Orb + Score Delta + Slots + Time */}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[12px] font-semibold text-[#f0dfba]">
+                          {orbLabel}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded border px-1.5 py-[0.5px] font-mono text-[10.5px] font-semibold ${deltaPillCls}`}
+                        >
+                          {dStr}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-[#9c958a]">
+                          → {st.cur_score}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {slotsStr && (
+                          <span className="rounded bg-[#1e1c26] px-1.5 py-[0.5px] font-mono text-[10px] text-[#a39c90]">
+                            {slotsStr}
+                          </span>
+                        )}
+                        <span className="text-[10px] text-[#787268]">{ageStr}</span>
+                      </div>
+                    </div>
+
+                    {/* Short Outcome Caption */}
+                    {shortText && (
+                      <div className={`text-[11px] leading-snug ${verdictTextCls}`}>
+                        {shortText}
+                      </div>
+                    )}
+
+                    {/* Added Mods with Tier Badge & Roll Scale */}
+                    {(factors.length > 0 || fallbackAdded.length > 0) && (
+                      <div className="space-y-1 border-t border-[#221f2a] pt-1.5">
+                        {factors.map((f, fIdx) => {
+                          const rowSt = ROLL_ROW[f.quality];
+                          const rollPct = f.roll_pct ?? null;
+                          const minLbl =
+                            f.min_value != null
+                              ? `${f.is_avg_bounds ? "~" : ""}${fmtNum(f.min_value)}`
+                              : undefined;
+                          const maxLbl =
+                            f.max_value != null
+                              ? `${f.is_avg_bounds ? "~" : ""}${fmtNum(f.max_value)}`
+                              : undefined;
+                          return (
+                            <div
+                              key={fIdx}
+                              title={f.label.length > 34 ? f.label : undefined}
+                              className={`flex items-center justify-between gap-2 rounded-[3px] px-1.5 py-1 text-[11.5px] ${rowSt.rowBg}`}
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <ModStripe
+                                  colorClass={rowSt.stripe}
+                                  tooltip={stripeTooltipForQuality(f.quality, isUiRu)}
+                                  below={false}
+                                />
+                                {(f.tier !== null ||
+                                  f.affix_kind === "prefix" ||
+                                  f.affix_kind === "suffix" ||
+                                  f.affix_kind === "implicit" ||
+                                  f.affix_kind === "enchant") && (
+                                  <AffixTierBadge
+                                    affixKind={f.affix_kind}
+                                    tier={f.tier}
+                                    itemIlvl={item.item_level}
+                                    ru={isUiRu}
+                                    below={false}
+                                  />
+                                )}
+                                <span className={`truncate ${rowSt.text}`}>
+                                  {shortenPresenceLabel(f.label)}
+                                </span>
+                              </div>
+                              {rollPct !== null && (
+                                <RollFloatBar
+                                  pct={rollPct}
+                                  minLabel={minLbl}
+                                  maxLabel={maxLbl}
+                                  tierBands={f.tier_bands}
+                                  activeTier={f.tier}
+                                  itemIlvl={item.item_level}
+                                  isAvgBounds={f.is_avg_bounds}
+                                  tooltipBelow={false}
+                                  allowGold={f.quality !== "weak"}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                        {fallbackAdded.map((m, mIdx) => (
+                          <div
+                            key={`fb-${mIdx}`}
+                            className="rounded-[3px] bg-[#16211b]/60 px-2 py-1 text-[11.5px] text-[#9be8ba]"
+                          >
+                            {m.startsWith("+") ? m : `+ ${m}`}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {st.removed_mods.length > 0 && (
+                      <div className="space-y-0.5 border-t border-[#221f2a] pt-1.5 text-[11px] text-[#e38b8b]">
+                        {st.removed_mods.map((rm, rIdx) => (
+                          <div key={rIdx} className="truncate line-through opacity-85">
+                            {rm}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        );
+      })() : (
       <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-2.5 space-y-2.5">
         {/* Build Fit Strip (only shown when active build matches/warns) */}
         {build_fit && build_fit.notes.length > 0 && (
@@ -2569,7 +3139,7 @@ function ResultCard({
                     )}
                     {isNewMod && (
                       <span
-                        className={`inline-flex shrink-0 items-center rounded-[3px] border px-1 py-[2px] font-mono text-[10px] font-bold uppercase leading-none ${
+                        className={`inline-flex h-[16px] shrink-0 items-center rounded-[3px] border px-1 font-mono text-[9.5px] font-bold uppercase leading-none ${
                           f.quality === "top" || f.quality === "good"
                             ? "border-[#2c6644] bg-[#142b1e] text-[#78e8a3]"
                             : f.quality === "weak"
@@ -2581,7 +3151,7 @@ function ResultCard({
                       </span>
                     )}
                     {(prevChangedText || isHybridBoosted) && (
-                      <span className="inline-flex shrink-0 items-center rounded-[3px] border border-[#2f4b6b] bg-[#152436] px-1 py-[2px] font-mono text-[10px] font-bold leading-none text-[#8bc2f5]">
+                      <span className="inline-flex h-[16px] shrink-0 items-center rounded-[3px] border border-[#2f4b6b] bg-[#152436] px-1 font-mono text-[9.5px] font-bold leading-none text-[#8bc2f5]">
                         ↻
                       </span>
                     )}
@@ -2645,15 +3215,16 @@ function ResultCard({
             const visibleUniqueMods = item.mods
               .filter((m) => m.kind !== "rune")
               .slice(0, 7);
-            const hasAnyUniqueCheckbox = visibleUniqueMods.some((m) => m.roll_pct !== null);
+            const hasAnyUniqueCheckbox = visibleUniqueMods.some((m) => isUniqueModFilterable(m));
             return (
             <div className="space-y-1 border-t border-[#232026] pt-2">
               {visibleUniqueMods.map((m, idx) => {
-                  const isFilterable = m.roll_pct !== null;
+                  const isFilterable = isUniqueModFilterable(m);
+                  const isVarJewelMod = isUniqueJewel && isVariableUniqueJewelMod(m.text);
                   const checked = selectedMods.includes(m.text);
                   const stripe = m.is_overroll
                     ? "bg-[#e3b95d]"
-                    : m.roll_pct !== null && m.roll_pct >= 80
+                    : (m.roll_pct !== null && m.roll_pct >= 80) || isVarJewelMod
                       ? "bg-[#4eb87a]"
                       : m.roll_pct !== null && m.roll_pct <= 25
                         ? "bg-[#4f4b44]"
@@ -2674,17 +3245,21 @@ function ResultCard({
                           ? isUiRu
                             ? `Средний ролл (${m.roll_pct}% от диапазона)`
                             : `Mid roll (${m.roll_pct}% of range)`
-                          : isUiRu
-                            ? "Фиксированный мод уника (не роллится)"
-                            : "Fixed unique mod (no roll range)";
+                          : isVarJewelMod || (isUniqueJewel && isFilterable)
+                            ? isUiRu
+                              ? "Вариативный мод самоцвета (влияет на цену)"
+                              : "Variable unique jewel mod (affects price)"
+                            : isUiRu
+                              ? "Фиксированный мод уника (не роллится)"
+                              : "Fixed unique mod (no roll range)";
                   const rowBg = m.is_overroll
                     ? "bg-[#261f12]/90"
-                    : m.roll_pct !== null && m.roll_pct >= 80
+                    : (m.roll_pct !== null && m.roll_pct >= 80) || isVarJewelMod
                       ? "bg-[#122018]/75"
                       : "bg-[#15151a]/60";
                   const textCls = m.is_overroll
                     ? "text-[#f2d68d] font-medium"
-                    : m.roll_pct !== null && m.roll_pct >= 80
+                    : (m.roll_pct !== null && m.roll_pct >= 80) || isVarJewelMod
                       ? "text-[#b6eccb]"
                       : m.kind === "implicit"
                         ? "text-[#b5afa5]"
@@ -3102,54 +3677,90 @@ function ResultCard({
           ) : null;
         })()}
       </div>
+      )}
 
       {/* Footer */}
-      <div className="flex shrink-0 items-center justify-between border-t border-[#232026] bg-[#0c0c10] px-3.5 py-2 text-[11px] text-[#7a746a]">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#232026] bg-[#0c0c10] px-3.5 py-1.5">
         <div className="flex items-center gap-1.5">
           {!(item.rarity === "currency" && market_price !== null) && (
-          <div className="group relative">
-            <button
-              onClick={() => void handleTradeSearch()}
-              disabled={tradeLoading || tradeCooldown > 0}
-              className={`flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+            <div
+              className={`inline-flex h-[22px] items-stretch rounded-[3px] border transition ${
                 tradeFiltersDirty
-                  ? "border-[#c99b42] bg-[#2e2310] text-[#fae09e] shadow-[0_0_8px_rgba(212,176,106,0.28)] hover:bg-[#3b2d15]"
-                  : "border-[#4a3f2d] bg-[#1c1813] text-[#e9c983] hover:bg-[#29231a]"
+                  ? "border-[#b88f3d] bg-[#2a2010] shadow-[0_0_6px_rgba(212,176,106,0.2)]"
+                  : "border-[#54462f] bg-[#1d1812]"
               }`}
             >
-              <Search className="h-3 w-3" />
-              {tradeLoading
-                ? t.tradeSearching
-                : tradeCooldown > 0
-                  ? `${t.tradeSearchBtn} (${tradeCooldown}s)`
-                  : tradeFiltersDirty
-                    ? isUiRu
-                      ? "Обновить Trade"
-                      : "Re-search"
-                    : t.tradeSearchBtn}
-            </button>
-            {tradeCooldown > 0 && (
-              <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[260px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
-                {isUiRu
-                  ? "Пауза лимита PoE Trade, дождитесь таймера"
-                  : "PoE Trade rate-limit pause, wait for timer"}
+              <div className="group relative flex">
+                <button
+                  type="button"
+                  onClick={() => void handleTradeSearch()}
+                  disabled={tradeLoading || tradeCooldown > 0}
+                  className={`flex h-full items-center gap-1 px-2 text-[11px] font-semibold leading-none transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isCustomSelection ? "rounded-l-[2px]" : "rounded-[2px]"
+                  } ${
+                    tradeFiltersDirty
+                      ? "text-[#fae09e] hover:bg-[#382b15]"
+                      : "text-[#ecd08b] hover:bg-[#292218]"
+                  }`}
+                >
+                  <Search className="h-2.5 w-2.5 shrink-0" />
+                  <span>
+                    {tradeLoading
+                      ? t.tradeSearching
+                      : tradeCooldown > 0
+                        ? `${t.tradeSearchBtn} (${tradeCooldown}${isUiRu ? "с" : "s"})`
+                        : tradeFiltersDirty
+                          ? isUiRu
+                            ? "Обновить"
+                            : "Update"
+                          : t.tradeSearchBtn}
+                  </span>
+                </button>
+                {tradeCooldown > 0 && (
+                  <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[260px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
+                    {isUiRu
+                      ? "Пауза лимита PoE Trade, дождитесь таймера"
+                      : "PoE Trade rate-limit pause, wait for timer"}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+              {isCustomSelection && (
+                <div className="group relative flex">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMods(defaultSelectedMods)}
+                    aria-label={isUiRu ? "Сбросить галки" : "Reset filters"}
+                    className={`flex h-full w-[22px] items-center justify-center rounded-r-[2px] border-l transition ${
+                      tradeFiltersDirty
+                        ? "border-[#87692c] text-[#e6c882] hover:bg-[#382b15] hover:text-[#fae09e]"
+                        : "border-[#3d3322] text-[#b8a378] hover:bg-[#292218] hover:text-[#f0d084]"
+                    }`}
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                  </button>
+                  <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
+                    {isUiRu
+                      ? "Сбросить галки к рекомендуемым"
+                      : "Reset checkboxes to recommended Trade filters"}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
           {canAskAi && (
             <div className="group relative">
               <button
+                type="button"
                 onClick={() => void handleAskAi()}
                 disabled={aiLoading}
-                className={`flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] font-semibold transition disabled:opacity-50 ${
+                className={`flex h-[22px] items-center gap-1 rounded-[3px] border px-2 text-[11px] font-medium leading-none transition disabled:opacity-50 ${
                   suggestAi
-                    ? "border-[#8c6e35] bg-[#261d10] text-[#f2d282] shadow-[0_0_8px_rgba(212,176,106,0.2)] hover:bg-[#332716]"
-                    : "border-[#2f2c33] bg-[#16151a] text-[#b8b1a6] hover:border-[#4a444f] hover:text-[#ece7dc]"
+                    ? "border-[#7a6030] bg-[#221b11] text-[#f0d084] hover:bg-[#2e2416]"
+                    : "border-[#2e2b36] bg-[#16151c] text-[#c7c0b5] hover:border-[#474252] hover:bg-[#1e1d26] hover:text-[#f0eae0]"
                 }`}
               >
-                <Sparkles className={`h-3 w-3 ${aiLoading ? "animate-pulse" : ""}`} />
-                {aiLoading ? "..." : "AI"}
+                <Sparkles className={`h-2.5 w-2.5 shrink-0 ${aiLoading ? "animate-pulse" : ""}`} />
+                <span>{aiLoading ? "..." : "AI"}</span>
               </button>
               <div className="pointer-events-none absolute bottom-full left-0 z-40 mb-1.5 w-max max-w-[230px] rounded-[4px] border border-[#3d3745] bg-[#141319] px-2.5 py-1.5 text-[11px] leading-snug text-[#d4cec3] opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.9)] transition-opacity duration-150 group-hover:opacity-100">
                 {suggestAi
@@ -3163,15 +3774,16 @@ function ResultCard({
             </div>
           )}
           <button
+            type="button"
             onClick={() => void api.openUrl(poe2db_url)}
-            className="flex items-center gap-1 rounded-[3px] border border-[#2f2c33] bg-[#16151a] px-2 py-0.5 text-[11px] text-[#b8b1a6] transition hover:border-[#4a444f] hover:text-[#ece7dc]"
+            className="flex h-[22px] items-center gap-1 rounded-[3px] border border-[#2e2b36] bg-[#16151c] px-2 text-[11px] font-medium leading-none text-[#a8a196] transition hover:border-[#474252] hover:bg-[#1e1d26] hover:text-[#ece7dc]"
           >
-            {t.poe2dbBtn}
-            <ExternalLink className="h-2.5 w-2.5" />
+            <span>{t.poe2dbBtn}</span>
+            <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-75" />
           </button>
         </div>
 
-        <span className="truncate pl-2">
+        <span className="truncate text-[10.5px] tabular-nums text-[#6f6960]">
           {activeVerdict.from_ai
             ? aiOverride?.used_cloud &&
               aiOverride.remaining_today !== null &&

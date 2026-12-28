@@ -413,6 +413,29 @@ impl Storage {
         .ok()
         .flatten()
     }
+
+    /// Clears all cached market prices, Trade2 stat dictionaries, currency icons, and unique-base maps
+    /// while preserving user settings, builds, and keychain credentials.
+    pub fn clear_caches(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("SQLite tx error: {e}"))?;
+        tx.execute("DELETE FROM market_prices", [])
+            .map_err(|e| format!("Clear market_prices error: {e}"))?;
+        tx.execute("DELETE FROM market_meta", [])
+            .map_err(|e| format!("Clear market_meta error: {e}"))?;
+        tx.execute(
+            "DELETE FROM kv_store
+             WHERE key LIKE 'trade2\\_stats\\_%' ESCAPE '\\'
+                OR key LIKE 'currency\\_icons\\_%' ESCAPE '\\'
+                OR key LIKE 'unique\\_bases\\_%' ESCAPE '\\'",
+            [],
+        )
+        .map_err(|e| format!("Clear kv_store cache error: {e}"))?;
+        tx.commit().map_err(|e| format!("Commit error: {e}"))?;
+        Ok(())
+    }
 }
 
 /// Secure OS keychain storage for the user's BYOK API key (Windows Credential Manager / macOS Keychain / Linux Secret Service).
@@ -456,4 +479,58 @@ pub fn load_ggg_tokens() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_caches_wipes_market_and_trade_caches_but_keeps_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_ai_cache_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let storage = Storage::open(dir.join("test.db")).expect("open sqlite");
+
+        let cfg = AppSettings {
+            min_value_exalted: 42.0,
+            ..Default::default()
+        };
+        storage.save_settings(&cfg).unwrap();
+        storage.set_kv("trade2_stats_v5_ru", "{}").unwrap();
+        storage.set_kv("currency_icons_v1", "{}").unwrap();
+        storage.set_kv("unique_bases_v1", "{}").unwrap();
+        storage
+            .set_kv("active_build_v1", "{\"name\":\"KeepMe\"}")
+            .unwrap();
+        storage
+            .upsert_market_snapshot(
+                "Standard",
+                "poe.ninja",
+                120.0,
+                &[CachedPrice {
+                    item_name: "Divine Orb".into(),
+                    category: "Currency".into(),
+                    exalted_value: 120.0,
+                    divine_value: 1.0,
+                    chaos_value: Some(15.0),
+                    source: "poe.ninja".into(),
+                    updated_at: 1,
+                }],
+            )
+            .unwrap();
+
+        storage.clear_caches().unwrap();
+
+        assert!(storage.market_meta("Standard").is_none());
+        assert!(storage.lookup_price("Standard", "Divine Orb").is_none());
+        assert!(storage.get_kv("trade2_stats_v5_ru").is_none());
+        assert!(storage.get_kv("currency_icons_v1").is_none());
+        assert!(storage.get_kv("unique_bases_v1").is_none());
+        assert_eq!(storage.load_settings().min_value_exalted, 42.0);
+        assert!(storage.get_kv("active_build_v1").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

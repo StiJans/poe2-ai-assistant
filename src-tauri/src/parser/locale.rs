@@ -3,10 +3,28 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const RU_UNIQUES_JSON: &str = include_str!("../../data/ru_uniques.json");
+const RU_MARKET_ITEMS_JSON: &str = include_str!("../../data/ru_market_items.json");
 
 fn ru_uniques_map() -> &'static HashMap<String, String> {
     static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
     MAP.get_or_init(|| serde_json::from_str(RU_UNIQUES_JSON).unwrap_or_default())
+}
+
+fn ru_market_items_map() -> &'static HashMap<String, String> {
+    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let raw: HashMap<String, String> =
+            serde_json::from_str(RU_MARKET_ITEMS_JSON).unwrap_or_default();
+        let mut out = HashMap::with_capacity(raw.len() + 32);
+        for (k, v) in raw {
+            let folded = k.replace('ё', "е");
+            if folded != k {
+                out.entry(folded).or_insert_with(|| v.clone());
+            }
+            out.insert(k, v);
+        }
+        out
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,16 +261,28 @@ pub fn ru_to_en_market_name(ru_name: &str) -> Option<&'static str> {
         "Временной разлом" => Some("Temporalis"),
         "Шёпот братства" | "Шепот братства" => Some("Whisper of the Brotherhood"),
         "Звёздный амулет" | "Звездный амулет" => Some("Stellar Amulet"),
-        "Янтарный амулет" => Some("Amber Amulet"),
-        "Нефритовый амулет" => Some("Jade Amulet"),
-        "Лазурный амулет" => Some("Lapis Amulet"),
-        "Тяжёлый пояс" | "Тяжелый пояс" => Some("Heavy Belt"),
-        "Пояс-утилита" | "Пояс изобретателя" => Some("Utility Belt"),
-        "Сапфировое кольцо" => Some("Sapphire Ring"),
-        "Рубиновое кольцо" => Some("Ruby Ring"),
-        "Топазовое кольцо" => Some("Topaz Ring"),
-        "Аметистовое кольцо" => Some("Amethyst Ring"),
-        "Призматическое кольцо" => Some("Prismatic Ring"),
+        "Амулет с янтарём" | "Амулет с янтарем" | "Янтарный амулет" => Some("Amber Amulet"),
+        "Амулет с нефритом" | "Нефритовый амулет" => Some("Jade Amulet"),
+        "Амулет с лазуритом" => Some("Lapis Amulet"),
+        "Лазурный амулет" => Some("Azure Amulet"),
+        "Тяжёлый ремень" | "Тяжелый ремень" | "Тяжёлый пояс" | "Тяжелый пояс" => {
+            Some("Heavy Belt")
+        }
+        "Практичный ремень" | "Пояс-утилита" | "Пояс изобретателя" => Some("Utility Belt"),
+        "Кольцо с сапфиром" | "Сапфировое кольцо" => Some("Sapphire Ring"),
+        "Кольцо с рубином" | "Рубиновое кольцо" => Some("Ruby Ring"),
+        "Кольцо с топазом" | "Топазовое кольцо" => Some("Topaz Ring"),
+        "Кольцо с аметистом" | "Аметистовое кольцо" => Some("Amethyst Ring"),
+        "Радужное кольцо" | "Призматическое кольцо" => Some("Prismatic Ring"),
+        "Кольцо Разлома" | "Кольцо разлома" => Some("Breach Ring"),
+        "Сумеречное кольцо" => Some("Dusk Ring"),
+        "Мглистое кольцо" => Some("Gloam Ring"),
+        "Кольцо полутени" => Some("Penumbra Ring"),
+        "Тусклое кольцо" => Some("Tenebrous Ring"),
+        "Сумеречный амулет" => Some("Dusk Amulet"),
+        "Мглистый амулет" => Some("Gloam Amulet"),
+        "Амулет полутени" => Some("Penumbra Amulet"),
+        "Тусклый амулет" => Some("Tenebrous Amulet"),
         _ => None,
     }
 }
@@ -264,13 +294,19 @@ pub fn ru_to_en_dynamic_market_name(ru_name: &str) -> Option<String> {
         return Some(exact.to_string());
     }
     let low = ru_name.trim().to_lowercase();
-    if let Some(en_unique) = ru_uniques_map().get(&low) {
-        return Some(en_unique.clone());
+    if let Some(en_item) = ru_market_items_map()
+        .get(&low)
+        .or_else(|| ru_uniques_map().get(&low))
+    {
+        return Some(en_item.clone());
     }
     let no_yo = low.replace('ё', "е");
     if no_yo != low {
-        if let Some(en_unique) = ru_uniques_map().get(&no_yo) {
-            return Some(en_unique.clone());
+        if let Some(en_item) = ru_market_items_map()
+            .get(&no_yo)
+            .or_else(|| ru_uniques_map().get(&no_yo))
+        {
+            return Some(en_item.clone());
         }
     }
     let (tier_prefix, rest) = if let Some(r) = low.strip_prefix("малая руна ") {

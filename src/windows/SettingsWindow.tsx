@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Download, Globe, RefreshCw, X } from "lucide-react";
+import { Check, ChevronDown, Download, Globe, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "../lib/tauri";
 import { resolveUiLang, translations } from "../i18n";
 import type {
@@ -7,6 +7,7 @@ import type {
   AppSettings,
   BuildContext,
   CheckResult,
+  CraftSessionLog,
   GggCharacterSummary,
   MarketSyncInfo,
   UpdateCheckResult,
@@ -194,7 +195,8 @@ const btnPrimaryCls =
   "rounded-[4px] border border-[#b5924d] bg-gradient-to-b from-[#dfc07a] to-[#bf9950] px-4 py-2 text-[13px] font-semibold text-[#14110b] shadow-sm transition hover:from-[#ebd08e] hover:to-[#cca55a] disabled:opacity-50";
 
 export function SettingsWindow() {
-  const [tab, setTab] = useState<"setup" | "build" | "test">("setup");
+  const [tab, setTab] = useState<"setup" | "craft" | "build" | "test">("setup");
+  const [craftSessions, setCraftSessions] = useState<CraftSessionLog[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [hasGggToken, setHasGggToken] = useState(false);
@@ -204,6 +206,7 @@ export function SettingsWindow() {
   const [leagues, setLeagues] = useState<string[]>([]);
   const [savedToast, setSavedToast] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
   const [liveModels, setLiveModels] = useState<AiModelOption[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -241,6 +244,7 @@ export function SettingsWindow() {
       setActiveBuild(payload.active_build);
     });
     void api.getAppVersion().then(setAppVersion).catch(() => {});
+    void api.getCraftLog().then(setCraftSessions).catch(() => {});
     // Silent non-blocking update check on startup
     void api
       .checkForUpdate()
@@ -249,18 +253,43 @@ export function SettingsWindow() {
       })
       .catch(() => {});
 
+    let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenCraftLog: (() => void) | null = null;
     void api
       .onUpdaterProgress((p) => {
-        if (p.total && p.total > 0) {
+        if (!disposed && p.total && p.total > 0) {
           setDownloadPct(Math.min(100, Math.round((p.downloaded / p.total) * 100)));
         }
       })
       .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
         unlisten = fn;
       });
+    void api
+      .onCraftLogUpdated(() => {
+        if (disposed) return;
+        void api
+          .getCraftLog()
+          .then((list) => {
+            if (!disposed) setCraftSessions(list);
+          })
+          .catch(() => {});
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenCraftLog = fn;
+      });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
+      if (unlistenCraftLog) unlistenCraftLog();
     };
   }, []);
 
@@ -379,6 +408,23 @@ export function SettingsWindow() {
       setErrorMsg(String(e));
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleClearCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await api.clearCache();
+      setMarketMeta(null);
+      setCraftSessions([]);
+      setStatusMsg(t.cacheCleared);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setClearingCache(false);
     }
   };
 
@@ -588,7 +634,7 @@ export function SettingsWindow() {
     }
   };
 
-  const visibleTabs: Array<"setup" | "build" | "test"> = ["setup"];
+  const visibleTabs: Array<"setup" | "craft" | "build" | "test"> = ["setup", "craft"];
   if (ENABLE_BUILD_FEATURES) visibleTabs.push("build");
   if (ENABLE_TEST_TAB) visibleTabs.push("test");
 
@@ -619,11 +665,22 @@ export function SettingsWindow() {
             <nav className="flex items-center gap-1">
               {visibleTabs.map((key) => {
                 const label =
-                  key === "setup" ? t.tabSetup : key === "build" ? t.tabBuild : t.tabTest;
+                  key === "setup"
+                    ? t.tabSetup
+                    : key === "craft"
+                      ? t.tabCraft
+                      : key === "build"
+                        ? t.tabBuild
+                        : t.tabTest;
                 return (
                   <button
                     key={key}
-                    onClick={() => setTab(key)}
+                    onClick={() => {
+                      setTab(key);
+                      if (key === "craft") {
+                        void api.getCraftLog().then(setCraftSessions).catch(() => {});
+                      }
+                    }}
                     className={`rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition ${
                       tab === key
                         ? "bg-[#242129] text-[#f2ece1] shadow-inner"
@@ -631,6 +688,11 @@ export function SettingsWindow() {
                     }`}
                   >
                     {label}
+                    {key === "craft" && craftSessions.length > 0 && (
+                      <span className="ml-1.5 rounded-full bg-[#382d1b] px-1.5 py-[1px] font-mono text-[10.5px] font-semibold text-[#f0d084]">
+                        {craftSessions.length}
+                      </span>
+                    )}
                     {key === "build" && activeBuild && (
                       <span className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-[#63d491] align-middle" />
                     )}
@@ -1002,6 +1064,25 @@ export function SettingsWindow() {
                     title={t.sendAnomalyReports}
                     desc={t.sendAnomalyReportsDesc}
                   />
+                  <div className="flex items-center justify-between gap-3 border-t border-[#232028] pt-3">
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-medium text-[#b8b1a5]">
+                        {t.clearCache}
+                      </div>
+                      <div className="text-[11.5px] leading-snug text-[#787268]">
+                        {t.clearCacheDesc}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={clearingCache}
+                      onClick={() => void handleClearCache()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border border-[#34303b] bg-[#1a1920] px-2.5 py-1.5 text-xs font-medium text-[#b8b1a5] transition hover:border-[#633c3c] hover:bg-[#24191b] hover:text-[#f0a8a8] disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {clearingCache ? t.clearingCache : t.clearCache}
+                    </button>
+                  </div>
                   {ENABLE_BUILD_FEATURES && (
                     <>
                       <ToggleRow
@@ -1037,6 +1118,251 @@ export function SettingsWindow() {
               </details>
             </section>
           </>
+        )}
+
+        {tab === "craft" && (
+          <section className="rounded-[5px] border border-[#2a2730] bg-[#151419] p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold uppercase tracking-wider text-[#a7a095]">
+                  {t.craftLogTitle}
+                </div>
+                <p className="mt-1 text-[12.5px] leading-relaxed text-[#8f887d]">
+                  {t.craftLogHint}
+                </p>
+              </div>
+              {craftSessions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void api
+                      .clearCraftLog()
+                      .then(() => setCraftSessions([]))
+                      .catch((e) => setErrorMsg(String(e)));
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border border-[#34303b] bg-[#1a1920] px-2.5 py-1.5 text-xs font-medium text-[#b8b1a5] transition hover:border-[#633c3c] hover:bg-[#24191b] hover:text-[#f0a8a8]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t.craftLogClear}
+                </button>
+              )}
+            </div>
+
+            {craftSessions.length === 0 ? (
+              <div className="rounded-[4px] border border-dashed border-[#2b2833] bg-[#111016] px-4 py-8 text-center text-[13px] text-[#7c766d]">
+                {t.craftLogEmpty}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {craftSessions.map((sess) => {
+                  const ageMins = Math.max(
+                    0,
+                    Math.floor((Date.now() / 1000 - sess.updated_at) / 60)
+                  );
+                  const ageStr =
+                    ageMins < 1
+                      ? lang === "ru"
+                        ? "только что"
+                        : "just now"
+                      : lang === "ru"
+                        ? `${ageMins}м назад`
+                        : `${ageMins}m ago`;
+                  const gradeCls =
+                    sess.current_grade === "S"
+                      ? "border-[#b58d3e] bg-[#2a2112] text-[#f0d084]"
+                      : sess.current_grade === "A"
+                        ? "border-[#2f6647] bg-[#13261b] text-[#78e0a1]"
+                        : sess.current_grade === "B"
+                          ? "border-[#315070] bg-[#13202e] text-[#8bc2f5]"
+                          : sess.current_grade === "C"
+                            ? "border-[#3c3947] bg-[#1b1a22] text-[#c7c0b4]"
+                            : "border-[#543236] bg-[#211315] text-[#f08b8b]";
+                  return (
+                    <div
+                      key={sess.id}
+                      className="rounded-[4px] border border-[#2a2733] bg-[#111016] p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-[13.5px] font-semibold text-[#f0d084]">
+                            {sess.item_name}
+                          </div>
+                          <div className="text-[11.5px] text-[#8f887d]">
+                            {sess.base_type}
+                            {sess.item_level ? ` · ilvl ${sess.item_level}` : ""} · {ageStr}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span
+                            className={`rounded border px-2 py-0.5 font-mono text-xs font-bold ${gradeCls}`}
+                          >
+                            {sess.current_grade} · {sess.current_score}/100
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="relative border-t border-[#211e28] pt-2.5">
+                        {sess.steps.length > 0 && (
+                          <div className="relative flex items-center gap-2.5 pb-2">
+                            <div className="relative flex w-6 shrink-0 justify-center">
+                              <span className="absolute top-3 bottom-[-14px] left-1/2 w-[1.5px] -translate-x-1/2 bg-[#2c2836]" />
+                              <span className="relative z-10 flex h-2.5 w-2.5 items-center justify-center rounded-full border border-[#5b5469] bg-[#18161f]">
+                                <span className="h-1 w-1 rounded-full bg-[#a8a0b5]" />
+                              </span>
+                            </div>
+                            <div className="flex min-w-0 flex-1 items-center justify-between text-[11px] text-[#8f887d]">
+                              <span>{lang === "ru" ? "Исходный предмет" : "Initial item"}</span>
+                              <span className="font-mono text-[#aba498]">
+                                {lang === "ru"
+                                  ? `Старт ${sess.steps[0].prev_score}/100`
+                                  : `Start ${sess.steps[0].prev_score}/100`}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                        {sess.steps.map((st, stIdx) => {
+                          const isLast = stIdx === sess.steps.length - 1;
+                          const dStr =
+                            st.score_delta > 0
+                              ? `+${st.score_delta}`
+                              : st.score_delta < 0
+                                ? `${st.score_delta}`
+                                : "0";
+                          const badgeCls =
+                            st.outcome === "win"
+                              ? "border-[#2e6346] bg-[#12261b] text-[#83ebad]"
+                              : st.outcome === "miss"
+                                ? "border-[#6b3036] bg-[#241214] text-[#f29b9b]"
+                                : "border-[#3c3947] bg-[#191820] text-[#cfc9be]";
+                          const railCls =
+                            st.outcome === "win"
+                              ? "bg-[#2a543d]"
+                              : st.outcome === "miss"
+                                ? "bg-[#4f262b]"
+                                : "bg-[#2e2a38]";
+                          const slotsStr =
+                            st.open_prefixes !== null && st.open_suffixes !== null
+                              ? `${st.open_prefixes}P/${st.open_suffixes}S`
+                              : null;
+                          const orbLabel =
+                            lang === "ru"
+                              ? st.orb_name_ru || "Крафт"
+                              : st.orb_name_en || "Craft";
+                          const factors = st.added_factors ?? [];
+                          const factorLabels = new Set(factors.map((f) => f.label));
+                          const fallbackAdded = st.added_mods.filter((m) => !factorLabels.has(m));
+                          const stepCaption = (lang === "ru" ? st.summary_ru : st.summary_en)
+                            .replace(/^(?:Score|Оценка)\s+\d+\s*->\s*\d+\s*\([^)]*\)\s*·\s*/i, "")
+                            .replace(/\s*·?\s*(?:Score|Оценка)\s+\d+\s*->\s*\d+(?:\s*\([^)]*\))?\s*$/i, "")
+                            .trim();
+                          const fmtBound = (n: number, isAvg?: boolean) =>
+                            `${isAvg ? "~" : ""}${Number.isInteger(n) ? n : Math.round(n * 10) / 10}`;
+                          return (
+                            <div
+                              key={`${st.step_num}-${stIdx}`}
+                              className={`relative flex items-stretch gap-2.5 ${isLast ? "" : "pb-2"}`}
+                            >
+                              <div className="relative flex w-6 shrink-0 flex-col items-center">
+                                {!isLast && (
+                                  <span
+                                    className={`absolute top-6 bottom-[-10px] left-1/2 w-[1.5px] -translate-x-1/2 ${railCls}`}
+                                  />
+                                )}
+                                {st.orb_icon_url ? (
+                                  <img
+                                    src={st.orb_icon_url}
+                                    alt={orbLabel}
+                                    width={22}
+                                    height={22}
+                                    onError={(e) => {
+                                      e.currentTarget.style.display = "none";
+                                    }}
+                                    className="relative z-10 h-[22px] w-[22px] shrink-0 rounded-[4px] border border-[#3a3327] bg-[#1a1814] p-0.5 object-contain"
+                                  />
+                                ) : (
+                                  <span className="relative z-10 flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[4px] border border-[#3a3327] bg-[#1f1c16] font-mono text-[10px] font-bold text-[#e9c983]">
+                                    {(st.orb_id || "E").slice(0, 1).toUpperCase()}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-1 rounded-[3px] border border-[#24212c] bg-[#16151c] px-2.5 py-2 text-[12px]">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-[10.5px] text-[#787268]">
+                                    #{st.step_num}
+                                  </span>
+                                  <span className="font-semibold text-[#f0dfba]">{orbLabel}</span>
+                                  <span
+                                    className={`rounded border px-1.5 py-[1px] font-mono text-[10.5px] font-semibold ${badgeCls}`}
+                                  >
+                                    {dStr}
+                                  </span>
+                                  <span className="font-mono text-[10.5px] text-[#9c958a]">
+                                    → {st.cur_score}
+                                  </span>
+                                  {slotsStr && (
+                                    <span className="rounded bg-[#1e1c26] px-1.5 py-[0.5px] font-mono text-[10px] text-[#9c958a]">
+                                      {slotsStr}
+                                    </span>
+                                  )}
+                                  {stepCaption && (
+                                    <span className="text-[#c9c3b8]">{stepCaption}</span>
+                                  )}
+                                </div>
+                                {(factors.length > 0 || fallbackAdded.length > 0) && (
+                                  <div className="space-y-0.5">
+                                    {factors.map((f, fIdx) => (
+                                      <div
+                                        key={fIdx}
+                                        title={f.label}
+                                        className="flex items-center justify-between gap-2 text-[11.5px] text-[#d4cec3]"
+                                      >
+                                        <span className="truncate">
+                                          {f.tier !== null && (
+                                            <span className="mr-1.5 rounded border border-[#3c3645] bg-[#1e1b26] px-1 py-[0.5px] font-mono text-[10px] text-[#cfc5e8]">
+                                              {f.affix_kind === "prefix"
+                                                ? "P "
+                                                : f.affix_kind === "suffix"
+                                                  ? "S "
+                                                  : ""}
+                                              T{f.tier}
+                                            </span>
+                                          )}
+                                          {f.label}
+                                        </span>
+                                        {f.roll_pct != null && (
+                                          <span className="shrink-0 font-mono text-[10.5px] text-[#9c958a]">
+                                            {f.min_value != null && f.max_value != null
+                                              ? `${fmtBound(f.min_value, f.is_avg_bounds)}..${fmtBound(f.max_value, f.is_avg_bounds)} (${f.roll_pct}%)`
+                                              : `${f.roll_pct}%`}
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+                                    {fallbackAdded.length > 0 && (
+                                      <div className="text-[11.5px] text-[#9be8ba]">
+                                        {fallbackAdded
+                                          .map((m) => (m.startsWith("+") ? m : `+ ${m}`))
+                                          .join(" · ")}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                                {st.removed_mods.length > 0 && (
+                                  <div className="text-[11.5px] text-[#e38b8b] line-through opacity-85">
+                                    {st.removed_mods.join(" · ")}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         )}
 
         {ENABLE_BUILD_FEATURES && tab === "build" && (
@@ -1588,7 +1914,7 @@ function ModelPicker({
         title={value}
         className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[4px] border border-[#2f2c33] bg-[#101014] px-3 py-2 text-left font-mono text-xs text-[#ece7dc] transition focus:border-[#c8a662] focus:outline-none"
       >
-        <span className="truncate">{value || "—"}</span>
+        <span className="truncate">{value || "-"}</span>
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 text-[#8f887d] transition ${open ? "rotate-180" : ""}`}
         />

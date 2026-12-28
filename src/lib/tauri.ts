@@ -7,6 +7,7 @@ import type {
   BuildContext,
   CachedPrice,
   CheckResult,
+  CraftSessionLog,
   GggCharacterSummary,
   MarketSyncInfo,
   OverlayEvent,
@@ -100,6 +101,9 @@ export const api = {
   setOverlayPinned: (pinned: boolean) => invoke<void>("set_overlay_pinned", { pinned }),
   openSettings: () => invoke<void>("open_settings"),
   getAppVersion: () => invoke<string>("get_app_version"),
+  clearCache: () => invoke<void>("clear_cache"),
+  getCraftLog: () => invoke<CraftSessionLog[]>("get_craft_log"),
+  clearCraftLog: () => invoke<void>("clear_craft_log"),
   checkForUpdate: () => invoke<UpdateCheckResult>("check_for_update"),
   installUpdate: () => invoke<void>("install_update"),
   onUpdaterProgress: (cb: (p: UpdateProgress) => void): Promise<UnlistenFn> =>
@@ -110,4 +114,8 @@ export const api = {
     listen<void>("overlay:dismiss", () => cb()),
   onOverlayMouseMoved: (cb: () => void): Promise<UnlistenFn> =>
     listen<void>("overlay:mouse-moved", () => cb()),
+  onCacheCleared: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("cache:cleared", () => cb()),
+  onCraftLogUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("craft-log:updated", () => cb()),
 };

@@ -45,10 +45,193 @@ pub struct CraftDiff {
     pub changed_mods: Vec<CraftValueDelta>,
     pub became_corrupted: bool,
     pub sockets_delta: i32,
+    #[serde(default)]
+    pub orb_id: String,
+    #[serde(default)]
+    pub orb_name_en: String,
+    #[serde(default)]
+    pub orb_name_ru: String,
     /// "win" | "neutral" | "miss"
     pub outcome: String,
     pub summary_en: String,
     pub summary_ru: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftLogStep {
+    pub step_num: usize,
+    pub prev_score: u8,
+    pub cur_score: u8,
+    pub score_delta: i16,
+    pub grade: String,
+    pub open_prefixes: Option<u8>,
+    pub open_suffixes: Option<u8>,
+    #[serde(default)]
+    pub orb_id: String,
+    #[serde(default)]
+    pub orb_name_en: String,
+    #[serde(default)]
+    pub orb_name_ru: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orb_icon_url: Option<String>,
+    pub outcome: String,
+    pub summary_en: String,
+    pub summary_ru: String,
+    pub added_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_factors: Vec<ScoreFactor>,
+    pub removed_mods: Vec<String>,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftSessionLog {
+    pub id: String,
+    pub item_name: String,
+    pub base_type: String,
+    pub item_class: String,
+    pub item_level: Option<u32>,
+    pub current_score: u8,
+    pub current_grade: String,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub steps: Vec<CraftLogStep>,
+}
+
+const CRAFT_LOG_TTL_SECS: i64 = 3600; // 60 minutes in-memory TTL
+const CRAFT_LOG_MAX_SESSIONS: usize = 20;
+const CRAFT_LOG_MAX_STEPS: usize = 12;
+
+/// Appends a craft diff step to the short-lived in-memory Craft Log (60-min TTL)
+/// and returns all recorded steps for this item's current craft session.
+pub fn record_craft_session_step(
+    sessions: &mut VecDeque<CraftSessionLog>,
+    item: &ParsedItem,
+    diff: &CraftDiff,
+    breakdown: &[ScoreFactor],
+    icons: &HashMap<String, String>,
+    now_ts: i64,
+) -> Vec<CraftLogStep> {
+    sessions.retain(|s| now_ts.saturating_sub(s.updated_at) < CRAFT_LOG_TTL_SECS);
+
+    let is_rarity_upgrade = matches!(diff.orb_id.as_str(), "transmute" | "alchemy" | "regal");
+    let matched_idx = sessions.iter().position(|s| {
+        if s.item_name == item.name
+            && s.base_type == item.base_type
+            && s.item_level == item.item_level
+        {
+            return true;
+        }
+        // Only merge by base_type substring on genuine Normal/Magic -> Rare rarity transitions
+        // so batch-crafting two different Rare items with the same base/ilvl never collides.
+        if !is_rarity_upgrade {
+            return false;
+        }
+        let sb = s.base_type.to_lowercase();
+        let ib = item.base_type.to_lowercase();
+        !sb.is_empty()
+            && !ib.is_empty()
+            && s.item_class == item.item_class
+            && s.item_level == item.item_level
+            && now_ts.saturating_sub(s.updated_at) <= 1800
+            && (sb.contains(&ib) || ib.contains(&sb))
+    });
+
+    let mut session = if let Some(idx) = matched_idx {
+        sessions.remove(idx).unwrap()
+    } else {
+        CraftSessionLog {
+            id: format!("{}:{}:{}", item.name, item.item_level.unwrap_or(0), now_ts),
+            item_name: item.name.clone(),
+            base_type: item.base_type.clone(),
+            item_class: item.item_class.clone(),
+            item_level: item.item_level,
+            current_score: diff.cur_score,
+            current_grade: diff.cur_grade.clone(),
+            started_at: now_ts,
+            updated_at: now_ts,
+            steps: Vec::new(),
+        }
+    };
+
+    session.item_name = item.name.clone();
+    session.base_type = item.base_type.clone();
+    session.current_score = diff.cur_score;
+    session.current_grade = diff.cur_grade.clone();
+    session.updated_at = now_ts;
+
+    let icon_lookup_key = match diff.orb_id.as_str() {
+        "regal" => "regal orb".to_string(),
+        _ => diff.orb_name_en.to_lowercase(),
+    };
+    let orb_icon_url = icons.get(&icon_lookup_key).cloned();
+    let mut added_factors: Vec<ScoreFactor> = diff
+        .added_mods
+        .iter()
+        .filter_map(|m| breakdown.iter().find(|f| f.label == *m).cloned())
+        .collect();
+    for ch in &diff.changed_mods {
+        if !added_factors.iter().any(|f| f.label == ch.mod_text) {
+            if let Some(f) = breakdown.iter().find(|f| f.label == ch.mod_text) {
+                added_factors.push(f.clone());
+            }
+        }
+    }
+
+    let step_num = session
+        .steps
+        .last()
+        .map_or(1, |s| s.step_num.saturating_add(1));
+    session.steps.push(CraftLogStep {
+        step_num,
+        prev_score: diff.prev_score,
+        cur_score: diff.cur_score,
+        score_delta: diff.score_delta,
+        grade: diff.cur_grade.clone(),
+        open_prefixes: item.open_prefixes,
+        open_suffixes: item.open_suffixes,
+        orb_id: diff.orb_id.clone(),
+        orb_name_en: diff.orb_name_en.clone(),
+        orb_name_ru: diff.orb_name_ru.clone(),
+        orb_icon_url,
+        outcome: diff.outcome.clone(),
+        summary_en: diff.summary_en.clone(),
+        summary_ru: diff.summary_ru.clone(),
+        added_mods: diff.added_mods.clone(),
+        added_factors,
+        removed_mods: diff.removed_mods.clone(),
+        ts: now_ts,
+    });
+    if session.steps.len() > CRAFT_LOG_MAX_STEPS {
+        let excess = session.steps.len() - CRAFT_LOG_MAX_STEPS;
+        session.steps.drain(0..excess);
+    }
+
+    let steps_out = session.steps.clone();
+    sessions.push_front(session);
+    while sessions.len() > CRAFT_LOG_MAX_SESSIONS {
+        sessions.pop_back();
+    }
+    steps_out
+}
+
+/// Returns previously recorded craft steps for this item within the 60-min TTL,
+/// even when re-checking the item without applying a new orb.
+pub fn lookup_craft_session_steps(
+    sessions: &mut VecDeque<CraftSessionLog>,
+    item: &ParsedItem,
+    now_ts: i64,
+) -> Vec<CraftLogStep> {
+    sessions.retain(|s| now_ts.saturating_sub(s.updated_at) < CRAFT_LOG_TTL_SECS);
+    sessions
+        .iter()
+        .find(|s| {
+            s.item_name == item.name
+                && s.base_type == item.base_type
+                && s.item_level == item.item_level
+        })
+        .map(|s| s.steps.clone())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -118,19 +301,21 @@ pub fn compute_craft_diff(
         s.name == item.name && s.base_type == item.base_type && s.item_level == item.item_level
     });
 
-    // 2. Fallback for Magic -> Rare (Regal / Essence) or Normal -> Magic/Rare within 3 minutes.
-    // Magic items keep prefix/suffix words inside `base_type` (e.g. "Sprinter's Secutor Greaves"),
-    // so check substring containment against the Rare/Normal base ("Secutor Greaves").
+    // 2. Fallback for Magic -> Rare (Regal / Essence) or Normal -> Magic/Rare within 30 minutes.
+    // Magic items keep prefix/suffix words inside `base_type` (e.g. "Выносливая Шляпа флибустьера вихря"),
+    // so check case-insensitive substring containment against the Rare/Normal base ("Шляпа флибустьера").
     if matched_idx.is_none() && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
+        let cur_base_low = item.base_type.to_lowercase();
         matched_idx = history.iter().rposition(|s| {
-            let base_matches = !s.base_type.is_empty()
-                && !item.base_type.is_empty()
-                && (s.base_type == item.base_type
-                    || s.base_type.contains(&item.base_type)
-                    || item.base_type.contains(&s.base_type));
+            let prev_base_low = s.base_type.to_lowercase();
+            let base_matches = !prev_base_low.is_empty()
+                && !cur_base_low.is_empty()
+                && (prev_base_low == cur_base_low
+                    || prev_base_low.contains(&cur_base_low)
+                    || cur_base_low.contains(&prev_base_low));
             base_matches
                 && s.item_level == item.item_level
-                && now_ts.saturating_sub(s.ts) <= 180
+                && now_ts.saturating_sub(s.ts) <= 1800
                 && matches!(s.rarity, ItemRarity::Normal | ItemRarity::Magic)
                 && (s.mods.is_empty() || s.mods.iter().any(|pm| cur_mods.contains(pm)))
         });
@@ -152,7 +337,7 @@ pub fn compute_craft_diff(
 
     let Some(idx) = matched_idx else {
         history.push_back(new_snap);
-        while history.len() > 8 {
+        while history.len() > 24 {
             history.pop_front();
         }
         return None;
@@ -200,18 +385,59 @@ pub fn compute_craft_diff(
     }
     let added_mods = cur_unmatched;
     let became_corrupted = !prev.corrupted && item.corrupted;
-    let sockets_delta = (item.sockets as i32) - (prev.sockets as i32);
+    let sockets_delta = (i64::from(item.sockets) - i64::from(prev.sockets))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let quality_delta = (i64::from(item.quality.unwrap_or(0)) - i64::from(prev.quality))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
 
     // No meaningful change (user just re-hovered the unchanged item) -> update ts and return None
     if added_mods.is_empty()
         && removed_mods.is_empty()
         && changed_mods.is_empty()
         && !became_corrupted
-        && sockets_delta == 0
+        && sockets_delta <= 0
+        && quality_delta <= 0
     {
         history[idx].ts = now_ts;
         return None;
     }
+
+    let slot_ctx = SlotContext::from_item(item);
+    let (orb_id, orb_name_en, orb_name_ru) = if became_corrupted {
+        ("vaal", "Vaal Orb", "Сфера Ваал")
+    } else if sockets_delta > 0 && added_mods.is_empty() && removed_mods.is_empty() {
+        ("artificer", "Artificer's Orb", "Сфера ремесленника")
+    } else if quality_delta > 0 && added_mods.is_empty() && removed_mods.is_empty() {
+        if item.weapon_stats.is_some() {
+            ("whetstone", "Blacksmith's Whetstone", "Точильный камень")
+        } else if slot_ctx.is_caster && slot_ctx.poe2db_slot != Some("focus") {
+            ("etcher", "Arcanist's Etcher", "Резец чародея")
+        } else {
+            ("scrap", "Armourer's Scrap", "Деталь доспеха")
+        }
+    } else if prev.rarity == ItemRarity::Normal && item.rarity == ItemRarity::Magic {
+        ("transmute", "Orb of Transmutation", "Сфера превращения")
+    } else if prev.rarity == ItemRarity::Normal && item.rarity == ItemRarity::Rare {
+        ("alchemy", "Orb of Alchemy", "Сфера алхимии")
+    } else if prev.rarity == ItemRarity::Magic && item.rarity == ItemRarity::Rare {
+        ("regal", "Regal / Essence", "Сфера царей / Сущность")
+    } else if prev.rarity == ItemRarity::Magic
+        && item.rarity == ItemRarity::Magic
+        && !added_mods.is_empty()
+        && removed_mods.is_empty()
+    {
+        ("augment", "Orb of Augmentation", "Сфера усиления")
+    } else if !added_mods.is_empty() && removed_mods.is_empty() {
+        ("exalt", "Exalted Orb", "Сфера возвышения")
+    } else if added_mods.is_empty() && !removed_mods.is_empty() {
+        ("annul", "Orb of Annulment", "Сфера отмены")
+    } else if !added_mods.is_empty() && !removed_mods.is_empty() {
+        ("chaos", "Chaos Orb", "Сфера хаоса")
+    } else if !changed_mods.is_empty() {
+        ("divine", "Divine Orb", "Божественная сфера")
+    } else {
+        ("exalt", "Exalted Orb", "Крафт")
+    };
 
     // Replace stored snapshot with the updated state
     history.remove(idx);
@@ -297,9 +523,12 @@ pub fn compute_craft_diff(
     let (outcome, summary_en, summary_ru) = if score_delta >= 8
         || (added_good_count > 0 && score_delta >= 0)
         || sockets_delta > 0
+        || (quality_delta > 0 && added_mods.is_empty() && removed_mods.is_empty())
     {
         let en = if sockets_delta > 0 && added_mods.is_empty() {
             format!("+{sockets_delta} socket hit! Score {} -> {}", prev.score, score_val)
+        } else if quality_delta > 0 && added_mods.is_empty() {
+            format!("+{quality_delta}% Quality · Score {} -> {}", prev.score, score_val)
         } else {
             format!(
                 "Score {} -> {} ({:+}) · Nice roll!",
@@ -308,6 +537,8 @@ pub fn compute_craft_diff(
         };
         let ru = if sockets_delta > 0 && added_mods.is_empty() {
             format!("Прокнуло +{sockets_delta} гнездо! Оценка {} -> {}", prev.score, score_val)
+        } else if quality_delta > 0 && added_mods.is_empty() {
+            format!("+{quality_delta}% качества · Оценка {} -> {}", prev.score, score_val)
         } else {
             format!(
                 "Оценка {} -> {} ({:+}) · Удачный прок!",
@@ -350,17 +581,30 @@ pub fn compute_craft_diff(
             )
         }
     } else if score_delta <= -4 && added_dead_count == 0 && added_useful_high_tier {
-        (
-            "neutral".to_string(),
-            format!(
-                "Score {} -> {} ({:+}) · Slot filled, overall base stays weak",
-                prev.score, score_val, score_delta
-            ),
-            format!(
-                "Оценка {} -> {} ({:+}) · Слот закрыт, но база осталась слабой",
-                prev.score, score_val, score_delta
-            ),
-        )
+        let (en_msg, ru_msg) = if score_val >= 68 {
+            (
+                format!(
+                    "Score {} -> {} ({:+}) · Final slot filled, solid base",
+                    prev.score, score_val, score_delta
+                ),
+                format!(
+                    "Оценка {} -> {} ({:+}) · Последний слот закрыт, база усилена",
+                    prev.score, score_val, score_delta
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "Score {} -> {} ({:+}) · Slot filled, overall base stays weak",
+                    prev.score, score_val, score_delta
+                ),
+                format!(
+                    "Оценка {} -> {} ({:+}) · Слот закрыт, но база осталась слабой",
+                    prev.score, score_val, score_delta
+                ),
+            )
+        };
+        ("neutral".to_string(), en_msg, ru_msg)
     } else if score_delta <= -4 || (added_dead_count > 0 && added_good_count == 0 && score_delta <= 0) {
         let delta_str = if score_delta == 0 {
             "0".to_string()
@@ -395,6 +639,9 @@ pub fn compute_craft_diff(
         changed_mods,
         became_corrupted,
         sockets_delta,
+        orb_id: orb_id.to_string(),
+        orb_name_en: orb_name_en.to_string(),
+        orb_name_ru: orb_name_ru.to_string(),
         outcome,
         summary_en,
         summary_ru,
@@ -555,26 +802,156 @@ pub fn build_craft_plan(
                 return Some(CraftPlan { primary, advanced });
             }
         }
-        let has_t1_t2_top = breakdown.iter().any(|f| {
-            f.tier.is_some_and(|t| t <= 2) && matches!(f.quality, RollQuality::Top | RollQuality::Good)
-        });
-        if ilvl >= 78 && has_t1_t2_top && score >= 40 {
+        if super::is_elite_magic_craft_base(item, slot, breakdown) {
+            if super::magic_item_has_open_slot(item) {
+                primary.push(mk_step(
+                    "augment",
+                    "Orb of Augmentation",
+                    "Orb of Augmentation",
+                    "Сфера усиления",
+                    "A",
+                    "Roll the 2nd Magic mod first (practically free) before Essence/Regal".to_string(),
+                    "Сначала докрутить 2-й синий мод (почти бесплатно) до Сущности/Regal".to_string(),
+                    "Adds the missing Prefix or Suffix to a 1-mod Magic crafting base before upgrading to Rare.",
+                    "Добавляет недостающий префикс или суффикс синей базе с 1 модом перед апгрейдом в редкую.",
+                ));
+            }
+            // Pick the verified PoE 2 Greater Essence matching this slot and missing stat
+            let has_magic_mod = |pats: &[&str]| -> bool {
+                item.mods.iter().any(|m| {
+                    let low = m.text.to_lowercase();
+                    pats.iter().any(|p| low.contains(p))
+                })
+            };
+            let has_life = has_magic_mod(&["maximum life", "максимуму здоровья"]);
+            let has_fire = has_magic_mod(&["fire resistance", "сопротивлению огню"]);
+            let has_cold = has_magic_mod(&["cold resistance", "сопротивлению холоду"]);
+            let has_light = has_magic_mod(&["lightning resistance", "сопротивлению молнии"]);
+            let has_phys_pct =
+                has_magic_mod(&["increased physical damage", "увеличение физического урона"]);
+            let has_spell_dmg = has_magic_mod(&["spell damage", "урона от чар"]);
+
+            let (ess_key, ess_en, ess_ru, desc_en, desc_ru) = if slot.is_attack_weapon {
+                if !has_phys_pct {
+                    (
+                        "Greater Essence of Abrasion",
+                        "Greater Essence of Abrasion",
+                        "Большая сущность разрушения",
+                        "Upgrade to Rare guaranteeing high % Physical Damage",
+                        "Апгрейд в редкую с гарантией % физ. урона",
+                    )
+                } else {
+                    (
+                        "Greater Essence of Haste",
+                        "Greater Essence of Haste",
+                        "Большая сущность спешки",
+                        "Upgrade to Rare guaranteeing Attack Speed (or Seeking for Crit)",
+                        "Апгрейд в редкую с гарантией скорости атаки (или искания на крит)",
+                    )
+                }
+            } else if slot.is_sceptre {
+                (
+                    "Greater Essence of Command",
+                    "Greater Essence of Command",
+                    "Большая сущность повеления",
+                    "Upgrade to Rare guaranteeing Ally/Minion aura mod (or use Greater Regal)",
+                    "Апгрейд в редкую с гарантией ауры для союзников/приспешников (или Большой Regal)",
+                )
+            } else if slot.is_quiver {
+                (
+                    "Greater Essence of Seeking",
+                    "Greater Essence of Seeking",
+                    "Большая сущность искания",
+                    "Upgrade to Rare guaranteeing Critical Hit Chance (or Greater Regal)",
+                    "Апгрейд в редкую с гарантией шанса крита (или Большая сфера царей)",
+                )
+            } else if slot.is_caster {
+                if !has_spell_dmg {
+                    (
+                        "Greater Essence of Sorcery",
+                        "Greater Essence of Sorcery",
+                        "Большая сущность колдовства",
+                        "Upgrade to Rare guaranteeing Spell Damage",
+                        "Апгрейд в редкую с гарантией урона от чар",
+                    )
+                } else {
+                    (
+                        "Greater Essence of Seeking",
+                        "Greater Essence of Seeking",
+                        "Большая сущность искания",
+                        "Upgrade to Rare guaranteeing Spell Critical Chance",
+                        "Апгрейд в редкую с гарантией шанса крита для чар",
+                    )
+                }
+            } else if (slot.is_armour_slot || slot.is_belt || slot.is_amulet)
+                && !has_life
+                && !slot.has_base_es
+            {
+                (
+                    "Greater Essence of the Body",
+                    "Greater Essence of the Body",
+                    "Большая сущность тела",
+                    "Upgrade to Rare guaranteeing +(100-139) maximum Life",
+                    "Апгрейд в редкую с гарантией +(100-139) к максимуму здоровья",
+                )
+            } else if slot.is_armour_slot && !slot.is_belt {
+                (
+                    "Greater Essence of Enhancement",
+                    "Greater Essence of Enhancement",
+                    "Большая сущность улучшения",
+                    "Guarantees 68-79% Armour/Evasion/ES (or Insulation/Thawing/Grounding for Res)",
+                    "Гарантия 68-79% защиты базы (или изоляции/таяния/заземления на резист)",
+                )
+            } else if !has_cold {
+                (
+                    "Greater Essence of Thawing",
+                    "Greater Essence of Thawing",
+                    "Большая сущность таяния",
+                    "Upgrade to Rare guaranteeing +(31-35)% Cold Resistance (or Ruin for Chaos Res)",
+                    "Апгрейд в редкую с гарантией +(31-35)% к холоду (или гибели на хаос-рез)",
+                )
+            } else if !has_fire {
+                (
+                    "Greater Essence of Insulation",
+                    "Greater Essence of Insulation",
+                    "Большая сущность изоляции",
+                    "Upgrade to Rare guaranteeing +(31-35)% Fire Resistance (or Ruin for Chaos Res)",
+                    "Апгрейд в редкую с гарантией +(31-35)% к огню (или гибели на хаос-рез)",
+                )
+            } else if !has_light {
+                (
+                    "Greater Essence of Grounding",
+                    "Greater Essence of Grounding",
+                    "Большая сущность заземления",
+                    "Upgrade to Rare guaranteeing +(31-35)% Lightning Resistance",
+                    "Апгрейд в редкую с гарантией +(31-35)% к молнии",
+                )
+            } else {
+                (
+                    "Greater Essence of Ruin",
+                    "Greater Essence of Ruin",
+                    "Большая сущность гибели",
+                    "Upgrade to Rare guaranteeing +(16-19)% Chaos Resistance",
+                    "Апгрейд в редкую с гарантией +(16-19)% к сопротивлению хаосу",
+                )
+            };
+
             primary.push(mk_step(
                 "essence",
-                "Greater Essence of the Body",
-                "Greater Essence",
-                "Великая сущность",
+                ess_key,
+                ess_en,
+                ess_ru,
                 "A",
-                "Upgrade to Rare with a guaranteed target mod (better than random Regal)".to_string(),
-                "Апгрейд в редкую с гарантированным нужным модом (лучше случайного Regal)".to_string(),
-                "Upgrades a Magic item to Rare while guaranteeing a specific stat family (Life, Speed, Phys, Res).",
-                "Превращает синюю вещь в редкую и гарантирует нужный стат (ХП, Скорость, Физ, Резист).",
+                desc_en.to_string(),
+                desc_ru.to_string(),
+                "Upgrades a Magic item to Rare while guaranteeing a high-tier modifier for this slot.",
+                "Превращает синюю вещь в редкую и гарантирует нужный стат высокого тира для этого слота.",
             ));
             advanced.push(mk_step(
                 "greater_regal",
                 "Greater Regal Orb",
                 "Greater Regal",
-                "Великая сфера царей",
+                "Большая сфера царей",
                 "A",
                 "Upgrade to Rare with a higher minimum mod tier".to_string(),
                 "Апгрейд в редкую с отсечением низких тиров".to_string(),

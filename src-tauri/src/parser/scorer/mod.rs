@@ -6,8 +6,8 @@ mod special;
 mod tests;
 
 pub use craft::{
-    build_craft_plan, compute_craft_diff, CraftDiff, CraftPlan, CraftSnapshot, CraftStep,
-    CraftValueDelta,
+    build_craft_plan, compute_craft_diff, lookup_craft_session_steps, record_craft_session_step,
+    CraftDiff, CraftLogStep, CraftPlan, CraftSessionLog, CraftSnapshot, CraftStep, CraftValueDelta,
 };
 
 use crate::parser::{ItemRarity, ModKind, ParsedItem};
@@ -282,19 +282,26 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     }
 
     // Local weapon damage rolls are reflected in tDPS rather than scored separately.
+    // Bows have lower base DPS than 2H Maces/Crossbows: 480+ tDPS (or 400+ pure pDPS) is Top-tier.
+    let mut weapon_dps_bricked = false;
     if let Some(ws) = &item.weapon_stats {
-        let (base_top, base_good, base_mid) = if slot.is_two_hand_attack {
+        let is_bow = slot.poe2db_slot == Some("bow");
+        let (base_top, base_good, base_mid) = if is_bow {
+            (480.0, 340.0, 230.0)
+        } else if slot.is_two_hand_attack {
             (580.0, 390.0, 275.0)
         } else {
             (460.0, 290.0, 185.0)
         };
-        let (pts, q) = if ws.total_dps >= base_top * scale {
+        let is_top_bow_phys = is_bow && ws.physical_dps >= 400.0 * scale;
+        let (pts, q) = if ws.total_dps >= base_top * scale || is_top_bow_phys {
             (52, RollQuality::Top)
         } else if ws.total_dps >= base_good * scale {
             (36, RollQuality::Good)
         } else if ws.total_dps >= base_mid * scale {
             (20, RollQuality::Mid)
         } else {
+            weapon_dps_bricked = true;
             (-10, RollQuality::Penalty)
         };
         raw_score += pts as i32;
@@ -567,6 +574,8 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
 
     // 5a. Jewels (max 4 mods: 2P/2S): scale strong synergistic combos and penalize clashing archetypes
     // (e.g. Minions + Daggers/Bows/Traps, or incompatible weapon classes on one jewel).
+    // Only count mods that actually scored points (>= 8) toward archetype clash so a 0-point dead 4th mod
+    // (e.g. "11% increased Minion/Shadow Life") never nukes a synergistic 2-3 mod Spell+Ele Sapphire.
     let mut jewel_archetype_clash = false;
     let mut strong_jewel_mods: usize = 0;
     if slot.is_jewel {
@@ -574,12 +583,18 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             .iter()
             .filter(|f| f.points >= 10 && !f.label.starts_with("Base ilvl"))
             .count();
-        let has_minion = item.mods.iter().any(|m| {
-            let l = m.text.to_lowercase();
+        let has_minion = breakdown.iter().any(|f| {
+            if f.points < 8 {
+                return false;
+            }
+            let l = f.label.to_lowercase();
             l.contains("minion") || l.contains("приспешн") || l.contains("теней")
         });
-        let has_attack_specific = item.mods.iter().any(|m| {
-            let l = m.text.to_lowercase();
+        let has_attack_specific = breakdown.iter().any(|f| {
+            if f.points < 8 {
+                return false;
+            }
+            let l = f.label.to_lowercase();
             l.contains("bow")
                 || l.contains("лук")
                 || l.contains("spear")
@@ -591,8 +606,11 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
                 || l.contains("attack speed")
                 || l.contains("скорости атаки")
         });
-        let has_trap_or_spell_only = item.mods.iter().any(|m| {
-            let l = m.text.to_lowercase();
+        let has_trap_or_spell_only = breakdown.iter().any(|f| {
+            if f.points < 8 {
+                return false;
+            }
+            let l = f.label.to_lowercase();
             l.contains("trap")
                 || l.contains("ловуш")
                 || l.contains("cast speed")
@@ -617,11 +635,134 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         }
     }
 
+    // 5a2. Rings & Amulets:
+    // (a) Conflicting single-element `% increased Fire / Cold / Lightning Damage`: a build only scales
+    //     one element, so subtract the weaker conflicting element(s) instead of double-counting.
+    // (b) Caster vs Attack archetype conflict (e.g. Cast Speed + Flat Attack Damage): no build benefits
+    //     from both, so penalize by the weaker side instead of inflating to 100/100 Rank S.
+    let mut jewellery_archetype_clash = false;
+    let mut best_archetype_strong: usize = 0;
+    if !is_leveling && item.rarity == ItemRarity::Rare && (slot.is_ring || slot.is_amulet) {
+        // (a) Single-element % damage conflict
+        let mut ele_pct_factors: Vec<(&'static str, i16)> = Vec::new();
+        for f in &breakdown {
+            let l = f.label.to_lowercase();
+            let is_pct_dmg = (l.contains("increased") || l.contains("увеличение"))
+                && (l.contains("damage") || l.contains("урона"))
+                && !l.contains("elemental")
+                && !l.contains("стихий")
+                && !l.contains("adds ")
+                && !l.contains("добавляет ")
+                && !l.contains("resistance")
+                && !l.contains("сопротивлению")
+                && f.points > 0;
+            if is_pct_dmg {
+                if l.contains("fire") || l.contains("огн") {
+                    ele_pct_factors.push(("fire", f.points));
+                } else if l.contains("cold") || l.contains("холод") {
+                    ele_pct_factors.push(("cold", f.points));
+                } else if l.contains("lightning") || l.contains("молн") {
+                    ele_pct_factors.push(("lightning", f.points));
+                }
+            }
+        }
+        if ele_pct_factors.len() >= 2 {
+            let mut distinct: Vec<&str> = ele_pct_factors.iter().map(|(e, _)| *e).collect();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() >= 2 {
+                let max_pts = ele_pct_factors.iter().map(|(_, p)| *p).max().unwrap_or(0);
+                let total_pts: i16 = ele_pct_factors.iter().map(|(_, p)| *p).sum();
+                let redundant = total_pts - max_pts;
+                if redundant > 0 {
+                    raw_score -= redundant as i32;
+                }
+            }
+        }
+
+        // (b) Caster vs Attack archetype clash: only trigger when BOTH sides actually scored points (>= 8)
+        // so a single 0-point dead attack/cast mod never penalizes an otherwise clean ring/amulet.
+        let is_cast_txt = |l: &str| {
+            l.contains("cast speed")
+                || l.contains("скорости сотворения")
+                || l.contains("spell damage")
+                || l.contains("урона от чар")
+        };
+        let is_attack_txt = |l: &str| {
+            ((l.contains("adds ") || l.contains("добавляет "))
+                && (l.contains("to attacks") || l.contains("к атакам")))
+                || l.contains("attack speed")
+                || l.contains("скорости атаки")
+                || ((l.contains("leech") || l.contains("похищается"))
+                    && (l.contains("attack") || l.contains("атак")))
+        };
+        let mut cast_pts: i16 = 0;
+        let mut atk_pts: i16 = 0;
+        let mut cast_strong: usize = 0;
+        let mut atk_strong: usize = 0;
+        let mut shared_strong: usize = 0;
+        let mut ele_pct_strong_seen = false;
+        for f in &breakdown {
+            if f.label.starts_with("Base ilvl") {
+                continue;
+            }
+            let l = f.label.to_lowercase();
+            let is_strong = matches!(f.quality, RollQuality::Top | RollQuality::Good);
+            if is_cast_txt(&l) {
+                cast_pts += f.points.max(0);
+                if is_strong {
+                    cast_strong += 1;
+                }
+            } else if is_attack_txt(&l) {
+                atk_pts += f.points.max(0);
+                if is_strong {
+                    atk_strong += 1;
+                }
+            } else if is_strong {
+                let is_ele_pct = (l.contains("increased") || l.contains("увеличение"))
+                    && (l.contains("damage") || l.contains("урона"))
+                    && (l.contains("fire")
+                        || l.contains("cold")
+                        || l.contains("lightning")
+                        || l.contains("огн")
+                        || l.contains("холод")
+                        || l.contains("молн"))
+                    && !l.contains("elemental")
+                    && !l.contains("стихий");
+                if is_ele_pct {
+                    if !ele_pct_strong_seen {
+                        ele_pct_strong_seen = true;
+                        shared_strong += 1;
+                    }
+                } else {
+                    shared_strong += 1;
+                }
+            }
+        }
+        // Also recognize Pearl Ring Cast Speed implicit even if scored below 8 points
+        let has_pearl_cast_implicit = item.mods.iter().any(|m| {
+            m.kind == ModKind::Implicit && is_cast_txt(&m.text.to_lowercase())
+        });
+        if (cast_pts >= 8 || has_pearl_cast_implicit) && atk_pts >= 8 {
+            jewellery_archetype_clash = true;
+            best_archetype_strong = shared_strong + cast_strong.max(atk_strong);
+            let weaker_side = cast_pts.min(atk_pts);
+            let pen = -(weaker_side.clamp(10, 16));
+            raw_score += pen as i32;
+            let lbl = if item.locale == crate::parser::GameLocale::Ru {
+                "Смешанные моды (атаки и чары)".to_string()
+            } else {
+                "Mixed Attack & Caster mods".to_string()
+            };
+            breakdown.push(ScoreFactor::plain(lbl, pen, RollQuality::Penalty, None));
+        }
+    }
+
     let good_or_top = breakdown
         .iter()
         .filter(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good))
         .count();
-    if good_or_top >= 4 && top_roll_count >= 1 {
+    if good_or_top >= 4 && top_roll_count >= 1 && !jewellery_archetype_clash {
         raw_score += 10;
         highlights.push(format!("{good_or_top}× Strong Rolls"));
     } else if top_roll_count >= 2 {
@@ -733,17 +874,61 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     if is_leveling && !has_liquid_low_ilvl_roll {
         final_score = final_score.min(64);
     }
-    // Endgame Quivers and Amulets without +Skills (and fewer than 4 true Top rolls) cap at Rank A (82/100)
+    // Endgame Quivers without +Skills rarely sell for >1-2 ex unless they stack 4+ strong rolls
+    // including at least 2 true Top rolls (e.g. T1/T2 Bow Dmg + Dual Flat + Attack Speed).
+    if !is_leveling && slot.is_quiver && plus_skills < 1.0 {
+        if good_or_top < 4 || top_roll_count < 2 {
+            final_score = final_score.min(62);
+        } else if top_roll_count < 4 {
+            final_score = final_score.min(82);
+        }
+    }
+    // Endgame Amulets without +Skills (and fewer than 4 true Top rolls) cap at Rank A (82/100)
     // so solid non-chase rolls don't inflate into Rank S (90-100).
-    if !is_leveling
-        && (slot.is_quiver || slot.is_amulet)
-        && plus_skills < 1.0
-        && top_roll_count < 4
-    {
+    if !is_leveling && slot.is_amulet && plus_skills < 1.0 && top_roll_count < 4 {
         final_score = final_score.min(82);
     }
+    // Endgame Sceptres without +Minion Skills and without high Spirit (>=165) cap at Rank B (62).
+    if !is_leveling
+        && slot.is_sceptre
+        && plus_skills < 1.0
+        && item.spirit.unwrap_or(100) < 165
+    {
+        final_score = final_score.min(62);
+    }
+    // Endgame Caster Staves & Wands without +Spell Skills rarely sell above 1 ex even with Extra Dmg + Cast Speed.
+    if !is_leveling
+        && matches!(slot.poe2db_slot, Some("staff") | Some("wand"))
+        && plus_skills < 1.0
+    {
+        final_score = final_score.min(60);
+    }
+    // Attack weapons whose base DPS fell into the Penalty bucket and have 0 open Prefixes cannot be salvaged -> TRASH.
+    if !is_leveling && weapon_dps_bricked && item.open_prefixes == Some(0) {
+        final_score = final_score.min(44);
+    }
+    // Non-ES Helmet with 0 Life, 0 open Prefixes, and <50% total resists (e.g. AR/EV +2 Minion Helmet)
+    // is a 1-2 ex budget base, not Rank A VALUABLE; cap at Rank B (62).
+    if !is_leveling
+        && slot.poe2db_slot == Some("helmet")
+        && !slot.has_base_es
+        && max_life < 10.0
+        && total_res < 50.0
+        && item.open_prefixes == Some(0)
+    {
+        final_score = final_score.min(62);
+    }
     if shield_low_def {
-        final_score = final_score.min(76);
+        final_score = final_score.min(if item.open_prefixes == Some(0) { 62 } else { 74 });
+    }
+    // Endgame Boots with low Movement Speed (<20%, e.g. T5 15% MS) and 0 open Prefixes
+    // are 1-exalt filler even with T1 Life + Resists; cap at Rank B (56).
+    if !is_leveling
+        && slot.is_boots
+        && (10.0..20.0).contains(&move_speed)
+        && item.open_prefixes == Some(0)
+    {
+        final_score = final_score.min(56);
     }
     // Non-chase endgame armour (Life + dual resists without 3rd resist / Spirit / +Skills / massive defence)
     // caps at Rank A (78/100) instead of inflating to Rank S (90+) when 1 ex copies flood Trade.
@@ -765,21 +950,125 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     {
         final_score = final_score.min(78);
     }
-    // Single-resist endgame armour (<45% total res) without Crit, IIR, Attack Speed, Spirit, +Skills,
-    // or high defence caps at Rank B (60/100) so 1-exalt helmets/gloves don't jump into VALUABLE (68).
-    let has_armour_chase_suffix = item.mods.iter().any(|m| {
+    // Even with a Spirit prefix, a Body Armour with low base defences (<1100 AR/EV, <400 ES)
+    // and <75% total resists should not reach golden Rank S (85+); cap at Rank A (80).
+    // If defences are very low (<750 AR/EV, <350 ES), 0 open Prefixes, <65% resists, and Spirit <45
+    // (e.g. 211 ES robe with T6 +39 Spirit), cap at Rank B (60) since Trade floods at 1 ex.
+    let max_spirit_roll: f64 = item
+        .mods
+        .iter()
+        .filter(|m| {
+            let l = m.text.to_lowercase();
+            (l.contains("to spirit") || l.contains("к духу")) && !l.contains('%')
+        })
+        .filter_map(|m| m.values.first().copied())
+        .fold(item.spirit.unwrap_or(0) as f64, f64::max);
+    if !is_leveling
+        && slot.is_body
+        && item.open_prefixes == Some(0)
+        && total_res < 65.0
+        && max_spirit_roll < 45.0
+        && ar < 750
+        && ev < 750
+        && es < 350
+    {
+        final_score = final_score.min(60);
+    } else if !is_leveling
+        && slot.is_body
+        && has_spirit_roll
+        && total_res < 75.0
+        && ar < 1100
+        && ev < 1100
+        && es < 400
+    {
+        final_score = final_score.min(80);
+    }
+    // Rings with mixed Cast + Attack mods and modest resistances (<65%):
+    // - Finished (0P/0S) 0-Life mixed rings where neither archetype alone has >= 3 strong mods -> TRASH (<= 46).
+    // - Otherwise cap at Rank A (78) so mismatched hybrid rings don't hit 100/100 Rank S.
+    let explicitly_full_slots =
+        item.open_prefixes == Some(0) && item.open_suffixes == Some(0);
+    if jewellery_archetype_clash && slot.is_ring && total_res < 65.0 {
+        if explicitly_full_slots && max_life < 10.0 && best_archetype_strong < 3 {
+            final_score = final_score.min(46);
+        } else {
+            final_score = final_score.min(78);
+        }
+    }
+    // Endgame 0-Life / 0-ES / 0-Mana Rings without multi-Top flat damage stacking cap at Rank A (82)
+    // so solid ~15-20 ex resist/rarity rings don't show golden Rank S (89-93).
+    let has_ring_mana_or_es = item.mods.iter().any(|m| {
         let l = m.text.to_lowercase();
-        l.contains("attack speed")
-            || l.contains("скорости атаки")
+        let v = m.values.first().copied().unwrap_or(0.0);
+        ((l.contains("maximum mana") || l.contains("максимуму маны")) && v >= 50.0)
+            || ((l.contains("energy shield") || l.contains("энергетического щита")) && v >= 20.0)
+    });
+    if !is_leveling
+        && slot.is_ring
+        && max_life < 10.0
+        && !has_ring_mana_or_es
+        && top_roll_count < 3
+    {
+        final_score = final_score.min(82);
+    }
+    // Finished (0P/0S) endgame Amulets with 0 +Skills, 0 Spirit, 0 Life, and <15% Resists
+    // rarely sell above 1 ex even with Cast Speed + Mana Regen + %ES; cap at Rank B (58).
+    if !is_leveling
+        && slot.is_amulet
+        && explicitly_full_slots
+        && plus_skills < 1.0
+        && !has_spirit_roll
+        && max_life < 10.0
+        && total_res < 15.0
+    {
+        final_score = final_score.min(58);
+    }
+    // Finished (0P/0S) non-ES Helmets with <110 HP, <80% total resists, and no chase suffix
+    // (Chaos Res, Crit, Rarity, +Skills, or Armour-to-Elemental) flood Trade at 1 ex -> cap at Rank B (64).
+    let has_helmet_chase = item.mods.iter().any(|m| {
+        let l = m.text.to_lowercase();
+        l.contains("chaos resistance")
+            || l.contains("сопротивлению хаосу")
             || l.contains("critical")
             || l.contains("критическ")
             || l.contains("rarity of items")
             || l.contains("редкости найденных")
-            || l.contains("adds ")
-            || l.contains("добавляет ")
-            || l.contains("chaos resistance")
-            || l.contains("сопротивлению хаосу")
+            || l.contains("applies to elemental")
+            || l.contains("применяется к получаемому урону от стихий")
     });
+    if !is_leveling
+        && slot.poe2db_slot == Some("helmet")
+        && !slot.has_base_es
+        && explicitly_full_slots
+        && plus_skills < 1.0
+        && !has_helmet_chase
+        && max_life < 110.0
+        && total_res < 80.0
+    {
+        final_score = final_score.min(64);
+    }
+    // Single-resist endgame armour (<45% total res) without a genuine chase roll (Attack Speed,
+    // high Crit >=22%, high IIR >=22%, Chaos Res >=18%, flat Gloves dmg, Spirit, +Skills, or high defence)
+    // caps at Rank B (60/100) so 1-exalt helmets/gloves don't jump into VALUABLE (68).
+    let total_iir: f64 = item
+        .mods
+        .iter()
+        .filter(|m| {
+            let l = m.text.to_lowercase();
+            l.contains("rarity of items") || l.contains("редкости найденных")
+        })
+        .filter_map(|m| m.values.first().copied())
+        .sum();
+    let has_armour_chase_suffix = total_iir >= 22.0
+        || item.mods.iter().any(|m| {
+            let l = m.text.to_lowercase();
+            let v = m.values.first().copied().unwrap_or(0.0);
+            l.contains("attack speed")
+                || l.contains("скорости атаки")
+                || ((l.contains("critical") || l.contains("критическ")) && v >= 22.0)
+                || (slot.is_gloves && (l.contains("adds ") || l.contains("добавляет ")))
+                || ((l.contains("chaos resistance") || l.contains("сопротивлению хаосу")) && v >= 18.0)
+        });
     if !is_leveling
         && slot.is_armour_slot
         && !slot.is_boots
@@ -839,13 +1128,16 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
 
     // Economic craft bar: spending Exalts/Omens only makes sense on ilvl 70+ rares
     // with Rank B+ (score >= 48), at least 2 strong explicit rolls, and unbricked core slots,
-    // OR on strong compatible 2-mod Magic Jewels (Regal Orb candidates).
+    // OR on strong compatible 2-mod Magic Jewels (Regal Orb candidates),
+    // OR on genuinely elite ilvl 78+ Magic crafting bases (Tier-S anchor or clean T1/T2 synergy).
     let magic_jewel_regal = slot.is_jewel
         && item.rarity == ItemRarity::Magic
         && !item.corrupted
         && !jewel_archetype_clash
         && strong_jewel_mods >= 2
         && final_score >= 46;
+    let magic_craft_base = is_elite_magic_craft_base(item, slot, &breakdown);
+    let magic_has_open_slot = item.rarity == ItemRarity::Magic && magic_item_has_open_slot(item);
     let boots_ms_gamble = slot.is_boots
         && !item.corrupted
         && item.rarity == ItemRarity::Rare
@@ -859,6 +1151,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     let caster_suffixes_bricked =
         slot.is_caster && !slot.is_sceptre && plus_skills < 1.0 && open_s == 0 && final_score < 65;
     let worth_crafting = magic_jewel_regal
+        || magic_craft_base
         || (has_open
             && item.rarity == ItemRarity::Rare
             && ilvl >= 70
@@ -873,6 +1166,11 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // Small open-slot potential bump (+4) only when truly worth crafting so bricking into dead mods drops score.
     if worth_crafting && !is_leveling {
         final_score = (final_score.saturating_add(4)).min(100);
+    }
+    // Elite 1-2 mod Magic crafting bases have fewer mods by nature, so anchor them at Rank B (50) minimum
+    // rather than showing "CRAFT | Rank D (32/100)".
+    if magic_craft_base {
+        final_score = final_score.max(50);
     }
     let grade = grade_from_score(final_score);
 
@@ -903,6 +1201,20 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
                 format!("Rank {grade} ({final_score}/100): strong 2-mod Magic Jewel, worth a cheap Regal Orb to fish for a 3rd synergistic stat."),
                 format!("Ранг {grade} ({final_score}/100): сильный синий самоцвет с 2 синергичными модами, стоит кинуть Сферу царей (Regal)."),
             )
+        } else if magic_craft_base {
+            if magic_has_open_slot {
+                (
+                    "craft",
+                    format!("Rank {grade} ({final_score}/100): elite ilvl {ilvl} Magic crafting base with a T1/T2 anchor mod. Use Orb of Augmentation, then Greater Essence or Regal."),
+                    format!("Ранг {grade} ({final_score}/100): сильная синяя крафт-база ур. {ilvl} с якорным модом. Кинь Сферу усиления (Augment), затем Большую сущность или Сферу царей."),
+                )
+            } else {
+                (
+                    "craft",
+                    format!("Rank {grade} ({final_score}/100): elite ilvl {ilvl} Magic crafting base with strong anchor roll(s). Upgrade with Greater Essence or Regal Orb."),
+                    format!("Ранг {grade} ({final_score}/100): сильная синяя крафт-база ур. {ilvl} с якорным модом. Стоит улучшить Большой сущностью или Сферой царей."),
+                )
+            }
         } else {
             (
                 "craft",
@@ -976,6 +1288,165 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         craft_en,
         craft_ru,
     }
+}
+
+/// Returns `true` if a Magic item still has an open Prefix or Suffix slot for Orb of Augmentation.
+pub(crate) fn magic_item_has_open_slot(item: &ParsedItem) -> bool {
+    let mut has_prefix = false;
+    let mut has_suffix = false;
+    let mut explicit_count = 0usize;
+    for m in &item.mods {
+        if matches!(
+            m.kind,
+            ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated
+        ) {
+            explicit_count += 1;
+            match m.affix_type {
+                Some(crate::parser::AffixType::Prefix) => has_prefix = true,
+                Some(crate::parser::AffixType::Suffix) => has_suffix = true,
+                None => {}
+            }
+        }
+    }
+    if has_prefix || has_suffix {
+        !(has_prefix && has_suffix)
+    } else {
+        explicit_count == 1
+    }
+}
+
+/// Returns `true` ONLY when a non-Jewel Magic item is a genuinely strong endgame
+/// crafting base (ilvl 78+) worth spending Orb of Augmentation / Greater Essence / Regal on.
+/// Prevents false-positive craft recommendations on ordinary blue drops.
+pub(crate) fn is_elite_magic_craft_base(
+    item: &ParsedItem,
+    slot: SlotContext,
+    breakdown: &[ScoreFactor],
+) -> bool {
+    if item.rarity != ItemRarity::Magic || item.corrupted || slot.is_jewel {
+        return false;
+    }
+    let ilvl = item.item_level.unwrap_or(0);
+    if ilvl < 78 {
+        return false;
+    }
+
+    let explicit_mod_texts: Vec<&str> = item
+        .mods
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated
+            )
+        })
+        .map(|m| m.text.as_str())
+        .collect();
+    let explicit_mod_count = explicit_mod_texts.len();
+    if explicit_mod_count == 0 {
+        return false;
+    }
+    // Match explicit factors even on plain Ctrl+C copies where `affix_kind` is None.
+    let explicit_factors: Vec<&ScoreFactor> = breakdown
+        .iter()
+        .filter(|f| {
+            f.affix_kind.as_deref() != Some("implicit")
+                && !f.label.starts_with("Base ilvl")
+                && explicit_mod_texts.contains(&f.label.as_str())
+        })
+        .collect();
+
+    // Tier 1 (Chase Anchor): high-demand anchor mods that make an ilvl 78+ blue base worth crafting
+    // even if the 2nd mod is mediocre.
+    for m in &item.mods {
+        if !matches!(
+            m.kind,
+            ModKind::Explicit | ModKind::Fractured | ModKind::Desecrated
+        ) {
+            continue;
+        }
+        let low = m.text.to_lowercase();
+        let val = m.values.first().copied().unwrap_or(0.0);
+
+        // Boots: T1/T2 30%+ Movement Speed
+        if slot.is_boots
+            && (low.contains("movement speed") || low.contains("скорости передвижения"))
+            && val >= 30.0
+        {
+            return true;
+        }
+        // High +Level to Skills (slot-aware breakpoints)
+        let is_plus_skill = low.contains("to level of all")
+            || low.contains("к уровню всех")
+            || low.contains("к уровню умений");
+        if is_plus_skill {
+            let needed = if slot.poe2db_slot == Some("staff") || slot.is_two_hand_attack {
+                5.0
+            } else if slot.poe2db_slot == Some("focus") {
+                2.0
+            } else if slot.is_caster || slot.is_weapon {
+                4.0
+            } else {
+                2.0
+            };
+            if val >= needed && m.tier.is_none_or(|t| t <= 2) {
+                return true;
+            }
+        }
+        // T1 Spirit on Amulet/Body Armour (>= 45) or T1/T2 % Spirit on Sceptre (>= 50%)
+        if (slot.is_amulet || slot.is_body)
+            && (low.contains("to spirit") || low.contains("к духу"))
+            && !low.contains('%')
+            && val >= 45.0
+        {
+            return true;
+        }
+        if slot.is_sceptre
+            && (low.contains("increased spirit") || low.contains("увеличение духа"))
+            && val >= 50.0
+            && m.tier.is_none_or(|t| t <= 2)
+        {
+            return true;
+        }
+        // Attack Weapons: T1 % Physical Damage (>= 140%) or +2 Additional Arrows
+        if slot.is_attack_weapon
+            && (low.contains("increased physical damage")
+                || low.contains("увеличение физического урона"))
+            && val >= 140.0
+            && m.tier.is_none_or(|t| t == 1)
+        {
+            return true;
+        }
+        if (slot.is_attack_weapon || slot.is_quiver)
+            && (low.contains("additional arrow")
+                || low.contains("дополнительных стрел")
+                || low.contains("дополнительные стрел"))
+            && val >= 2.0
+        {
+            return true;
+        }
+    }
+
+    // Tier 2 (Clean 2-mod Synergy): both explicit mods are Good/Top, zero weak/dead mods, and >= 1 is T1/T2 Top.
+    let strong_count = explicit_factors
+        .iter()
+        .filter(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good) && f.points >= 10)
+        .count();
+    let has_t1_t2_top = explicit_factors
+        .iter()
+        .any(|f| f.quality == RollQuality::Top && f.points >= 14 && f.tier.is_none_or(|t| t <= 2));
+    let has_dead_mod = explicit_factors
+        .iter()
+        .any(|f| matches!(f.quality, RollQuality::Weak | RollQuality::Penalty));
+    if explicit_mod_count >= 2 && strong_count >= 2 && has_t1_t2_top && !has_dead_mod {
+        return true;
+    }
+
+    // Tier 3 (Clean 1-mod T1 Top ilvl 80+): open 2nd magic slot for a cheap Orb of Augmentation.
+    let has_t1_top = explicit_factors
+        .iter()
+        .any(|f| f.quality == RollQuality::Top && f.points >= 14 && f.tier == Some(1));
+    ilvl >= 80 && magic_item_has_open_slot(item) && has_t1_top
 }
 
 pub(crate) fn grade_from_score(score: u8) -> String {

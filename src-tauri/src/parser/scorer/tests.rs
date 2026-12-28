@@ -374,8 +374,8 @@ fn scores_high_evasion_hybrid_life_helm_as_grade_a_without_exalt_warning() {
     let item = parse_item(raw).expect("valid RU high-evasion helm");
     let report = score_rare_item(&item);
     assert!(
-        report.score >= 70,
-        "expected Grade A/S score for 638 EV + 99 Life + 75% Res helm, got {} ({:?})",
+        (58..=66).contains(&report.score),
+        "expected Rank B (58..=66) for 638 EV + 99 Life + 75% Res helm without chase suffix (1 ex on Trade), got {} ({:?})",
         report.score,
         report.breakdown
     );
@@ -1720,8 +1720,15 @@ Item Level: 81
 +37(36-40)% to Fire Resistance";
     let shield = parse_item(shield_raw).unwrap();
     let s_rep = score_rare_item(&shield);
-    assert!(s_rep.score <= 76, "Low-defence shield without +Block/+Skills must cap <= 76, got {}", s_rep.score);
-    let s_plan = build_craft_plan(&shield, Some(s_rep.score), &s_rep.breakdown, &sample_prices, &empty_icons, "en")
+    assert!(s_rep.score <= 62, "Low-defence 0P shield without +Block/+Skills must cap <= 62, got {}", s_rep.score);
+    let strong_shield = parse_item(
+        &shield_raw
+            .replace("Armour: 178", "Armour: 520")
+            .replace("Energy Shield: 57", "Energy Shield: 190"),
+    )
+    .unwrap();
+    let ss_rep = score_rare_item(&strong_shield);
+    let s_plan = build_craft_plan(&strong_shield, Some(ss_rep.score), &ss_rep.breakdown, &sample_prices, &empty_icons, "en")
         .expect("shield plan");
     let rune_step = s_plan.primary.iter().find(|s| s.currency_id == "rune").expect("rune step");
     assert!(!rune_step.text.contains("% phys"), "Shield rune hint must not mention % phys: {}", rune_step.text);
@@ -2219,5 +2226,797 @@ fn v019_jewels_distorted_amulet_and_bricked_boots_fixes() {
         bh_rep.score <= 42,
         "Non-ES Armour Helmet with 0 HP, 0 ele res, 0P must cap <= 42, got {}",
         bh_rep.score
+    );
+
+    // 7. RU Essences, Omens, and Soul Cores translate cleanly to canonical EN market names (for poe.ninja Exchange lookup)
+    let ru_essence = parse_item(
+        "Класс предмета: Валюта\nРедкость: Валюта\nСовершенная сущность пламени\n--------\nРазмер стопки: 1/10",
+    )
+    .unwrap();
+    assert_eq!(ru_essence.canonical_lookup_name, "Perfect Essence of Flames");
+    let ru_omen = parse_item(
+        "Класс предмета: Предзнаменование\nРедкость: Валюта\nПредзнаменование оттачивания\n--------\nРазмер стопки: 1/10",
+    )
+    .unwrap();
+    assert_eq!(ru_omen.canonical_lookup_name, "Omen of Whittling");
+
+    // 8. Ring Cast vs Attack anti-synergy ("Неземная петля" must not hit 100/100 Rank S) + Craft Log session recording
+    let ring_before = parse_item("\
+Класс предмета: Кольца
+Редкость: Редкий
+Неземная петля
+Жемчужное кольцо
+--------
+Уровень предмета: 81
+--------
+{ Собственное свойство — Чародейский, Скорость }
+10(7-10)% повышение скорости сотворения чар
+--------
+{ Префикс \"Выносливый\" (Уровень: 1) — Здоровье }
++121(120-129) к максимуму здоровья
+{ Префикс \"Фантомный\" (Уровень: 1) — Уклонение }
++224(200-235) к уклонению
+{ Суффикс \"моторики\" (Уровень: 4) — Чародейский, Скорость }
+14(13-16)% повышение скорости сотворения чар
+{ Суффикс \"виртуоза\" (Уровень: 1) — Характеристика }
++32(31-33) к интеллекту
+{ Суффикс \"грозы\" (Уровень: 4) — Стихийный, Молния, Сопротивление }
++26(26-30)% к сопротивлению молнии").unwrap();
+    let ring_after = parse_item("\
+Класс предмета: Кольца
+Редкость: Редкий
+Неземная петля
+Жемчужное кольцо
+--------
+Уровень предмета: 81
+--------
+{ Собственное свойство — Чародейский, Скорость }
+10(7-10)% повышение скорости сотворения чар
+--------
+{ Префикс \"Выносливый\" (Уровень: 1) — Здоровье }
++121(120-129) к максимуму здоровья
+{ Префикс \"Фантомный\" (Уровень: 1) — Уклонение }
++224(200-235) к уклонению
+{ Префикс \"Обжигающий\" (Уровень: 4) — Урон, Стихийный, Огонь, Атака }
+Добавляет от 12(10-14) до 24(20-26) урона от огня к атакам
+{ Суффикс \"моторики\" (Уровень: 4) — Чародейский, Скорость }
+14(13-16)% повышение скорости сотворения чар
+{ Суффикс \"виртуоза\" (Уровень: 1) — Характеристика }
++32(31-33) к интеллекту
+{ Суффикс \"грозы\" (Уровень: 4) — Стихийный, Молния, Сопротивление }
++26(26-30)% к сопротивлению молнии").unwrap();
+    let r_after_rep = score_rare_item(&ring_after);
+    assert!(
+        r_after_rep.score <= 78,
+        "Ring with Cast Speed + Flat Attack Fire clash must cap <= 78, got {}",
+        r_after_rep.score
+    );
+    assert!(
+        r_after_rep
+            .breakdown
+            .iter()
+            .any(|f| f.quality == RollQuality::Penalty && f.label.contains("атаки и чары")),
+        "Mixed Attack & Caster penalty factor must appear on conflicting ring"
+    );
+
+    let mut snap_hist = std::collections::VecDeque::new();
+    let mut sess_log = std::collections::VecDeque::new();
+    let rb_rep = score_rare_item(&ring_before);
+    assert!(compute_craft_diff(&mut snap_hist, &ring_before, Some(rb_rep.score), Some(&rb_rep.grade), &rb_rep.breakdown, 1000).is_none());
+    let r_diff = compute_craft_diff(&mut snap_hist, &ring_after, Some(r_after_rep.score), Some(&r_after_rep.grade), &r_after_rep.breakdown, 1020)
+        .expect("ring craft diff");
+    let steps = record_craft_session_step(
+        &mut sess_log,
+        &ring_after,
+        &r_diff,
+        &r_after_rep.breakdown,
+        &empty_icons,
+        1020,
+    );
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].orb_id, "exalt");
+    assert_eq!(steps[0].added_factors.len(), 1);
+    assert_eq!(sess_log.len(), 1);
+    assert_eq!(sess_log[0].item_name, "Неземная петля");
+
+    // 9. Single-res Helmet with modest 16% IIR ("Рунный стражник") and no-+Skills Quiver ("Племенной вертел")
+    // must NOT inflate into VALUABLE / Rank A (both are 1 ex on live Trade).
+    let single_res_helm = parse_item("\
+Класс предмета: Шлемы
+Редкость: Редкий
+Рунный стражник
+Шлем героя
+--------
+Броня: 248 (augmented)
+Уклонение: 225 (augmented)
+--------
+Уровень предмета: 81
+--------
+{ Префикс \"Массивный\" (Уровень: 5) — Здоровье }
++97(90-99) к максимуму здоровья
+{ Префикс \"Сизый\" (Уровень: 1) — Мана }
++132(125-149) к максимуму маны
+{ Префикс \"Крылатый\" (Уровень: 5) — Броня, Уклонение }
+47(43-55)% повышение брони и уклонения
+{ Суффикс \"сокровищ\" (Уровень: 1) — Выпадение }
+16(15-19)% повышение редкости найденных предметов
+{ Суффикс \"моржа\" (Уровень: 4) — Стихийный, Холод, Сопротивление }
++29(26-30)% к сопротивлению холоду
+{ Суффикс \"ученика\" (Уровень: 6) — Характеристика }
++18(17-19) к интеллекту").unwrap();
+    let srh_rep = score_rare_item(&single_res_helm);
+    assert!(
+        srh_rep.score <= 60,
+        "Single-res Helmet with 16% IIR and low defences must cap <= 60 (Rank B), got {}",
+        srh_rep.score
+    );
+
+    let no_skill_quiver = parse_item("\
+Класс предмета: Колчаны
+Редкость: Редкий
+Племенной вертел
+Колчан огненных стрел
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Пронзающий\" (Уровень: 3) — Урон }
+31(31-35)% увеличение урона умениями лука
+{ Префикс \"Искрящийся\" (Уровень: 4) — Урон, Стихийный, Молния, Атака }
+Добавляет от 1(1-4) до 30(28-38) урона от молнии к атакам
+{ Префикс \"Ветреный\" (Уровень: 2) — Скорость }
+32(30-35)% повышение скорости снарядов
+{ Суффикс \"леопарда\" (Уровень: 4) — Характеристика }
++21(20-24) к ловкости
+{ Суффикс \"меткости\" (Уровень: 4) — Атака, Критический }
+23(20-25)% повышение шанса критического удара атаками
+{ Суффикс \"вытягивания\" (Уровень: 6) — Мана }
+Дарует 2(2-4) маны за каждого убитого врага").unwrap();
+    let nsq_rep = score_rare_item(&no_skill_quiver);
+    assert!(
+        nsq_rep.score <= 62,
+        "Endgame Quiver without +Skills and <3 Top rolls must cap <= 62 (Rank B), got {}",
+        nsq_rep.score
+    );
+
+    // 10. Low-MS endgame Boots (15% MS, 0P), low-def 0P Shield ("Ужасная скала"), and 501 tDPS Bow ("Ужасный гром")
+    let low_ms_boots = parse_item("\
+Класс предмета: Сапоги
+Редкость: Редкий
+Почётные копыта
+Сапоги верного
+--------
+Броня: 180 (augmented)
+Энергетический щит: 65 (augmented)
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Крылатый\" (Уровень: 2) — Броня, Энергетический щит }
+34(31-38)% повышение брони и энергетического щита
++69(60-75) к порогу оглушения
+{ Префикс \"Выносливый\" (Уровень: 1) — Здоровье }
++148(140-159) к максимуму здоровья
+{ Префикс \"Проворный\" (Уровень: 5) — Скорость }
+15(15-15)% повышение скорости передвижения
+{ Суффикс \"стойкости\" (Уровень: 1) }
++342(300-360) к порогу оглушения
+{ Суффикс \"льда\" (Уровень: 2) — Стихийный, Холод, Сопротивление }
++39(36-40)% к сопротивлению холоду
+{ Суффикс \"шквала\" (Уровень: 6) — Стихийный, Молния, Сопротивление }
++20(16-20)% к сопротивлению молнии").unwrap();
+    let lmb_rep = score_rare_item(&low_ms_boots);
+    assert!(
+        lmb_rep.score <= 56,
+        "Endgame 15% MS Boots with 0P must cap <= 56 (Rank B), got {}",
+        lmb_rep.score
+    );
+
+    let low_def_shield = parse_item("\
+Класс предмета: Гербовые щиты
+Редкость: Редкий
+Ужасная скала
+Гербовый щит ваал
+--------
+Броня: 190 (augmented)
+Энергетический щит: 65 (augmented)
+--------
+Уровень предмета: 81
+--------
+{ Префикс \"Выносливый\" (Уровень: 3) — Здоровье }
++142(140-159) к максимуму здоровья
+{ Префикс \"Малый\" (Уровень: 6) — Броня, Энергетический щит }
++17(15-20) к броне
++11(10-14) к максимуму энергетического щита
+{ Префикс \"Твёрдый\" (Уровень: 5) — Броня, Энергетический щит }
+18(15-22)% повышение брони и энергетического щита
++21(18-25) к порогу оглушения
+{ Суффикс \"грозы\" (Уровень: 3) — Стихийный, Молния, Сопротивление }
++32(31-35)% к сопротивлению молнии
+{ Суффикс \"льда\" (Уровень: 2) — Стихийный, Холод, Сопротивление }
++36(36-40)% к сопротивлению холоду
+{ Суффикс \"магмы\" (Уровень: 2) — Стихийный, Огонь, Сопротивление }
++37(36-40)% к сопротивлению огню").unwrap();
+    let lds_rep = score_rare_item(&low_def_shield);
+    assert!(
+        lds_rep.score <= 62,
+        "Low-def 0P Shield without Block/+Skills must cap <= 62 (Rank B), got {}",
+        lds_rep.score
+    );
+
+    let endgame_bow = parse_item("\
+Класс предмета: Луки
+Редкость: Редкий
+Ужасный гром
+Короткий лук из железного дерева
+--------
+Качество: +20% (augmented)
+Физический урон: 214-392 (augmented)
+Урон от молнии: 4-63 (lightning)
+Шанс крит. попадания: 5.00%
+Атак в секунду: 1.49 (augmented)
+--------
+Уровень предмета: 74
+--------
+20% увеличение физического урона (rune)
+Атаки луками выпускают дополнительную стрелу (rune)
+--------
+{ Префикс \"Жестокий\" (Уровень: 3) — Урон, Физический, Атака }
+150(135-154)% увеличение физического урона
+{ Префикс \"Громовой\" (Уровень: 5) — Урон, Стихийный, Молния, Атака }
+Добавляет от 4(1-4) до 63(63-82) урона от молнии
+{ Префикс \"Сокрушающий\" (Уровень: 2) — Урон, Физический, Атака }
+Добавляет от 25(21-31) до 45(36-53) физического урона
+{ Расколотое Суффикс \"славы\" (Уровень: 2) — Здоровье }
+Дарует 62(54-68) здоровья за каждого убитого врага
+{ Суффикс \"признания\" (Уровень: 1) — Атака, Скорость }
+19(17-19)% повышение скорости атаки
+{ Очернённое Суффикс \"Уламана\" (Уровень: 1) }
+Атаки снарядами с 11(10-18)% шансом могут выпустить два дополнительных снаряда при передвижении").unwrap();
+    let eb_rep = score_rare_item(&endgame_bow);
+    assert!(
+        eb_rep.score >= 76,
+        "501 tDPS (451 pDPS) Bow with T1 AS + Ulaman must score >= 76 (Rank A, VALUABLE), got {}",
+        eb_rep.score
+    );
+
+    // 11. Sceptre without +Minion Skills and modest Spirit 143 ("Колючий разрушитель") must not inflate
+    // into Rank S (92/100) from Mana + Strength + Mana Regen.
+    let no_skill_sceptre = parse_item("\
+Класс предмета: Скипетры
+Редкость: Редкий
+Колючий разрушитель
+Скипетр предвестия
+--------
+Дух: 143 (augmented)
+--------
+Уровень предмета: 80
+--------
+Дарует умение: Злость 18 уровня
+--------
+{ Префикс \"Маркизский\" (Уровень: 5) }
+43(39-44)% увеличение духа
+{ Префикс \"Сизый\" (Уровень: 2) — Мана }
++148(125-149) к максимуму маны
+{ Префикс \"Провоцирующий\" (Уровень: 5) — Урон }
+Союзники в вашем присутствии наносят увеличенный на 63(55-64)% урон
+{ Суффикс \"титана\" (Уровень: 1) — Характеристика }
++32(31-33) к силе
+{ Суффикс \"блаженства\" (Уровень: 3) — Мана }
+49(40-49)% повышение скорости регенерации маны
+{ Суффикс \"бедствия\" (Уровень: 3) — Критический }
+Союзники в вашем присутствии имеют 27(25-29)% увеличение шанса критического удара").unwrap();
+    let nss_rep = score_rare_item(&no_skill_sceptre);
+    assert!(
+        nss_rep.score <= 62,
+        "Sceptre without +Minion Skills and Spirit 143 must cap <= 62 (Rank B), got {}",
+        nss_rep.score
+    );
+    let str_f = nss_rep.breakdown.iter().find(|f| f.label.contains("силе")).unwrap();
+    assert_eq!(str_f.quality, RollQuality::Mid, "Strength on Sceptre must not be Top/Good");
+
+    // 12. 2H Staff without +Spell Skills ("Орлиная сердцевина") caps <= 60 (not Rank S 90),
+    // and 0-HP AR/EV +2 Minion Helmet ("Гипнотическая звезда") caps <= 62 (not Rank A 75).
+    let no_skill_staff = parse_item("\
+Класс предмета: Посохи
+Редкость: Редкий
+Орлиная сердцевина
+Пожинающий посох
+--------
+Уровень предмета: 81
+--------
+{ Префикс \"Безумный\" (Уровень: 7) — Мана }
++122(115-135) к максимуму маны
+{ Префикс \"Грозовой\" (Уровень: 3) — Молния }
+Наносит 47(45-50)% урона в виде дополнительного урона от молнии
+{ Префикс \"Морозный\" (Уровень: 4) — Холод }
+Наносит 41(40-44)% урона в виде дополнительного урона от холода
+{ Суффикс \"лёгкости\" (Уровень: 3) }
+25(20-25)% снижение требований к характеристикам
+{ Суффикс \"моторики\" (Уровень: 4) — Скорость }
+30(28-33)% повышение скорости сотворения чар
+{ Суффикс \"очага\" (Уровень: 1) — Мана }
+19(18-22)% повышение скорости регенерации маны
+15% увеличение радиуса обзора").unwrap();
+    let staff_rep = score_rare_item(&no_skill_staff);
+    assert!(
+        staff_rep.score <= 60,
+        "2H Staff without +Spell Skills must cap <= 60 (Rank B), got {}",
+        staff_rep.score
+    );
+
+    let zero_hp_minion_helm = parse_item("\
+Класс предмета: Шлемы
+Редкость: Редкий
+Гипнотическая звезда
+Шлем героя
+--------
+Броня: 450 (augmented)
+Уклонение: 400 (augmented)
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Крылатый\" (Уровень: 1) — Броня, Уклонение }
+93(90-100)% повышение брони и уклонения
+{ Префикс \"Укреплённый\" (Уровень: 1) — Броня, Уклонение }
++88(80-95) к броне
++79(75-90) к уклонению
+{ Префикс \"Сизый\" (Уровень: 3) — Мана }
++100(95-115) к максимуму маны
+{ Суффикс \"призыва\" (Уровень: 1) }
++2 к уровню всех камней умений приспешников
+{ Суффикс \"магмы\" (Уровень: 3) — Стихийный, Огонь, Сопротивление }
++32(31-35)% к сопротивлению огню
+{ Суффикс \"виртуоза\" (Уровень: 4) — Характеристика }
++27(25-27) к интеллекту").unwrap();
+    let zmh_rep = score_rare_item(&zero_hp_minion_helm);
+    assert!(
+        zmh_rep.score <= 62,
+        "0-HP AR/EV Helmet with 1 resist and 0P must cap <= 62 even with +2 Minion Skills, got {}",
+        zmh_rep.score
+    );
+}
+
+#[test]
+fn magic_craft_bases_require_elite_anchor_or_clean_synergy() {
+    let no_price = |_: &str| None;
+    let empty_icons = std::collections::HashMap::new();
+
+    // 1. Weak Magic Dueling Wand (T8 Mana + T5 35% Spell Crit) -> TRASH, no craft plan, crit is Mid (not Top)
+    let weak_wand = parse_item("\
+Класс предмета: Жезлы
+Редкость: Волшебный
+Бирюзовый Дуэльный жезл погрома
+--------
+Уровень предмета: 78
+--------
+Дарует умение: Чароплёт 17 уровня
+--------
+{ Префикс \"Бирюзовый\" (Уровень: 8) — Мана }
++51(35-54) к максимуму маны
+{ Суффикс \"погрома\" (Уровень: 5) — Чародейский, Критический }
+35(34-39)% повышение шанса критического удара для чар").unwrap();
+    let ww_rep = score_rare_item(&weak_wand);
+    assert_eq!(ww_rep.suggested_action, "trash");
+    assert!(
+        ww_rep.score <= 20,
+        "Weak T8+T5 Magic Wand must score <= 20, got {}",
+        ww_rep.score
+    );
+    let crit_f = ww_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.contains("критического"))
+        .unwrap();
+    assert_eq!(crit_f.quality, RollQuality::Mid, "T5 35% Wand spell crit must be Mid, not Top");
+    assert!(build_craft_plan(&weak_wand, Some(ww_rep.score), &ww_rep.breakdown, &no_price, &empty_icons, "ru").is_none());
+
+    // 2. Elite Magic Dueling Wand (ilvl 81, T1 +5 Lightning Spell Skills + T8 Mana) -> CRAFT with Greater Essence
+    let elite_wand = parse_item("\
+Класс предмета: Жезлы
+Редкость: Волшебный
+Бирюзовый Дуэльный жезл бурь
+--------
+Уровень предмета: 81
+--------
+{ Префикс \"Бирюзовый\" (Уровень: 8) — Мана }
++51(35-54) к максимуму маны
+{ Суффикс \"бурь\" (Уровень: 1) }
++5 к уровню всех умений чар молнии").unwrap();
+    let ew_rep = score_rare_item(&elite_wand);
+    assert_eq!(ew_rep.suggested_action, "craft");
+    assert!(ew_rep.score >= 50);
+    let ew_plan = build_craft_plan(&elite_wand, Some(ew_rep.score), &ew_rep.breakdown, &no_price, &empty_icons, "ru")
+        .expect("elite magic wand craft plan");
+    assert!(ew_plan.primary.iter().any(|s| s.currency_id == "essence"));
+    assert!(!ew_plan.primary.iter().any(|s| s.currency_id == "augment"));
+
+    // 3. Elite 1-mod Magic Boots (ilvl 80, T1 35% MS) -> CRAFT with Augment FIRST, then Greater Essence
+    let ms_boots = parse_item("\
+Класс предмета: Сапоги
+Редкость: Волшебный
+Спринтерские сапоги
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Спринтерские\" (Уровень: 1) — Скорость }
+35% повышение скорости передвижения").unwrap();
+    let mb_rep = score_rare_item(&ms_boots);
+    assert_eq!(mb_rep.suggested_action, "craft");
+    assert!(mb_rep.score >= 50);
+    let mb_plan = build_craft_plan(&ms_boots, Some(mb_rep.score), &mb_rep.breakdown, &no_price, &empty_icons, "ru")
+        .expect("magic 35ms boots craft plan");
+    assert_eq!(mb_plan.primary[0].currency_id, "augment");
+    assert_eq!(mb_plan.primary[1].currency_id, "essence");
+
+    // 4. Ordinary 2-mod Magic Ring (T1 Life + dead T8 Accuracy) -> TRASH (no false craft spam)
+    let dead_ring = parse_item("\
+Класс предмета: Кольца
+Редкость: Волшебный
+Оживляющее кольцо точности
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Оживляющее\" (Уровень: 1) — Здоровье }
++115(100-119) к максимуму здоровья
+{ Суффикс \"точности\" (Уровень: 8) — Атака }
++25(20-30) к меткости").unwrap();
+    let dr_rep = score_rare_item(&dead_ring);
+    assert_eq!(dr_rep.suggested_action, "trash");
+
+    // 5. Clean 2-mod Synergy Magic Ring (T1 Life + T2 Fire Res) -> CRAFT
+    let clean_ring = parse_item("\
+Класс предмета: Кольца
+Редкость: Волшебный
+Оживляющее кольцо магмы
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Оживляющее\" (Уровень: 1) — Здоровье }
++115(100-119) к максимуму здоровья
+{ Суффикс \"магмы\" (Уровень: 2) — Стихийный, Огонь, Сопротивление }
++38(36-40)% к сопротивлению огню").unwrap();
+    let cr_rep = score_rare_item(&clean_ring);
+    assert_eq!(cr_rep.suggested_action, "craft");
+    assert!(cr_rep.score >= 50);
+
+    // 6. Dual T1 Top Magic ilvl 82 Ring (T1 18% IIR +15 + T1 +33 Dex +15) -> CRAFT
+    let dual_t1_ring = parse_item("\
+Класс предмета: Кольца
+Редкость: Волшебный
+Диковинное Кольцо с топазом фантома
+--------
+Уровень предмета: 82
+--------
+{ Собственное свойство — Стихийный, Молния, Сопротивление }
++23(20-30)% к сопротивлению молнии
+--------
+{ Префикс \"Диковинное\" (Уровень: 1) — Выпадение }
+18(16-19)% повышение редкости найденных предметов
+{ Суффикс \"фантома\" (Уровень: 1) — Характеристика }
++33(31-33) к ловкости").unwrap();
+    let dt1_rep = score_rare_item(&dual_t1_ring);
+    assert_eq!(dt1_rep.suggested_action, "craft");
+    assert!(dt1_rep.score >= 50);
+}
+
+#[test]
+fn ring_and_amulet_log_audit_calibrations() {
+    // 1. Духовный кастет: 0-Life/0-Mana dual-IIR Prismatic Ring (~17 ex on Trade) -> Rank A (<= 82),
+    //    and 8% prefix IIR scores Mid (+5) instead of Weak (0) so slamming 2nd IIR isn't called "Miss".
+    let dual_iir_ring = parse_item("\
+Класс предмета: Кольца
+Редкость: Редкий
+Духовный кастет
+Радужное кольцо
+--------
+Уровень предмета: 80
+--------
+{ Собственное свойство — Стихийный, Сопротивление }
++7(7-10)% к сопротивлению всем стихиям
+--------
+{ Префикс \"Искрящийся\" (Уровень: 2) — Урон, Стихийный, Молния }
+34(31-35)% увеличение урона от молнии
+{ Префикс \"Морозный\" (Уровень: 4) — Урон, Стихийный, Холод, Атака }
+Добавляет от 13(10-14) до 21(18-24) урона от холода к атакам
+{ Префикс \"Драконий\" (Уровень: 3) — Выпадение }
+8(7-10)% повышение редкости найденных предметов
+{ Суффикс \"раскопок\" (Уровень: 1) — Выпадение }
+18(15-18)% повышение редкости найденных предметов
+{ Суффикс \"радуги\" (Уровень: 2) — Стихийный, Сопротивление }
++13(12-14)% к сопротивлению всем стихиям
+{ Суффикс \"грозы\" (Уровень: 4) — Стихийный, Молния, Сопротивление }
++30(26-30)% к сопротивлению молнии").unwrap();
+    let dir_rep = score_rare_item(&dual_iir_ring);
+    assert!(
+        (68..=82).contains(&dir_rep.score),
+        "0-Life/0-Mana ~17ex Prismatic Ring should score Rank A (68..=82), got {}",
+        dir_rep.score
+    );
+    let iir8 = dir_rep
+        .breakdown
+        .iter()
+        .find(|f| f.label.starts_with("8% повышение редкости"))
+        .unwrap();
+    assert!(iir8.points >= 5, "8% IIR prefix must score >= 5 Mid, got {}", iir8.points);
+
+    // 2. Громадные объятия: 0P/0S Amulet with 0 +Skills, 0 Spirit, 0 Life, 0% Res (1 ex on Trade) -> Rank B <= 58
+    let no_core_amulet = parse_item("\
+Класс предмета: Амулеты
+Редкость: Редкий
+Громадные объятия
+Золотой амулет
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Тщательный\" (Уровень: 4) — Атака }
++152(124-179) к меткости
+{ Префикс \"Спектральный\" (Уровень: 3) — Уклонение }
+34(33-38)% увеличение уклонения
+{ Префикс \"Сияющий\" (Уровень: 1) — Энергетический щит }
+46(45-50)% увеличение максимума энергетического щита
+{ Суффикс \"быстроты\" (Уровень: 1) — Чародейский, Скорость }
+23(21-24)% повышение скорости сотворения чар
+{ Суффикс \"галактики\" (Уровень: 4) — Характеристика }
++18(17-18) ко всем характеристикам
+{ Суффикс \"блаженства\" (Уровень: 2) — Мана }
+54(50-59)% повышение скорости регенерации маны").unwrap();
+    let nca_rep = score_rare_item(&no_core_amulet);
+    assert!(
+        nca_rep.score <= 58,
+        "0P/0S Amulet with 0 Skills/Spirit/Life/Res (1 ex on Trade) must cap <= 58, got {}",
+        nca_rep.score
+    );
+
+    // 3. Колючее око: finished 0P/0S 0-Life mixed Cast+Attack low-res Ring -> TRASH (<= 46)
+    let mixed_ring = parse_item("\
+Класс предмета: Кольца
+Редкость: Редкий
+Колючее око
+Кольцо с аметистом
+--------
+Уровень предмета: 80
+--------
+{ Собственное свойство — Хаос, Сопротивление }
++10(7-13)% к сопротивлению хаосу
+--------
+{ Префикс \"Пылающий\" (Уровень: 3) — Урон, Стихийный, Огонь, Атака }
+Добавляет от 16(15-21) до 29(26-36) урона от огня к атакам
+{ Префикс \"Острый\" (Уровень: 6) — Урон, Физический, Атака }
+Добавляет от 5(5-7) до 9(8-11) физического урона к атакам
+{ Префикс \"Призрачный\" (Уровень: 5) — Уклонение }
++100(86-114) к уклонению
+{ Суффикс \"быстроты\" (Уровень: 3) — Чародейский, Скорость }
+16(15-17)% повышение скорости сотворения чар
+{ Суффикс \"радуги\" (Уровень: 3) — Стихийный, Сопротивление }
++11(9-11)% к сопротивлению всем стихиям
+{ Суффикс \"жадности\" (Уровень: 2) — Мана }
+Дарует 19(17-22) маны за каждого убитого врага").unwrap();
+    let mr_rep = score_rare_item(&mixed_ring);
+    assert!(
+        mr_rep.score <= 46 && mr_rep.suggested_action == "trash",
+        "Finished 0-Life mixed Cast+Attack low-res ring must be TRASH (<= 46), got {} ({})",
+        mr_rep.score,
+        mr_rep.suggested_action
+    );
+
+    // 4. Химерический захват: conflicting % Fire + % Cold on Pearl Ring must not double-count to 82 before Exalt,
+    //    and hitting 10% Cast Speed on the last Suffix must INCREASE score instead of crashing to 46 TRASH.
+    let pearl_before = parse_item("\
+Класс предмета: Кольца
+Редкость: Редкий
+Химерический захват
+Жемчужное кольцо
+--------
+Уровень предмета: 79
+--------
+{ Собственное свойство — Чародейский, Скорость }
+8(7-10)% повышение скорости сотворения чар
+--------
+{ Префикс \"Пылающий\" (Уровень: 1) — Урон, Стихийный, Огонь }
+40(36-40)% увеличение урона от огня
+{ Префикс \"Ледяной\" (Уровень: 3) — Урон, Стихийный, Холод }
+25(25-30)% увеличение урона от холода
+{ Префикс \"Морозный\" (Уровень: 4) — Урон, Стихийный, Холод, Атака }
+Добавляет от 12(10-14) до 19(18-24) урона от холода к атакам
+{ Суффикс \"голиафа\" (Уровень: 2) — Характеристика }
++30(28-30) к силе
+{ Суффикс \"печи\" (Уровень: 4) — Стихийный, Огонь, Сопротивление }
++29(26-30)% к сопротивлению огню").unwrap();
+    let pearl_after = parse_item("\
+Класс предмета: Кольца
+Редкость: Редкий
+Химерический захват
+Жемчужное кольцо
+--------
+Уровень предмета: 79
+--------
+{ Собственное свойство — Чародейский, Скорость }
+8(7-10)% повышение скорости сотворения чар
+--------
+{ Префикс \"Пылающий\" (Уровень: 1) — Урон, Стихийный, Огонь }
+40(36-40)% увеличение урона от огня
+{ Префикс \"Ледяной\" (Уровень: 3) — Урон, Стихийный, Холод }
+25(25-30)% увеличение урона от холода
+{ Префикс \"Морозный\" (Уровень: 4) — Урон, Стихийный, Холод, Атака }
+Добавляет от 12(10-14) до 19(18-24) урона от холода к атакам
+{ Суффикс \"голиафа\" (Уровень: 2) — Характеристика }
++30(28-30) к силе
+{ Суффикс \"печи\" (Уровень: 4) — Стихийный, Огонь, Сопротивление }
++29(26-30)% к сопротивлению огню
+{ Суффикс \"быстроты\" (Уровень: 5) — Чародейский, Скорость }
+10(9-12)% повышение скорости сотворения чар").unwrap();
+    let pb_rep = score_rare_item(&pearl_before);
+    let pa_rep = score_rare_item(&pearl_after);
+    assert!(
+        pb_rep.score <= 68,
+        "Dual conflicting ele% Pearl Ring before Exalt must not inflate to 82, got {}",
+        pb_rep.score
+    );
+    assert!(
+        pa_rep.score > pb_rep.score && pa_rep.score >= 58,
+        "Hitting Cast Speed on Pearl Ring must raise score instead of crashing to 46: before={}, after={}",
+        pb_rep.score,
+        pa_rep.score
+    );
+
+    // 5. Душевный сосуд: Sapphire Jewel with 11% Ele + 9% Spell + 12% ES Ailment Threshold + dead 0-pt Shadow HP
+    //    must NOT trigger archetype clash (Trade ~10-17.5 ex); must score >= 48 (Rank B, not 21 TRASH).
+    let sapphire_jewel = parse_item("\
+Класс предмета: Самоцветы
+Редкость: Редкий
+Душевный сосуд
+Сапфир
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Стихийный\" (Уровень: 1) — Урон, Стихийный }
+11(8-12)% увеличение урона от стихий
+{ Префикс \"Чародейский\" (Уровень: 1) — Урон, Чародейский }
+9(8-12)% увеличение урона от чар
+{ Суффикс \"стойкости\" (Уровень: 1) — Энергетический щит }
+Добавляет 12(8-12)% от максимума энергетического щита к вашему порогу состояний
+{ Суффикс \"теней\" (Уровень: 1) — Здоровье }
+11(10-15)% увеличение максимума здоровья теней").unwrap();
+    let sj_rep = score_rare_item(&sapphire_jewel);
+    assert!(
+        sj_rep.score >= 48 && sj_rep.suggested_action != "trash",
+        "Synergistic Ele+Spell+ES Sapphire with 0-pt dead 4th mod must not trigger clash, got {} ({})",
+        sj_rep.score,
+        sj_rep.suggested_action
+    );
+
+    // 6. Нежелающая шкура: low-ES (211 ES) 0P Body Armour with 49% res and T6 +39 Spirit (1 ex on 10k lots)
+    //    must cap at Rank B <= 60 (not 68 Rank A VALUABLE).
+    let low_es_body = parse_item("\
+Класс предмета: Нательные доспехи
+Редкость: Редкий
+Нежелающая шкура
+Оперённое одеяние
+--------
+Энергетический щит: 211 (augmented)
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Живучий\" (Уровень: 2) — Здоровье }
++217(200-224) к максимуму здоровья
+{ Префикс \"Графский\" (Уровень: 6) }
++39(35-40) к духу
+{ Префикс \"Сияющий\" (Уровень: 4) — Энергетический щит }
+25(20-28)% увеличение энергетического щита
++16(14-18) к максимуму энергетического щита
+{ Суффикс \"льда\" (Уровень: 3) — Стихийный, Холод, Сопротивление }
++33(31-35)% к сопротивлению холоду
+{ Суффикс \"виртуоза\" (Уровень: 2) — Характеристика }
++28(28-30) к интеллекту
+{ Суффикс \"огня\" (Уровень: 6) — Стихийный, Огонь, Сопротивление }
++16(16-20)% к сопротивлению огню").unwrap();
+    let leb_rep = score_rare_item(&low_es_body);
+    assert!(
+        leb_rep.score <= 60,
+        "211 ES 0P robe with 49% res and +39 Spirit (1 ex on Trade) must cap <= 60, got {}",
+        leb_rep.score
+    );
+}
+
+#[test]
+fn deep_review_regressions_craft_sessions_magic_ctrlc_locale_and_staff() {
+    use std::collections::{HashMap, VecDeque};
+
+    // 1. Two distinct Rare items with identical base_type + ilvl must NEVER merge into one craft session
+    let ring_a = parse_item("\
+Item Class: Rings
+Rarity: Rare
+Alpha Band
+Amethyst Ring
+--------
+Item Level: 82
+--------
++80 to maximum Life").unwrap();
+    let ring_b = parse_item("\
+Item Class: Rings
+Rarity: Rare
+Beta Band
+Amethyst Ring
+--------
+Item Level: 82
+--------
++80 to maximum Life").unwrap();
+    let fake_diff = CraftDiff {
+        prev_score: 50,
+        cur_score: 60,
+        score_delta: 10,
+        prev_grade: "B".into(),
+        cur_grade: "B".into(),
+        outcome: "win".into(),
+        summary_en: "Score 50 -> 60 (+10) · Nice roll!".into(),
+        summary_ru: "Оценка 50 -> 60 (+10) · Удачный прок!".into(),
+        added_mods: vec!["+35% to Fire Resistance".into()],
+        removed_mods: vec![],
+        changed_mods: vec![],
+        became_corrupted: false,
+        sockets_delta: 0,
+        orb_id: "exalt".into(),
+        orb_name_en: "Exalted Orb".into(),
+        orb_name_ru: "Сфера возвышения".into(),
+    };
+    let mut sessions: VecDeque<CraftSessionLog> = VecDeque::new();
+    let icons: HashMap<String, String> = HashMap::new();
+    record_craft_session_step(&mut sessions, &ring_a, &fake_diff, &[], &icons, 1000);
+    record_craft_session_step(&mut sessions, &ring_b, &fake_diff, &[], &icons, 1005);
+    assert_eq!(sessions.len(), 2, "Distinct Rares with same base/ilvl must stay in separate sessions");
+
+    // 2. Exceeding 12 steps must produce strictly monotonic step_num (no duplicate 13, 13, 13)
+    for i in 0..14_i64 {
+        record_craft_session_step(&mut sessions, &ring_a, &fake_diff, &[], &icons, 1010 + i);
+    }
+    let steps_a = lookup_craft_session_steps(&mut sessions, &ring_a, 1030);
+    assert_eq!(steps_a.len(), 12);
+    for w in steps_a.windows(2) {
+        assert_eq!(w[1].step_num, w[0].step_num + 1, "step_num must stay strictly monotonic");
+    }
+    assert_eq!(steps_a.last().unwrap().step_num, 15);
+
+    // 3. Plain Ctrl+C Magic 35% MS Boots (no Ctrl+Alt+C affix_kind) still qualify as elite Magic craft base
+    let plain_ctrlc_boots = parse_item("\
+Item Class: Boots
+Rarity: Magic
+Sprinter's Greaves
+--------
+Item Level: 80
+--------
+35% increased Movement Speed").unwrap();
+    let pcb_rep = score_rare_item(&plain_ctrlc_boots);
+    assert_eq!(pcb_rep.suggested_action, "craft");
+    assert!(pcb_rep.score >= 50);
+
+    // 4. ru_market_items_map folds ё -> е reliably
+    assert!(crate::parser::ru_to_en_dynamic_market_name("Артефакт чёрной косы").is_some());
+    assert!(crate::parser::ru_to_en_dynamic_market_name("Артефакт черной косы").is_some());
+
+    // 5. 2H Staff with +3 Phys Spells + Mana + weak T7 Spell Dmg (1 ex on Trade) must not hit Rank A (76)
+    let staff_plus3 = parse_item("\
+Класс предмета: Посохи
+Редкость: Редкий
+Нежелающий набалдашник
+Посох друида
+--------
+Уровень предмета: 80
+--------
+{ Префикс \"Магический\" (Уровень: 3) }
++3 к уровню всех камней умений физических чар
+{ Префикс \"Сизый\" (Уровень: 1) — Мана }
++326(300-330) к максимуму маны
+{ Префикс \"Тёмный\" (Уровень: 7) — Чародейский }
+На 11(10-15)% больше урона от чар
+{ Суффикс \"моторики\" (Уровень: 4) — Скорость }
+29(26-31)% повышение скорости сотворения чар
+{ Суффикс \"виртуоза\" (Уровень: 4) — Характеристика }
++21(20-24) к интеллекту
+{ Суффикс \"лёгкости\" (Уровень: 2) }
+30(25-32)% снижение требований к характеристикам").unwrap();
+    let sp3_rep = score_rare_item(&staff_plus3);
+    assert!(
+        sp3_rep.score <= 64,
+        "2H Staff with +3 Spells + Mana + T7 Spell Dmg (1 ex on Trade) should be <= 64, got {}",
+        sp3_rep.score
     );
 }

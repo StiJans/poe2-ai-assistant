@@ -60,6 +60,7 @@ pub struct AppState {
     pub platform: Arc<Box<dyn PlatformAdapter>>,
     pub sent_anomalies: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub recent_crafts: Arc<std::sync::Mutex<std::collections::VecDeque<parser::scorer::CraftSnapshot>>>,
+    pub craft_sessions: Arc<std::sync::Mutex<std::collections::VecDeque<parser::scorer::CraftSessionLog>>>,
     pub last_overlay_event: Arc<std::sync::Mutex<Option<OverlayEvent>>>,
     pub overlay_pinned: Arc<std::sync::atomic::AtomicBool>,
     pub overlay_dismiss_gen: Arc<std::sync::atomic::AtomicU64>,
@@ -119,6 +120,8 @@ pub struct CheckResult {
     pub craft_plan: Option<parser::scorer::CraftPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub craft_diff: Option<parser::scorer::CraftDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub craft_steps: Vec<parser::scorer::CraftLogStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub possible_uniques: Vec<PossibleUniqueCandidate>,
     #[serde(default)]
@@ -268,6 +271,7 @@ async fn run_item_evaluation(
     );
 
     // Automatic Craft Diff ("Before -> After") when re-checking the same item after Exalt/Chaos/Regal/Vaal.
+    let now_ts = chrono::Utc::now().timestamp();
     let craft_diff = {
         let mut hist = state.recent_crafts.lock().unwrap_or_else(|e| e.into_inner());
         parser::scorer::compute_craft_diff(
@@ -276,8 +280,23 @@ async fn run_item_evaluation(
             verdict.local_score,
             verdict.score_grade.as_deref(),
             &verdict.score_breakdown,
-            chrono::Utc::now().timestamp(),
+            now_ts,
         )
+    };
+    let craft_steps = {
+        let mut sessions = state.craft_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref diff) = craft_diff {
+            parser::scorer::record_craft_session_step(
+                &mut sessions,
+                &item,
+                diff,
+                &verdict.score_breakdown,
+                &icons,
+                now_ts,
+            )
+        } else {
+            parser::scorer::lookup_craft_session_steps(&mut sessions, &item, now_ts)
+        }
     };
 
     // Unidentified Unique base lookup: list possible uniques on this base with cached poe2scout prices (0 network requests).
@@ -323,6 +342,7 @@ async fn run_item_evaluation(
     if settings.enable_eval_log {
         let log_entry = serde_json::json!({
             "kind": "eval",
+            "app_version": env!("CARGO_PKG_VERSION"),
             "ts": chrono::Utc::now().to_rfc3339(),
             "league": settings.league,
             "latency_ms": latency_ms,
@@ -330,6 +350,8 @@ async fn run_item_evaluation(
             "item": &item,
             "market_price": &market_price,
             "verdict": &verdict,
+            "craft_plan": &craft_plan,
+            "craft_diff": &craft_diff,
         });
         state.storage.append_eval_log(&log_entry);
     }
@@ -412,6 +434,7 @@ async fn run_item_evaluation(
         build_fit,
         craft_plan,
         craft_diff,
+        craft_steps,
         possible_uniques,
         // Currency/Omens trade mostly via Currency Exchange / in-person listings (`available`), not Instant Buyout stash tabs.
         trade_status: if is_currency {
@@ -632,6 +655,9 @@ fn trigger_hotkey_check(app: AppHandle) {
             Ok(result) => {
                 if ITEM_CHECK_GEN.load(Ordering::SeqCst) != my_gen {
                     return;
+                }
+                if !result.craft_steps.is_empty() {
+                    let _ = app.emit_to("settings", "craft-log:updated", ());
                 }
                 emit_overlay_event(
                     &app,
@@ -873,6 +899,9 @@ async fn evaluate_raw_item(
 ) -> Result<CheckResult, String> {
     let settings = state.storage.load_settings();
     let result = run_item_evaluation(&state, &raw_text).await?;
+    if !result.craft_steps.is_empty() {
+        let _ = app.emit_to("settings", "craft-log:updated", ());
+    }
 
     if show_overlay {
         position_and_show_overlay(&app, state.platform.as_ref().as_ref());
@@ -985,20 +1014,26 @@ async fn search_trade_similar(
         let log_entry = match &res {
             Ok(est) => serde_json::json!({
                 "kind": "trade",
+                "app_version": env!("CARGO_PKG_VERSION"),
                 "ts": chrono::Utc::now().to_rfc3339(),
                 "item_name": item.name,
                 "item_class": item.item_class,
                 "rarity": item.rarity,
                 "selected_mods": selected_mods,
+                "base_filters": est.base_filters,
+                "status_option": est.status_option,
+                "this_base_only": est.this_base_only,
                 "total_matches": est.total_matches,
                 "sample_count": est.sample_count,
                 "min_exalted": est.min_exalted,
                 "median_exalted": est.median_exalted,
+                "max_exalted": est.max_exalted,
                 "matched_mods": est.matched_mods,
                 "trade_url": est.trade_url,
             }),
             Err(err) => serde_json::json!({
                 "kind": "trade_error",
+                "app_version": env!("CARGO_PKG_VERSION"),
                 "ts": chrono::Utc::now().to_rfc3339(),
                 "item_name": item.name,
                 "item_class": item.item_class,
@@ -1177,6 +1212,24 @@ async fn ask_ai_for_item(
         )
         .await?;
 
+    if settings.enable_eval_log {
+        let log_entry = serde_json::json!({
+            "kind": "ai",
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "item_name": item.name,
+            "item_class": item.item_class,
+            "rarity": item.rarity,
+            "latency_ms": res.latency_ms,
+            "model_used": res.verdict.model_used,
+            "action": res.verdict.action,
+            "local_score": res.verdict.local_score,
+            "summary": res.verdict.summary,
+            "had_trade": trade_estimate.is_some(),
+        });
+        state.storage.append_eval_log(&log_entry);
+    }
+
     if settings.send_anomaly_reports {
         if let Some(score) = res.verdict.local_score {
             let local_trash_ai_good = score < 38
@@ -1303,6 +1356,58 @@ fn get_app_version(app: AppHandle) -> String {
 }
 
 #[tauri::command]
+fn clear_cache(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.storage.clear_caches()?;
+    state.trade.clear_cache();
+    state
+        .recent_crafts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .craft_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .sent_anomalies
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    *state
+        .last_overlay_event
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = app.emit_to("overlay", "cache:cleared", ());
+    let _ = app.emit_to("settings", "craft-log:updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn get_craft_log(state: State<'_, AppState>) -> Vec<parser::scorer::CraftSessionLog> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let mut sessions = state.craft_sessions.lock().unwrap_or_else(|e| e.into_inner());
+    sessions.retain(|s| now_ts.saturating_sub(s.updated_at) < 3600);
+    sessions.iter().cloned().collect()
+}
+
+#[tauri::command]
+fn clear_craft_log(app: AppHandle, state: State<'_, AppState>) {
+    state
+        .craft_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .recent_crafts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let _ = app.emit_to("settings", "craft-log:updated", ());
+    let _ = app.emit_to("overlay", "craft-log:updated", ());
+}
+
+#[tauri::command]
 async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
     let updater = app
@@ -1381,6 +1486,13 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // Dispatch off the synchronous Windows WM_COPYDATA callback to avoid COM/WebView2 deadlock.
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = open_settings_window(&handle);
+            });
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -1474,6 +1586,7 @@ pub fn run() {
                 platform,
                 sent_anomalies: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 recent_crafts: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                craft_sessions: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
                 last_overlay_event: Arc::new(std::sync::Mutex::new(None)),
                 overlay_pinned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 overlay_dismiss_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1513,6 +1626,9 @@ pub fn run() {
             set_overlay_pinned,
             open_settings,
             get_app_version,
+            clear_cache,
+            get_craft_log,
+            clear_craft_log,
             check_for_update,
             install_update,
         ])

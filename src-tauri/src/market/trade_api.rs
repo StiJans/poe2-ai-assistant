@@ -175,6 +175,12 @@ impl TradeApiClient {
         }
     }
 
+    /// Clears the in-memory Trade search result cache without resetting GGG rate-limit windows.
+    pub fn clear_cache(&self) {
+        let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cache.clear();
+    }
+
     fn cache_put(&self, key: String, est: TradeEstimate) {
         let mut guard = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -397,8 +403,8 @@ impl TradeApiClient {
         locale: GameLocale,
     ) -> Result<HashMap<String, Vec<String>>, String> {
         let cache_key = match locale {
-            GameLocale::En => "trade2_stats_v4_en",
-            GameLocale::Ru => "trade2_stats_v4_ru",
+            GameLocale::En => "trade2_stats_v5_en",
+            GameLocale::Ru => "trade2_stats_v5_ru",
         };
 
         if let Some(raw) = storage.get_kv(cache_key) {
@@ -709,7 +715,20 @@ impl TradeApiClient {
         }
 
         if pseudo_ele_res_total > 0.0 {
-            let min_res = (pseudo_ele_res_total * tol_mult).floor().max(1.0);
+            // Include the base Implicit elemental resistance (e.g. +23% Topaz Ring, +10% All Res Prismatic = +30%)
+            // just like `pseudo_total_life` includes Bloodstone/Amber implicit life, unless already selected.
+            let implicit_ele_res: f64 = item
+                .mods
+                .iter()
+                .filter(|m| {
+                    m.kind == crate::parser::ModKind::Implicit
+                        && !pseudo_ele_res_mods.iter().any(|s| s == &m.text)
+                })
+                .filter_map(|m| elemental_resist_equivalent(&m.text))
+                .sum();
+            let min_res = ((pseudo_ele_res_total + implicit_ele_res) * tol_mult)
+                .floor()
+                .max(1.0);
             and_filters.push(json!({
                 "id": "pseudo.pseudo_total_elemental_resistance",
                 "value": { "min": min_res }
@@ -1556,18 +1575,31 @@ fn strip_leading_plus(s: &str) -> String {
 /// Normalizes a mod string into the PoE Trade template form:
 /// `+82 to maximum Life` -> `+# to maximum life`
 /// `Adds 24 to 45 Physical Damage` -> `adds # to # physical damage`
+/// Collapses newlines/whitespace to single spaces and folds Russian `ё` -> `е`
+/// so multiline stats (e.g. EN From Nothing) and inconsistent `ё`/`е` match reliably.
 pub fn normalize_mod_template(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.trim().chars().collect();
     let mut i = 0;
+    let mut prev_space = false;
     while i < chars.len() {
         if chars[i].is_ascii_digit() {
             out.push('#');
+            prev_space = false;
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
                 i += 1;
             }
+        } else if chars[i].is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            i += 1;
         } else {
-            out.extend(chars[i].to_lowercase());
+            for lc in chars[i].to_lowercase() {
+                out.push(if lc == 'ё' { 'е' } else { lc });
+            }
+            prev_space = false;
             i += 1;
         }
     }
@@ -1972,13 +2004,38 @@ mod tests {
         assert_eq!(details.enchant_mods.unwrap().len(), 2);
 
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let grenadier_norm = normalize_mod_template("Активирует Гренадёр");
+        assert_eq!(grenadier_norm, "активирует гренадер");
         map.insert(
-            "активирует гренадёр".to_string(),
+            grenadier_norm.clone(),
             vec!["explicit.stat_2954116742|12345".to_string()],
         );
         map.insert(
-            "enc:активирует гренадёр".to_string(),
+            format!("enc:{grenadier_norm}"),
             vec!["enchant.stat_2954116742|12345".to_string()],
+        );
+        // Multiline EN From Nothing & RU ё/е folding
+        let from_nothing_key = normalize_mod_template(
+            "Passives in Radius of Vaal Pact can be Allocated\nwithout being connected to your tree",
+        );
+        map.insert(
+            from_nothing_key,
+            vec!["explicit.stat_2422708892|11230".to_string()],
+        );
+        assert_eq!(
+            lookup_stat_ids_with_kind(
+                &map,
+                "Passives in Radius of Vaal Pact can be Allocated without being connected to your tree",
+                false,
+                false
+            )
+            .and_then(|v| v.first())
+            .map(String::as_str),
+            Some("explicit.stat_2422708892|11230")
+        );
+        assert_eq!(
+            normalize_mod_template("Осквернённые волшебные самоцветы"),
+            normalize_mod_template("Оскверненные волшебные самоцветы")
         );
         assert_eq!(
             lookup_stat_ids_with_kind(&map, "Активирует Гренадёр", false, true)

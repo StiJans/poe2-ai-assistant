@@ -244,9 +244,46 @@ export interface CraftDiff {
   changed_mods: CraftValueDelta[];
   became_corrupted: boolean;
   sockets_delta: number;
+  orb_id?: string;
+  orb_name_en?: string;
+  orb_name_ru?: string;
   outcome: "win" | "neutral" | "miss";
   summary_en: string;
   summary_ru: string;
+}
+
+export interface CraftLogStep {
+  step_num: number;
+  prev_score: number;
+  cur_score: number;
+  score_delta: number;
+  grade: string;
+  open_prefixes: number | null;
+  open_suffixes: number | null;
+  orb_id?: string;
+  orb_name_en?: string;
+  orb_name_ru?: string;
+  orb_icon_url?: string | null;
+  outcome: "win" | "neutral" | "miss";
+  summary_en: string;
+  summary_ru: string;
+  added_mods: string[];
+  added_factors?: ScoreFactor[];
+  removed_mods: string[];
+  ts: number;
+}
+
+export interface CraftSessionLog {
+  id: string;
+  item_name: string;
+  base_type: string;
+  item_class: string;
+  item_level: number | null;
+  current_score: number;
+  current_grade: string;
+  started_at: number;
+  updated_at: number;
+  steps: CraftLogStep[];
 }
 
 export interface ItemVerdict {
@@ -301,6 +338,7 @@ export interface CheckResult {
   build_fit: BuildFitReport | null;
   craft_plan?: CraftPlan | null;
   craft_diff?: CraftDiff | null;
+  craft_steps?: CraftLogStep[];
   possible_uniques?: PossibleUniqueCandidate[];
   trade_status?: string;
   poe2db_url: string;
