@@ -266,9 +266,12 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     let scale = ((ilvl as f64) / 75.0).clamp(0.35, 1.0);
     let is_leveling = ilvl < 65;
 
-    // 1. Item Level base value (endgame bonus only; leveling items get fair neutral baseline)
+    let explicitly_full_slots =
+        item.open_prefixes == Some(0) && item.open_suffixes == Some(0);
+
+    // 1. Item Level base value (endgame craft potential bonus; capped at +6 on finished 0P/0S items)
     if let Some(lv) = item.item_level {
-        let (pts, q) = if lv >= 81 {
+        let (pts, q) = if lv >= 81 && !explicitly_full_slots {
             (10, RollQuality::Good)
         } else if lv >= 75 {
             (6, RollQuality::Mid)
@@ -294,8 +297,11 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
             (460.0, 290.0, 185.0)
         };
         let is_top_bow_phys = is_bow && ws.physical_dps >= 400.0 * scale;
+        let is_high_2h_dps = slot.is_two_hand_attack && !is_bow && ws.total_dps >= 470.0 * scale;
         let (pts, q) = if ws.total_dps >= base_top * scale || is_top_bow_phys {
             (52, RollQuality::Top)
+        } else if is_high_2h_dps {
+            (44, RollQuality::Good)
         } else if ws.total_dps >= base_good * scale {
             (36, RollQuality::Good)
         } else if ws.total_dps >= base_mid * scale {
@@ -349,6 +355,7 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
 
     // 3b. Total Armour / Evasion / Energy Shield on armour pieces (supports single & hybrid bases)
     let mut base_es_scored = false;
+    let mut armour_def_strong = false;
     if slot.is_armour_slot {
         let ar = item.defences.armour.unwrap_or(0);
         let ev = item.defences.evasion.unwrap_or(0);
@@ -427,6 +434,9 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
 
         if let Some((lbl, pts, q, is_es)) = def_result {
             base_es_scored = is_es;
+            if pts >= 15 {
+                armour_def_strong = true;
+            }
             raw_score += pts as i32;
             highlights.push(lbl.clone());
             breakdown.push(ScoreFactor::plain(lbl, pts, q, None));
@@ -476,10 +486,14 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
         }
         // Track zero-value dead affixes (Thorns, Light Radius, reduced Attr Req, Poison/Bleed Duration)
         // excluding local weapon/armour mods that contribute to total DPS or total defences.
+        let is_high_weapon_accuracy = slot.is_attack_weapon
+            && (low.contains("accuracy") || low.contains("к меткости"))
+            && m.values.first().copied().unwrap_or(0.0) >= 300.0;
         if m.kind != ModKind::Implicit
             && eval.points == 0
             && eval.quality == RollQuality::Weak
             && !m.is_hybrid
+            && !is_high_weapon_accuracy
             && !(slot.is_weapon
                 && (low.contains("physical damage")
                     || low.contains("adds ")
@@ -760,7 +774,10 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
 
     let good_or_top = breakdown
         .iter()
-        .filter(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good))
+        .filter(|f| {
+            !f.label.starts_with("Base ilvl")
+                && matches!(f.quality, RollQuality::Top | RollQuality::Good)
+        })
         .count();
     if good_or_top >= 4 && top_roll_count >= 1 && !jewellery_archetype_clash {
         raw_score += 10;
@@ -903,6 +920,32 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     {
         final_score = final_score.min(60);
     }
+    // Finished (0P/0S) endgame Focuses without +Spell Skills and with low ES (<240) rarely sell above 1 ex.
+    if !is_leveling
+        && slot.poe2db_slot == Some("focus")
+        && explicitly_full_slots
+        && plus_skills < 1.0
+        && es < 240
+    {
+        let focus_offense_carry = item
+            .mods
+            .iter()
+            .filter(|m| {
+                let l = m.text.to_lowercase();
+                l.contains("spell damage")
+                    || l.contains("урона от чар")
+                    || l.contains("cast speed")
+                    || l.contains("скорости сотворения")
+                    || ((l.contains("critical") || l.contains("критическ"))
+                        && (l.contains("spell") || l.contains("чар")))
+            })
+            .count();
+        if es < 200 && focus_offense_carry < 2 {
+            final_score = final_score.min(46);
+        } else {
+            final_score = final_score.min(56);
+        }
+    }
     // Attack weapons whose base DPS fell into the Penalty bucket and have 0 open Prefixes cannot be salvaged -> TRASH.
     if !is_leveling && weapon_dps_bricked && item.open_prefixes == Some(0) {
         final_score = final_score.min(44);
@@ -932,11 +975,17 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     }
     // Non-chase endgame armour (Life + dual resists without 3rd resist / Spirit / +Skills / massive defence)
     // caps at Rank A (78/100) instead of inflating to Rank S (90+) when 1 ex copies flood Trade.
-    let has_spirit_roll = item.spirit.unwrap_or(0) >= 25
-        || item.mods.iter().any(|m| {
+    let max_spirit_roll: f64 = item
+        .mods
+        .iter()
+        .filter(|m| {
             let l = m.text.to_lowercase();
-            l.contains("to spirit") || l.contains("к духу")
-        });
+            (l.contains("to spirit") || l.contains("к духу")) && !l.contains('%')
+        })
+        .filter_map(|m| m.values.first().copied())
+        .fold(item.spirit.unwrap_or(0) as f64, f64::max);
+    // Require >= 25 Spirit so a Solar Amulet's +10..15 implicit never counts as a rolled Spirit prefix.
+    let has_spirit_roll = max_spirit_roll >= 25.0;
     if !is_leveling
         && slot.is_armour_slot
         && !slot.is_boots
@@ -954,15 +1003,6 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // and <75% total resists should not reach golden Rank S (85+); cap at Rank A (80).
     // If defences are very low (<750 AR/EV, <350 ES), 0 open Prefixes, <65% resists, and Spirit <45
     // (e.g. 211 ES robe with T6 +39 Spirit), cap at Rank B (60) since Trade floods at 1 ex.
-    let max_spirit_roll: f64 = item
-        .mods
-        .iter()
-        .filter(|m| {
-            let l = m.text.to_lowercase();
-            (l.contains("to spirit") || l.contains("к духу")) && !l.contains('%')
-        })
-        .filter_map(|m| m.values.first().copied())
-        .fold(item.spirit.unwrap_or(0) as f64, f64::max);
     if !is_leveling
         && slot.is_body
         && item.open_prefixes == Some(0)
@@ -986,8 +1026,6 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // Rings with mixed Cast + Attack mods and modest resistances (<65%):
     // - Finished (0P/0S) 0-Life mixed rings where neither archetype alone has >= 3 strong mods -> TRASH (<= 46).
     // - Otherwise cap at Rank A (78) so mismatched hybrid rings don't hit 100/100 Rank S.
-    let explicitly_full_slots =
-        item.open_prefixes == Some(0) && item.open_suffixes == Some(0);
     if jewellery_archetype_clash && slot.is_ring && total_res < 65.0 {
         if explicitly_full_slots && max_life < 10.0 && best_archetype_strong < 3 {
             final_score = final_score.min(46);
@@ -997,13 +1035,44 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     }
     // Endgame 0-Life / 0-ES / 0-Mana Rings without multi-Top flat damage stacking cap at Rank A (82)
     // so solid ~15-20 ex resist/rarity rings don't show golden Rank S (89-93).
+    // Require T3+ Mana (>=125) or strong ES (>=40) so a T7 +67 Mana roll never bypasses this cap.
     let has_ring_mana_or_es = item.mods.iter().any(|m| {
         let l = m.text.to_lowercase();
         let v = m.values.first().copied().unwrap_or(0.0);
-        ((l.contains("maximum mana") || l.contains("максимуму маны")) && v >= 50.0)
-            || ((l.contains("energy shield") || l.contains("энергетического щита")) && v >= 20.0)
+        ((l.contains("maximum mana") || l.contains("максимуму маны")) && v >= 125.0)
+            || ((l.contains("energy shield") || l.contains("энергетического щита")) && v >= 40.0)
     });
+    let ring_chaos_res: f64 = item
+        .mods
+        .iter()
+        .filter(|m| {
+            let l = m.text.to_lowercase();
+            (l.contains("chaos") || l.contains("хаосу"))
+                && (l.contains("resistance") || l.contains("сопротивлению"))
+        })
+        .filter_map(|m| m.values.first().copied())
+        .sum();
+    let ring_flat_atk_mods: usize = item
+        .mods
+        .iter()
+        .filter(|m| {
+            let l = m.text.to_lowercase();
+            (l.contains("adds ") || l.contains("добавляет "))
+                && (l.contains("to attacks") || l.contains("к атакам"))
+        })
+        .count();
     if !is_leveling
+        && slot.is_ring
+        && explicitly_full_slots
+        && max_life < 40.0
+        && total_res < 50.0
+        && ring_chaos_res < 15.0
+        && ring_flat_atk_mods < 2
+    {
+        // Finished 0P/0S Rings with <40 HP, single/low resist (<50%), no Chaos Res, and <2 flat attack dmg
+        // flood Trade at 1-2 ex (3,800-10,000 lots) even with Dex/Str/Mana/Rarity/Cast Speed -> Rank B (62).
+        final_score = final_score.min(62);
+    } else if !is_leveling
         && slot.is_ring
         && max_life < 10.0
         && !has_ring_mana_or_es
@@ -1013,15 +1082,13 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     }
     // Finished (0P/0S) endgame Amulets with 0 +Skills, 0 Spirit, 0 Life, and <15% Resists
     // rarely sell above 1 ex even with Cast Speed + Mana Regen + %ES; cap at Rank B (58).
-    if !is_leveling
-        && slot.is_amulet
-        && explicitly_full_slots
-        && plus_skills < 1.0
-        && !has_spirit_roll
-        && max_life < 10.0
-        && total_res < 15.0
-    {
-        final_score = final_score.min(58);
+    // Even WITH Spirit, a 0-Skill / <40 HP / <20% Res finished Amulet trades around 2-5 ex -> cap at 68.
+    if !is_leveling && slot.is_amulet && explicitly_full_slots && plus_skills < 1.0 {
+        if !has_spirit_roll && max_life < 10.0 && total_res < 15.0 {
+            final_score = final_score.min(58);
+        } else if max_life < 40.0 && total_res < 20.0 {
+            final_score = final_score.min(68);
+        }
     }
     // Finished (0P/0S) non-ES Helmets with <110 HP, <80% total resists, and no chase suffix
     // (Chaos Res, Crit, Rarity, +Skills, or Armour-to-Elemental) flood Trade at 1 ex -> cap at Rank B (64).
@@ -1150,13 +1217,20 @@ pub fn score_rare_item(item: &ParsedItem) -> LocalScoreReport {
     // +Skills, Cast Speed, or Crit, so don't recommend Exalt-crafting weak 1P/0S bases.
     let caster_suffixes_bricked =
         slot.is_caster && !slot.is_sceptre && plus_skills < 1.0 && open_s == 0 && final_score < 65;
+    let eff_strong_rolls =
+        strong_explicit_rolls + usize::from(armour_def_strong && dead_explicit_mods == 0 && open_p + open_s >= 2);
+    let early_clean_rare_bar: u8 = if open_p + open_s >= 3 && dead_explicit_mods == 0 && ilvl >= 75 {
+        40
+    } else {
+        48
+    };
     let worth_crafting = magic_jewel_regal
         || magic_craft_base
         || (has_open
             && item.rarity == ItemRarity::Rare
             && ilvl >= 70
-            && final_score >= 48
-            && strong_explicit_rolls >= 2
+            && final_score >= early_clean_rare_bar
+            && eff_strong_rolls >= 2
             && !body_prefixes_bricked
             && !boots_no_ms_bricked
             && !caster_suffixes_bricked
@@ -1425,9 +1499,30 @@ pub(crate) fn is_elite_magic_craft_base(
         {
             return true;
         }
+        // T1 Chaos Resistance (>= 24%) on ilvl 81+ Armour/Jewellery: worth a cheap Greater Essence craft
+        if ilvl >= 81
+            && (slot.is_armour_slot || slot.is_ring || slot.is_amulet || slot.is_belt)
+            && (low.contains("chaos resistance") || low.contains("сопротивлению хаосу"))
+            && val >= 24.0
+            && m.tier.is_none_or(|t| t == 1)
+        {
+            return true;
+        }
     }
 
-    // Tier 2 (Clean 2-mod Synergy): both explicit mods are Good/Top, zero weak/dead mods, and >= 1 is T1/T2 Top.
+    let is_local_armour_def_mod = |label: &str| -> bool {
+        let low = label.to_lowercase();
+        slot.is_armour_slot
+            && (low.contains("armour")
+                || low.contains("evasion")
+                || low.contains("energy shield")
+                || low.contains("брон")
+                || low.contains("уклонен")
+                || low.contains("энергетическ"))
+    };
+
+    // Tier 2 (Clean 2-mod Synergy): both explicit mods are Good/Top (or T1/T2 local armour defence prefix
+    // paired with a T1/T2 Good/Top suffix on ilvl 80+ armour), zero weak/dead mods, and >= 1 is T1/T2 Top/Good.
     let strong_count = explicit_factors
         .iter()
         .filter(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good) && f.points >= 10)
@@ -1435,10 +1530,33 @@ pub(crate) fn is_elite_magic_craft_base(
     let has_t1_t2_top = explicit_factors
         .iter()
         .any(|f| f.quality == RollQuality::Top && f.points >= 14 && f.tier.is_none_or(|t| t <= 2));
-    let has_dead_mod = explicit_factors
-        .iter()
-        .any(|f| matches!(f.quality, RollQuality::Weak | RollQuality::Penalty));
+    let has_t1_t2_local_def = slot.is_armour_slot
+        && !slot.is_boots
+        && explicit_factors
+            .iter()
+            .any(|f| is_local_armour_def_mod(&f.label) && f.tier.is_some_and(|t| t <= 2));
+    let has_dead_mod = explicit_factors.iter().any(|f| {
+        if !matches!(f.quality, RollQuality::Weak | RollQuality::Penalty) {
+            return false;
+        }
+        // Do not penalize T1-T3 hybrid Defence+Life or T1-T2 pure local Defence prefixes on Magic armour
+        // (they score 0/2 individually because total AR/EV/ES is scored separately).
+        let is_good_hybrid_def = f.is_hybrid && f.tier.is_some_and(|t| t <= 3);
+        let is_good_local_def = is_local_armour_def_mod(&f.label) && f.tier.is_some_and(|t| t <= 2);
+        !(is_good_hybrid_def || is_good_local_def)
+    });
     if explicit_mod_count >= 2 && strong_count >= 2 && has_t1_t2_top && !has_dead_mod {
+        return true;
+    }
+    if ilvl >= 80
+        && explicit_mod_count >= 2
+        && has_t1_t2_local_def
+        && strong_count >= 1
+        && !has_dead_mod
+        && explicit_factors
+            .iter()
+            .any(|f| matches!(f.quality, RollQuality::Top | RollQuality::Good) && f.tier.is_some_and(|t| t <= 2))
+    {
         return true;
     }
 

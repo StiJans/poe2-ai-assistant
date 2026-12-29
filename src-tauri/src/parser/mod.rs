@@ -774,6 +774,7 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
                     let sep_len = inner_trim[sidx..].chars().next().map_or(1, char::len_utf8);
                     let hi_s = inner_trim[sidx + sep_len..].trim();
                     if let (Ok(lo), Ok(hi)) = (lo_s.parse::<f64>(), hi_s.parse::<f64>()) {
+                        let inverted = hi < lo;
                         let (lo_n, hi_n) = if hi >= lo { (lo, hi) } else { (hi, lo) };
                         if hi_n > lo_n {
                             let mut j = i;
@@ -785,9 +786,11 @@ fn compute_inline_roll_stats(s: &str) -> (Option<u8>, bool, Option<String>) {
                             }
                             let val_str: String = chars[j..i].iter().collect();
                             if let Ok(val) = val_str.parse::<f64>() {
-                                if drawback && lo_n >= 0.0 {
-                                    // For positive-magnitude drawback mods (e.g. "17(15-10)% reduced maximum Mana"),
-                                    // smaller magnitude is better; exceeding hi_n is WORSE, not a golden MAX+.
+                                // Lower is better when PoE 2 writes an inverted range `lo > hi`
+                                // (e.g. `19(20--10)% reduced pack size` where 20 is worst and -10 is best)
+                                // or on positive-magnitude drawback mods (e.g. `17(15-10)% reduced maximum Mana`).
+                                let lower_is_better = inverted || (drawback && lo_n >= 0.0);
+                                if lower_is_better {
                                     if val < lo_n - 0.001 {
                                         overroll = true;
                                     }

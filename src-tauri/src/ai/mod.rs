@@ -1070,9 +1070,113 @@ fn build_item_prompt_context(
     lines.join("\n")
 }
 
+fn is_two_hand_or_body_class(cls_low: &str) -> bool {
+    cls_low.contains("body")
+        || cls_low.contains("доспех")
+        || cls_low.contains("two hand")
+        || cls_low.contains("двуручн")
+        || cls_low.contains("bow")
+        || cls_low.contains("лук")
+        || cls_low.contains("crossbow")
+        || cls_low.contains("арбалет")
+        || cls_low.contains("самострел")
+        || cls_low.contains("quartersta")
+        || cls_low.contains("stave")
+        || cls_low.contains("staff")
+        || cls_low.contains("посох")
+        || cls_low.contains("talisman")
+        || cls_low.contains("талисман")
+}
+
+fn is_salvageable_gear_class(cls_low: &str) -> bool {
+    !(cls_low.contains("ring")
+        || cls_low.contains("кольц")
+        || cls_low.contains("amulet")
+        || cls_low.contains("амулет")
+        || cls_low.contains("belt")
+        || cls_low.contains("пояс")
+        || cls_low.contains("ремен")
+        || cls_low.contains("jewel")
+        || cls_low.contains("самоцвет")
+        || cls_low.contains("flask")
+        || cls_low.contains("флакон")
+        || cls_low.contains("charm")
+        || cls_low.contains("оберег")
+        || cls_low.contains("waystone")
+        || cls_low.contains("путев")
+        || cls_low.contains("tablet")
+        || cls_low.contains("плитк")
+        || cls_low.contains("скрижал")
+        || cls_low.contains("relic")
+        || cls_low.contains("реликв"))
+}
+
+fn has_exceptional_base_properties(item: &ParsedItem) -> bool {
+    if item.corrupted {
+        return false;
+    }
+    let cls_low = item.item_class.to_lowercase();
+    if !is_salvageable_gear_class(&cls_low) {
+        return false;
+    }
+    let raw_base_low = item.base_type.to_lowercase();
+    let has_exc_prefix = raw_base_low.starts_with("exceptional ")
+        || raw_base_low.starts_with("образцовый ")
+        || raw_base_low.starts_with("образцовая ")
+        || raw_base_low.starts_with("образцовое ")
+        || raw_base_low.starts_with("образцовые ");
+    let has_exc_quality = item.quality.unwrap_or(0) > 20;
+    let is_body_or_2h = is_two_hand_or_body_class(&cls_low);
+    let has_exc_sockets = (is_body_or_2h && item.sockets >= 3) || (!is_body_or_2h && item.sockets >= 2);
+    has_exc_prefix || has_exc_quality || has_exc_sockets
+}
+
 fn evaluate_normal_base(item: &ParsedItem, ru: bool) -> Option<ItemVerdict> {
     let base_low = item.canonical_lookup_name.to_lowercase();
     let raw_base_low = item.base_type.to_lowercase();
+
+    // 0. Exceptional bases (>20% quality or extra sockets beyond normal cap) must NEVER go to Salvage Bench!
+    if has_exceptional_base_properties(item) {
+        let ilvl_part = item
+            .item_level
+            .map(|lv| format!(" (ilvl {lv})"))
+            .unwrap_or_default();
+        let detail = if let Some(q) = item.quality.filter(|&q| q > 20) {
+            if ru {
+                format!("+{q}% качества (выше лимита 20%)")
+            } else {
+                format!("+{q}% Quality (above 20% cap)")
+            }
+        } else if item.sockets >= 2 {
+            if ru {
+                format!("{} гнёзд(а) (сверх обычного лимита)", item.sockets)
+            } else {
+                format!("{} sockets (above normal cap)", item.sockets)
+            }
+        } else if ru {
+            "образцовая база".to_string()
+        } else {
+            "exceptional crafting base".to_string()
+        };
+        return Some(ItemVerdict {
+            action: VerdictAction::Keep,
+            action_label: Some(if ru { "ОБРАЗЦОВАЯ" } else { "EXCEPTIONAL" }.to_string()),
+            summary: if ru {
+                format!("Образцовая крафт-база{ilvl_part}: {detail}. Не разбирайте на верстаке, проверьте цену через Trade.")
+            } else {
+                format!("Exceptional crafting base{ilvl_part}: {detail}. Do NOT salvage, check live Trade price.")
+            },
+            craft_advice: None,
+            key_mods: vec![],
+            highlights: vec!["Exceptional Base".to_string()],
+            local_score: None,
+            score_grade: None,
+            score_breakdown: vec![],
+            estimated_tier: "mid".to_string(),
+            model_used: "exceptional-base".to_string(),
+            from_ai: false,
+        });
+    }
 
     let chance_target: Option<(&str, &str)> = if base_low.contains("stellar amulet")
         || raw_base_low.contains("звёздный амулет")
@@ -1336,21 +1440,11 @@ pub(crate) fn deterministic_fallback(
         let is_unique = item.rarity == ItemRarity::Unique;
         let is_unique_jewel =
             is_unique && (cls_low.contains("jewel") || cls_low.contains("самоцвет"));
-        let is_body_or_2h = cls_low.contains("body")
-            || cls_low.contains("доспех")
-            || cls_low.contains("two hand")
-            || cls_low.contains("двуручн")
-            || cls_low.contains("bow")
-            || cls_low.contains("лук")
-            || cls_low.contains("crossbow")
-            || cls_low.contains("арбалет")
-            || cls_low.contains("самострел")
-            || cls_low.contains("quartersta")
-            || cls_low.contains("stave")
-            || cls_low.contains("staff")
-            || cls_low.contains("посох")
-            || cls_low.contains("talisman")
-            || cls_low.contains("талисман");
+        let is_unique_tablet = is_unique
+            && (cls_low.contains("tablet")
+                || cls_low.contains("плитк")
+                || cls_low.contains("скрижал"));
+        let is_body_or_2h = is_two_hand_or_body_class(&cls_low);
         let has_extra_vaal_socket = is_unique
             && item.corrupted
             && ((is_body_or_2h && item.sockets >= 3) || (!is_body_or_2h && item.sockets >= 2));
@@ -1384,7 +1478,8 @@ pub(crate) fn deterministic_fallback(
             && (item.has_overroll
                 || item.avg_roll_pct.unwrap_or(0) >= 90
                 || (max_mod_roll == 100 && listing_count.is_none_or(|c| c < 5000)));
-        let needs_unique_check = is_unique_jewel || has_corrupted_upside || has_premium_roll;
+        let needs_unique_check =
+            is_unique_jewel || is_unique_tablet || has_corrupted_upside || has_premium_roll;
 
         let valuable = total_ex >= min_exalted;
         let is_chase_unique = is_unique && total_div >= 1.0;
@@ -1520,6 +1615,8 @@ pub(crate) fn deterministic_fallback(
                 )
             } else if is_unique_jewel {
                 format!("Уникальный самоцвет (база ~{price_display}): цена сильно зависит от конкретных модов. Проверьте через Trade.")
+            } else if is_unique_tablet {
+                format!("Уникальная плитка (база ~{price_display}): цена сильно зависит от зарядов и роллов. Проверьте через Trade.")
             } else if has_corrupted_upside {
                 let reason = if item.has_overroll {
                     "оверролл выше максимума"
@@ -1548,6 +1645,8 @@ pub(crate) fn deterministic_fallback(
             )
         } else if is_unique_jewel {
             format!("Unique Jewel (floor ~{price_display}): price depends heavily on exact rolled mods. Check Trade.")
+        } else if is_unique_tablet {
+            format!("Unique Tablet (floor ~{price_display}): price depends heavily on remaining uses and rolls. Check Trade.")
         } else if has_corrupted_upside {
             let reason = if item.has_overroll {
                 "Vaal overroll"
@@ -1734,24 +1833,70 @@ pub(crate) fn deterministic_fallback(
         .iter()
         .any(|f| f.quality == crate::parser::scorer::RollQuality::Penalty);
 
-    let action_label = if is_waystone {
-        Some(
-            match action {
-                VerdictAction::Trash => if ru { "ОПАСНО" } else { "DANGER" },
-                VerdictAction::Sell => if ru { "БЕЖАТЬ" } else { "RUN" },
-                VerdictAction::Keep if has_danger_mod => if ru { "ОСТОРОЖНО" } else { "CAUTION" },
-                _ => if ru { "БЕЖАТЬ" } else { "RUN" },
-            }
-            .to_string(),
+    let is_exceptional_magic_rare =
+        matches!(action, VerdictAction::Trash) && has_exceptional_base_properties(item);
+    let is_salvageable_trash = matches!(action, VerdictAction::Trash)
+        && !is_exceptional_magic_rare
+        && !is_waystone
+        && is_salvageable_gear_class(&cls_low)
+        && (item.quality.unwrap_or(0) >= 5 || item.sockets > 0);
+
+    let (action, action_label, summary_override) = if is_waystone {
+        let lbl = match action {
+            VerdictAction::Trash => if ru { "ОПАСНО" } else { "DANGER" },
+            VerdictAction::Sell => if ru { "БЕЖАТЬ" } else { "RUN" },
+            VerdictAction::Keep if has_danger_mod => if ru { "ОСТОРОЖНО" } else { "CAUTION" },
+            _ => if ru { "БЕЖАТЬ" } else { "RUN" },
+        };
+        (action, Some(lbl.to_string()), None)
+    } else if is_exceptional_magic_rare {
+        let msg = if ru {
+            "Образцовая база (>20% качества или доп. гнёзда): не разбирайте и не распыляйте, проверьте цену базы через Trade.".to_string()
+        } else {
+            "Exceptional base (>20% quality or extra sockets): do NOT salvage or disenchant, check base value on Trade.".to_string()
+        };
+        (
+            VerdictAction::Keep,
+            Some(if ru { "ОБРАЗЦОВАЯ" } else { "EXCEPTIONAL" }.to_string()),
+            Some(msg),
+        )
+    } else if is_salvageable_trash {
+        let reason = match (item.quality.filter(|&q| q >= 5), item.sockets > 0) {
+            (Some(q), true) => if ru {
+                format!("+{q}% качества и {} гнёзд(а)", item.sockets)
+            } else {
+                format!("+{q}% quality and {} socket(s)", item.sockets)
+            },
+            (Some(q), false) => if ru {
+                format!("+{q}% качества")
+            } else {
+                format!("+{q}% quality")
+            },
+            (None, true) => if ru {
+                format!("{} гнёзд(а)", item.sockets)
+            } else {
+                format!("{} socket(s)", item.sockets)
+            },
+            (None, false) => String::new(),
+        };
+        let msg = if ru {
+            format!("Слабые статы, но есть {reason}: отнесите на Верстак разбора ради деталей/осколков вместо распыления.")
+        } else {
+            format!("Weak stats, but has {reason}: salvage at the Salvage Bench for scraps/shards instead of disenchanting.")
+        };
+        (
+            VerdictAction::Keep,
+            Some(if ru { "НА РАЗБОР" } else { "SALVAGE" }.to_string()),
+            Some(msg),
         )
     } else {
-        None
+        (action, None, None)
     };
 
     ItemVerdict {
         action,
         action_label,
-        summary: if ru { report.summary_ru } else { report.summary_en },
+        summary: summary_override.unwrap_or(if ru { report.summary_ru } else { report.summary_en }),
         craft_advice: if ru { report.craft_ru } else { report.craft_en },
         key_mods: report.key_mods,
         highlights: report.highlights,

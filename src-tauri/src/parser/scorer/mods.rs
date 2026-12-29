@@ -90,10 +90,13 @@ pub(crate) fn evaluate_mod_roll(
             out.quality = RollQuality::Good;
         }
     }
-    // 2. Movement Speed (mandatory on boots; 15% MS is great in early acts, but filler in endgame)
+    // 2. Movement Speed (mandatory on boots; 5% MS implicit on Body Armours like Corsair Coat is a solid bonus)
     else if lower.contains("movement speed") || lower.contains("скорости передвижения") {
         out.ms_contrib = val;
-        if val >= (30.0 * scale).max(15.0) {
+        if !slot.is_boots && val >= 3.0 {
+            out.points = 12;
+            out.quality = RollQuality::Mid;
+        } else if val >= (30.0 * scale).max(15.0) {
             out.points = 28;
             out.quality = RollQuality::Top;
         } else if val >= (25.0 * scale).max(10.0) {

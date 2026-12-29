@@ -566,22 +566,6 @@ impl TradeApiClient {
         this_base_only: bool,
     ) -> Result<TradeEstimate, String> {
         let norm_status = normalize_trade_status(status_option);
-        let mut sorted_mods: Vec<&str> = selected_mods.iter().map(String::as_str).collect();
-        sorted_mods.sort_unstable();
-        let cache_key = format!(
-            "{league}|{}|{}|{:?}|{}|{}|{}|{}",
-            item.name,
-            item.base_type,
-            item.item_level,
-            tolerance_pct,
-            norm_status,
-            this_base_only,
-            sorted_mods.join("||")
-        );
-        if let Some(cached) = self.cache_get(&cache_key) {
-            return Ok(cached);
-        }
-
         let stat_map = self
             .load_stat_map(storage, item.locale)
             .await
@@ -640,13 +624,15 @@ impl TradeApiClient {
                     matched_mods.push(mod_text.clone());
                     continue;
                 }
-                // On an overrolled or exact 100% max-roll Unique mod (e.g. 16 on 13-16%), keep the exact
-                // rolled value instead of applying -15% tolerance (which would drop 16 -> 13 and match all floors).
-                let is_exact_unique_top = item.rarity == ItemRarity::Unique
-                    && item
-                        .mods
-                        .iter()
-                        .any(|m| (m.is_overroll || m.roll_pct == Some(100)) && m.text == *mod_text);
+                // On Unique items, compute roll tolerance relative to the mod's actual roll span `(hi - lo)`
+                // rather than absolute `-15%`, and keep exact values for top rolls (`>= 90%`) or overrolls.
+                let matched_unique_mod = if item.rarity == ItemRarity::Unique {
+                    item.mods.iter().find(|m| m.text == *mod_text)
+                } else {
+                    None
+                };
+                let is_exact_unique_top = matched_unique_mod
+                    .is_some_and(|m| m.is_overroll || m.roll_pct.is_some_and(|p| p >= 90));
                 let eff_mult = if is_exact_unique_top { 1.0 } else { tol_mult };
 
                 // Sum duplicate explicit/hybrid mods that map to the same Trade stat ID (e.g. flat + hybrid Mana).
@@ -674,35 +660,72 @@ impl TradeApiClient {
                     && nums[0] > 0.0
                     && nums[0] <= 5.0
                     && (nums[0] - nums[0].round()).abs() < 0.001;
-                let min_val = if single_hits >= 2 && combined_single > 0.0 {
-                    Some((combined_single * eff_mult).floor().max(1.0))
+                let (min_val, max_val): (Option<f64>, Option<f64>) = if let Some(um) =
+                    matched_unique_mod
+                {
+                    if nums.len() == 1 {
+                        let val = nums[0];
+                        if let Some((lo_n, hi_n, inverted)) =
+                            um.roll_range.as_deref().and_then(parse_roll_range_bounds)
+                        {
+                            let span = (hi_n - lo_n).max(0.0);
+                            if inverted {
+                                // Inverted range (e.g. `19(20--10)% reduced`): lower is better -> filter by `max`.
+                                let bound = if is_exact_unique_top {
+                                    val
+                                } else {
+                                    (val + span * 0.10).ceil().min(hi_n)
+                                };
+                                (None, Some(bound))
+                            } else {
+                                let bound = if is_exact_unique_top {
+                                    val
+                                } else {
+                                    (val - span * 0.10).floor().max(lo_n)
+                                };
+                                (Some(bound), None)
+                            }
+                        } else if is_exact_unique_top {
+                            (Some(val), None)
+                        } else if val > 0.0 {
+                            (Some((val * eff_mult).floor().max(1.0)), None)
+                        } else {
+                            (None, None)
+                        }
+                    } else if nums.len() >= 2 {
+                        (Some(((nums[0] + nums[1]) / 2.0 * eff_mult).floor()), None)
+                    } else {
+                        (None, None)
+                    }
+                } else if single_hits >= 2 && combined_single > 0.0 {
+                    (Some((combined_single * eff_mult).floor().max(1.0)), None)
                 } else if nums.len() >= 2 {
-                    Some(((nums[0] + nums[1]) / 2.0 * eff_mult).floor())
+                    (Some(((nums[0] + nums[1]) / 2.0 * eff_mult).floor()), None)
                 } else if is_small_discrete {
                     // Preserve exact small integer breakpoints (+2 Skills, 3 Charm Slots, +1 Arrow).
-                    Some(nums[0].round())
+                    (Some(nums[0].round()), None)
                 } else if nums.len() == 1 && nums[0] > 0.0 {
-                    Some((nums[0] * eff_mult).floor().max(1.0))
+                    (Some((nums[0] * eff_mult).floor().max(1.0)), None)
                 } else {
-                    None
+                    (None, None)
+                };
+
+                let build_stat_filter = |sid: &str| -> Value {
+                    let mut f_obj = json!({ "id": sid });
+                    if let Some(min) = min_val {
+                        f_obj["value"] = json!({ "min": min });
+                    } else if let Some(max) = max_val {
+                        f_obj["value"] = json!({ "max": max });
+                    }
+                    f_obj
                 };
 
                 if stat_ids.len() == 1 {
-                    let mut f_obj = json!({ "id": stat_ids[0] });
-                    if let Some(min) = min_val {
-                        f_obj["value"] = json!({ "min": min });
-                    }
-                    and_filters.push(f_obj);
+                    and_filters.push(build_stat_filter(&stat_ids[0]));
                 } else {
                     let group_filters: Vec<Value> = stat_ids
                         .iter()
-                        .map(|sid| {
-                            let mut f_obj = json!({ "id": sid });
-                            if let Some(min) = min_val {
-                                f_obj["value"] = json!({ "min": min });
-                            }
-                            f_obj
-                        })
+                        .map(|sid| build_stat_filter(sid))
                         .collect();
                     or_groups.push(json!({
                         "type": "count",
@@ -780,6 +803,13 @@ impl TradeApiClient {
             norm_status,
             this_base_only,
         );
+
+        // Key the cache by the serialized final query so any craft change (defences, DPS, quality,
+        // sockets, ilvl, corruption, or stat filters) always gets a fresh cache entry.
+        let cache_key = format!("{league}|{:?}|{query}", item.locale);
+        if let Some(cached) = self.cache_get(&cache_key) {
+            return Ok(cached);
+        }
 
         let host = match item.locale {
             GameLocale::En => "https://www.pathofexile.com",
@@ -1106,8 +1136,9 @@ pub fn build_trade2_query_with_options(
             // Only apply exact base `type` filter on Rare items: Magic `base_type` contains prefix/suffix words
             // (e.g. "Sprinter's Secutor Greaves"), which GGG Trade API rejects with HTTP 400.
             if this_base_only && item.rarity == ItemRarity::Rare && !item.base_type.is_empty() {
-                query["type"] = json!(item.base_type);
-                base_filters.push(item.base_type.clone());
+                let clean_base = strip_base_quality_prefix(&item.base_type);
+                query["type"] = json!(clean_base);
+                base_filters.push(clean_base.to_string());
             }
             // Only constrain ilvl for true T1 crafting bases (ilvl 82+ with open affix slots).
             let has_open_slot =
@@ -1118,6 +1149,10 @@ pub fn build_trade2_query_with_options(
                     base_filters.push("ilvl ≥ 82".to_string());
                 }
             }
+            if let Some(q) = item.quality.filter(|&q| q > 20) {
+                type_filters.insert("quality".to_string(), json!({ "min": q }));
+                base_filters.push(format!("Quality ≥ +{q}%"));
+            }
         }
         ItemRarity::Normal => {
             let has_enchant = item.mods.iter().any(|m| m.kind == crate::parser::ModKind::Enchant);
@@ -1126,13 +1161,18 @@ pub fn build_trade2_query_with_options(
                 json!({ "option": if has_enchant { "nonunique" } else { "normal" } }),
             );
             if !item.base_type.is_empty() {
-                query["type"] = json!(item.base_type);
+                let clean_base = strip_base_quality_prefix(&item.base_type);
+                query["type"] = json!(clean_base);
             }
             if let Some(ilvl) = item.item_level {
                 if ilvl >= 80 && !has_enchant {
                     type_filters.insert("ilvl".to_string(), json!({ "min": ilvl }));
                     base_filters.push(format!("ilvl ≥ {ilvl}"));
                 }
+            }
+            if let Some(q) = item.quality.filter(|&q| q > 20) {
+                type_filters.insert("quality".to_string(), json!({ "min": q }));
+                base_filters.push(format!("Quality ≥ +{q}%"));
             }
         }
         ItemRarity::Currency | ItemRarity::Gem if !item.name.is_empty() => {
@@ -1250,6 +1290,54 @@ pub fn build_trade2_query_with_options(
     }
 
     (query, base_filters)
+}
+
+/// Strips EN/RU Exceptional/Superior base prefixes (e.g. `Образцовые Сандалии с обмотками` -> `Сандалии с обмотками`)
+/// so PoE 2 Trade API accepts `query.type` without HTTP 400 `Unknown item base type`.
+fn strip_base_quality_prefix(base: &str) -> &str {
+    let trimmed = base.trim();
+    for prefix in [
+        "Exceptional ",
+        "Superior ",
+        "Образцовый ",
+        "Образцовая ",
+        "Образцовое ",
+        "Образцовые ",
+        "Улучшенный ",
+        "Улучшенная ",
+        "Улучшенное ",
+        "Улучшенные ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
+}
+
+/// Parses a single numeric roll range string like `"20-30"` or `"20--10"` into `(lo_n, hi_n, inverted)`.
+fn parse_roll_range_bounds(roll_range: &str) -> Option<(f64, f64, bool)> {
+    let first = roll_range.split(" / ").next()?.trim();
+    let sep_idx = first
+        .char_indices()
+        .skip(1)
+        .find(|&(_, c)| c == '-' || c == '–')
+        .map(|(idx, _)| idx)?;
+    let lo_s = first[..sep_idx].trim();
+    let sep_len = first[sep_idx..].chars().next().map_or(1, char::len_utf8);
+    let hi_s = first[sep_idx + sep_len..].trim();
+    let lo = lo_s.parse::<f64>().ok()?;
+    let hi = hi_s.parse::<f64>().ok()?;
+    let inverted = hi < lo;
+    let (lo_n, hi_n) = if hi >= lo { (lo, hi) } else { (hi, lo) };
+    if hi_n > lo_n {
+        Some((lo_n, hi_n, inverted))
+    } else {
+        None
+    }
 }
 
 fn elemental_resist_equivalent(text: &str) -> Option<f64> {
@@ -2092,5 +2180,42 @@ mod tests {
             strip_local_suffix("#% increased attack speed (weapons)"),
             Some("#% increased attack speed")
         );
+    }
+
+    #[test]
+    fn v021_exceptional_base_prefix_quality_and_unique_roll_bounds() {
+        assert_eq!(
+            strip_base_quality_prefix("Образцовые Сандалии с обмотками"),
+            "Сандалии с обмотками"
+        );
+        assert_eq!(
+            strip_base_quality_prefix("Exceptional Wrapped Sandals"),
+            "Wrapped Sandals"
+        );
+        assert_eq!(
+            strip_base_quality_prefix("Superior Heavy Belt"),
+            "Heavy Belt"
+        );
+
+        let exc = crate::parser::parse_item("\
+Класс предмета: Сапоги
+Редкость: Обычный
+Образцовые Сандалии с обмотками
+--------
+Качество: +28% (augmented)
+Энергетический щит: 87 (augmented)
+--------
+Требуется: Уровень 65, 86 Инт
+--------
+Уровень предмета: 80")
+        .unwrap();
+        let (q, bf) = build_trade2_query_with_options(&exc, vec![], vec![], 0.85, "securable", false);
+        assert_eq!(q["type"], "Сандалии с обмотками");
+        assert_eq!(q["filters"]["type_filters"]["filters"]["quality"]["min"], 28);
+        assert_eq!(q["filters"]["type_filters"]["filters"]["ilvl"]["min"], 80);
+        assert!(bf.iter().any(|s| s.contains("28%")));
+
+        assert_eq!(parse_roll_range_bounds("20-30"), Some((20.0, 30.0, false)));
+        assert_eq!(parse_roll_range_bounds("20--10"), Some((-10.0, 20.0, true)));
     }
 }

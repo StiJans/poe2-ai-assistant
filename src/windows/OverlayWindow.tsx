@@ -2837,7 +2837,7 @@ function ResultCard({
                                     below={false}
                                   />
                                 )}
-                                <span className={`truncate ${rowSt.text}`}>
+                                <span className={`line-clamp-2 leading-[1.3] ${rowSt.text}`}>
                                   {shortenPresenceLabel(f.label)}
                                 </span>
                               </div>
@@ -2869,10 +2869,20 @@ function ResultCard({
                     )}
 
                     {st.removed_mods.length > 0 && (
-                      <div className="space-y-0.5 border-t border-[#221f2a] pt-1.5 text-[11px] text-[#e38b8b]">
+                      <div className="space-y-1 border-t border-[#221f2a] pt-1.5">
                         {st.removed_mods.map((rm, rIdx) => (
-                          <div key={rIdx} className="truncate line-through opacity-85">
-                            {rm}
+                          <div
+                            key={rIdx}
+                            title={rm}
+                            className="flex items-center gap-1.5 rounded-[3px] bg-[#241316]/65 px-1.5 py-1 text-[11px] text-[#d98a8f]"
+                          >
+                            <span className="h-[14px] w-[2px] shrink-0 rounded-full bg-[#b84b54]" />
+                            <span className="inline-flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-[2px] border border-[#6e343a]/70 bg-[#2d1518] font-mono text-[10px] font-bold leading-none text-[#e8959a]">
+                              −
+                            </span>
+                            <span className="min-w-0 flex-1 line-clamp-2 leading-[1.3] line-through opacity-85">
+                              {shortenPresenceLabel(rm)}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -3193,13 +3203,19 @@ function ResultCard({
               );
             })}
             {!diffDismissed && craft_diff && craft_diff.removed_mods.length > 0 && (
-              <div className="space-y-0.5 pt-0.5">
+              <div className="space-y-1 pt-1">
                 {craft_diff.removed_mods.slice(0, 2).map((rm, i) => (
                   <div
                     key={`rm-${i}`}
-                    className="truncate px-1.5 text-[11px] text-[#7a686b] line-through"
+                    title={rm}
+                    className="flex items-center gap-1.5 rounded-[3px] bg-[#241316]/55 px-1.5 py-0.5 text-[11px] text-[#c77d82]"
                   >
-                    − {rm}
+                    <span className="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-[2px] border border-[#6e343a]/60 bg-[#2d1518] font-mono text-[10px] font-bold leading-none text-[#e08b90]">
+                      −
+                    </span>
+                    <span className="truncate line-through opacity-85">
+                      {shortenPresenceLabel(rm)}
+                    </span>
                   </div>
                 ))}
               </div>

@@ -246,6 +246,7 @@ pub struct CraftSnapshot {
     pub corrupted: bool,
     pub sockets: u32,
     pub quality: u32,
+    pub weapon_dps: f64,
     pub ts: i64,
 }
 
@@ -301,9 +302,11 @@ pub fn compute_craft_diff(
         s.name == item.name && s.base_type == item.base_type && s.item_level == item.item_level
     });
 
-    // 2. Fallback for Magic -> Rare (Regal / Essence) or Normal -> Magic/Rare within 30 minutes.
+    // 2. Fallback for Magic -> Rare (Regal / Essence), Magic -> Magic (Augment/Annul), or Normal -> Magic/Rare.
     // Magic items keep prefix/suffix words inside `base_type` (e.g. "Выносливая Шляпа флибустьера вихря"),
     // so check case-insensitive substring containment against the Rare/Normal base ("Шляпа флибустьера").
+    // Crucially: Regal / Greater Essence / Exalt NEVER removes a Magic mod, so require ALL previous Magic
+    // mods to remain present (`s.mods.iter().all(...)`) to prevent unrelated dropped Rares from linking to old blues.
     if matched_idx.is_none() && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Magic) {
         let cur_base_low = item.base_type.to_lowercase();
         matched_idx = history.iter().rposition(|s| {
@@ -313,14 +316,31 @@ pub fn compute_craft_diff(
                 && (prev_base_low == cur_base_low
                     || prev_base_low.contains(&cur_base_low)
                     || cur_base_low.contains(&prev_base_low));
-            base_matches
-                && s.item_level == item.item_level
-                && now_ts.saturating_sub(s.ts) <= 1800
-                && matches!(s.rarity, ItemRarity::Normal | ItemRarity::Magic)
-                && (s.mods.is_empty() || s.mods.iter().any(|pm| cur_mods.contains(pm)))
+            if !base_matches || s.item_level != item.item_level {
+                return false;
+            }
+            let age = now_ts.saturating_sub(s.ts);
+            match (s.rarity, item.rarity) {
+                (ItemRarity::Normal, _) => age <= 300 && s.mods.is_empty(),
+                (ItemRarity::Magic, ItemRarity::Rare) => {
+                    age <= 1800
+                        && !s.mods.is_empty()
+                        && s.mods.iter().all(|pm| cur_mods.contains(pm))
+                }
+                (ItemRarity::Magic, ItemRarity::Magic) => {
+                    age <= 1800
+                        && !s.mods.is_empty()
+                        && ((cur_mods.len() > s.mods.len()
+                            && s.mods.iter().all(|pm| cur_mods.contains(pm)))
+                            || (cur_mods.len() < s.mods.len()
+                                && cur_mods.iter().all(|cm| s.mods.contains(cm))))
+                }
+                _ => false,
+            }
         });
     }
 
+    let cur_dps = item.weapon_stats.as_ref().map(|w| w.total_dps).unwrap_or(0.0);
     let new_snap = CraftSnapshot {
         name: item.name.clone(),
         base_type: item.base_type.clone(),
@@ -332,6 +352,7 @@ pub fn compute_craft_diff(
         corrupted: item.corrupted,
         sockets: item.sockets,
         quality: item.quality.unwrap_or(0),
+        weapon_dps: cur_dps,
         ts: now_ts,
     };
 
@@ -520,8 +541,14 @@ pub fn compute_craft_diff(
         .iter()
         .any(|f| is_useful_stat_family(&f.label) && f.tier.is_some_and(|t| t <= 3));
 
+    let dps_delta = if prev.weapon_dps > 0.0 && cur_dps > 0.0 {
+        (cur_dps - prev.weapon_dps).round() as i32
+    } else {
+        0
+    };
     let (outcome, summary_en, summary_ru) = if score_delta >= 8
         || (added_good_count > 0 && score_delta >= 0)
+        || (dps_delta >= 35 && removed_mods.is_empty())
         || sockets_delta > 0
         || (quality_delta > 0 && added_mods.is_empty() && removed_mods.is_empty())
     {
@@ -529,6 +556,16 @@ pub fn compute_craft_diff(
             format!("+{sockets_delta} socket hit! Score {} -> {}", prev.score, score_val)
         } else if quality_delta > 0 && added_mods.is_empty() {
             format!("+{quality_delta}% Quality · Score {} -> {}", prev.score, score_val)
+        } else if dps_delta >= 35 && score_delta <= 0 {
+            format!(
+                "+{dps_delta} DPS ({:.0} -> {:.0}) · Score {} -> {}",
+                prev.weapon_dps, cur_dps, prev.score, score_val
+            )
+        } else if dps_delta >= 35 {
+            format!(
+                "Score {} -> {} ({:+}, +{dps_delta} DPS) · Nice roll!",
+                prev.score, score_val, score_delta
+            )
         } else {
             format!(
                 "Score {} -> {} ({:+}) · Nice roll!",
@@ -539,6 +576,16 @@ pub fn compute_craft_diff(
             format!("Прокнуло +{sockets_delta} гнездо! Оценка {} -> {}", prev.score, score_val)
         } else if quality_delta > 0 && added_mods.is_empty() {
             format!("+{quality_delta}% качества · Оценка {} -> {}", prev.score, score_val)
+        } else if dps_delta >= 35 && score_delta <= 0 {
+            format!(
+                "+{dps_delta} DPS ({:.0} -> {:.0}) · Оценка {} -> {}",
+                prev.weapon_dps, cur_dps, prev.score, score_val
+            )
+        } else if dps_delta >= 35 {
+            format!(
+                "Оценка {} -> {} ({:+}, +{dps_delta} DPS) · Удачный прок!",
+                prev.score, score_val, score_delta
+            )
         } else {
             format!(
                 "Оценка {} -> {} ({:+}) · Удачный прок!",
